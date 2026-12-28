@@ -24,8 +24,8 @@
 # line, on a vault station) and the local web gateway over bash /dev/tcp
 # (station page and its security headers, Host check, session token, forms,
 # received text escaped, pages as HTML, cut and oversized requests),
-# TRANSAT-SCRIPT, when the binary has the script engine: the three example
-# scripts (autoreply, beacon, board), a syntax error, an endless loop, an
+# TRANSAT-SCRIPT, when the binary has the script engine: all bundled example
+# scripts, a syntax error, an endless loop, an
 # error, script reload, on_command; else the refusal of --script.
 # The two helpers are built here with ${CC:-cc}, from the directory of this script.
 # Usage: tests/loopback.sh [path/to/transat_bbs]      (bash 3.2 compatible)
@@ -186,6 +186,22 @@ echo ".seen missing" >&3
 check eu.log "usage: \.me" 5
 check eu.log "usage: \.back" 5
 check eu.log "no text received this session from missing" 5
+echo ".bots" >&4
+echo ".uptime" >&4
+echo ".botinfo" >&4
+check na.log "\[bots\] local na \| peer \? \(up\)" 5
+check na.log "\[bots\] heard eu at " 5
+check na.log "\[uptime\] na \| [0-9]+h [0-9]+m [0-9]+s" 5
+check na.log "\[botinfo\] na .*binary .*link up" 5
+echo ".note @* Not a private note" >&3
+echo ".banner @na Wrong address" >&3
+echo ".botinfo @*" >&3
+echo ".banner Watch change" >&3
+check eu.log "usage: \.note @ID" 5
+check eu.log "usage: \.banner" 5
+check eu.log "usage: \.botinfo" 5
+check na.log "\[BULLETIN\] .*from eu to all .*: Watch change" 10
+if grep -q "Not a private note" data_eu/sent.log; then fail "note broadcast"; else pass "note rejected before queueing"; fi
 
 echo "== 2. files without noise: exact 200 KiB limit, refusal above it, text"
 echo "file toobig.bin" >&3
@@ -442,6 +458,10 @@ start_node 8 na --peer r2 --client "127.0.0.1:$P2" --baud 115200 --key-file west
 check r1.log "connected to" 15
 check na.log "connected to" 15
 check r1.log "\[relay\] forward \(default route\) -> data_r2/outbox" 5
+say 6 ".bottree"
+check r1.log "hand-off default -> data_r2" 5
+say 5 ".note @na Pass the watch log"
+check na.log "\[MAIL\] .*from eu sent .*: Pass the watch log" 15
 say 5 "mail @na Routed mail from eu"
 check r1.log "\[relay\] seq=[0-9a-f]{8} mail from eu to na: handed to data_r2/outbox, ttl 6" 15
 check r2.log "\[relay\] mail from eu to na taken from the outbox \(written by r1\): queued seq=[0-9a-f]{8}, ttl 6" 15
@@ -1117,7 +1137,57 @@ if "$BIN" --help 2>&1 | grep -q "script engine: Lua"; then
     echo "board" >&4
     check na.log "\[script\] board: .*First post" 10
     stop_na && pass "na exit status 0" || fail "na exit status"
-    # (d) a script with a syntax error, corrected and reloaded; endless loop; error; the station goes on
+    # (d) station.lua: published notice and an on-demand card, both over the line
+    : > na.log
+    start_na --peer eu --baud 115200 --key-file secret.key --script "$SC/station.lua"
+    echo ".setmotd West line open" >&4
+    check na.log "\[script\] station: motd published" 10
+    echo ".motd @na" >&3
+    echo ".botinfo @na" >&3
+    check eu.log "\[page\] na/motd received" 20
+    check eu.log "\[page\] na/botinfo received" 20
+    check data_eu/web/na/motd.gmi "West line open" 5
+    check data_eu/web/na/botinfo.gmi "TransatBBS .*115200 baud" 5
+    spools_empty data_eu/spool data_na/spool
+    stop_na && pass "na exit status 0" || fail "na exit status"
+    # (e) handover.lua: local notes survive a script reload
+    : > na.log
+    start_na --peer eu --baud 115200 --key-file secret.key --script "$SC/handover.lua"
+    echo ".handover Bring spare wire" >&4
+    check na.log "\[script\] handover: note saved" 10
+    echo "script reload" >&4
+    echo ".handover" >&4
+    check na.log "\[script\] handover: .*UTC .*Bring spare wire" 10
+    stop_na && pass "na exit status 0" || fail "na exit status"
+    # (f) remind.lua: an invalid replacement leaves the pending reminder intact
+    : > na.log
+    start_na --peer eu --baud 115200 --key-file secret.key --script "$SC/remind.lua"
+    echo ".remind 1 Check generator" >&4
+    echo ".remind 0 invalid" >&4
+    check na.log "usage: \.remind SECONDS" 5
+    check na.log "REMINDER: Check generator" 10
+    echo ".remind" >&4
+    check na.log "remind: nothing scheduled" 5
+    stop_na && pass "na exit status 0" || fail "na exit status"
+    # (g) poll.lua: a replacement vote, a closed poll and a results page
+    : > na.log
+    start_na --peer eu --baud 115200 --key-file secret.key --script "$SC/poll.lua"
+    echo ".poll open Move the meeting?" >&4
+    check na.log "poll: open .*Move the meeting" 10
+    echo "chat !vote yes" >&3
+    check na.log "poll: open \| yes 1 \| no 0" 20
+    echo "chat @na !vote no" >&3
+    check na.log "poll: open \| yes 0 \| no 1" 20
+    echo ".poll close" >&4
+    check na.log "poll: closed" 10
+    echo "chat !vote yes" >&3
+    check_n na.log "\[CHAT\] .*: !vote yes" 2 15
+    echo "page get poll" >&3
+    check eu.log "\[page\] na/poll received" 20
+    check data_eu/web/na/poll.gmi "closed \| yes 0 \| no 1" 5
+    spools_empty data_eu/spool data_na/spool
+    stop_na && pass "na exit status 0" || fail "na exit status"
+    # (h) a script with a syntax error, corrected and reloaded; endless loop; error; the station goes on
     printf 'function on_message(m\n' > own.lua
     : > na.log
     start_na --peer eu --baud 115200 --key-file secret.key --script own.lua

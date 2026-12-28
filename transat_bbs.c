@@ -1451,6 +1451,7 @@ typedef struct {
     seen_t         seen;               /* replay window of the peer's sequence numbers */
     heard_t        heard[HEARD_MAX];   /* local text deliveries, most recent first */
     size_t         heard_n;
+    double         started_at;
     int            seen_fd;            /* journal data_ID/seen, -1 = not open */
     size_t         seen_bytes;
     rx_file_t      in;
@@ -3275,6 +3276,8 @@ static void cmd_help(const node_t *n)
     box_rule('-');
     box_text(A_DIM, "  Type a number or a command name. A number alone asks for the text.");
     box_text(A_DIM, "  Party line: .away [reason] | .back | .me <action> | .who | .seen ID");
+    box_text(A_DIM, "  Network: .bots | .bottree | .botinfo [@ID] | .uptime | .motd [@ID]");
+    box_text(A_DIM, "  Messages: .note @ID <text> | .banner <text> (all stations)");
     box_text(A_DIM, "  Routed: mail @na Hello | alert @* Storm | file @na F | @- = not routed");
     box_text(A_DIM, "  Pages: page publish index F.gmi | page get @na index | page show na/index");
     box_text(A_DIM, n->vault.open ? "  Vault: read inbox 5 | read sent | export guide.txt copy.txt (decrypted)"
@@ -3450,6 +3453,54 @@ static const char *party_format(const node_t *n, const char *cmd, const char *ar
         len = snprintf(out, MAX_TEXT + 1, "AWAY%s%s", *arg ? " " : "", arg);
     }
     return len < 0 || len > (int)MAX_TEXT ? "party line: formatted text exceeds 1024 bytes" : NULL;
+}
+
+static bool network_command(node_t *n, const char *cmd, const char *arg)
+{
+    if (!strcmp(cmd, ".note") || !strcmp(cmd, ".banner")) {
+        bool note = !strcmp(cmd, ".note");
+        char db[ID_MAX + 1];
+        const char *err = NULL, *dest = "*";
+        if (note) dest = *arg == '@' ? route_dest(n, &arg, db, &err) : NULL;
+        if (!err && (!*arg || (note ? !dest || route_all(dest) : *arg == '@')))
+            err = note ? "usage: .note @ID <text>" : "usage: .banner <text> (all stations)";
+        if (!err) text_send(n, note ? T_MAIL : T_BULLETIN, dest, (const uint8_t *)arg, strlen(arg), &err);
+        if (err) con("[console] %s", err);
+        return true;
+    }
+    bool page = !strcmp(cmd, ".botinfo") || !strcmp(cmd, ".motd");
+    if (!page && strcmp(cmd, ".bots") && strcmp(cmd, ".bottree") && strcmp(cmd, ".uptime")) return false;
+    if (*arg) {
+        if (page && *arg == '@' && id_valid(arg + 1, strlen(arg + 1)) && strcmp(arg + 1, "-")) {
+            char request[32];
+            snprintf(request, sizeof request, "get @%.*s %s", (int)ID_MAX, arg + 1,
+                     !strcmp(cmd, ".motd") ? "motd" : "botinfo");
+            cmd_page(n, request);
+        } else con("[console] usage: %s%s", cmd, page ? " [@ID]" : "");
+        return true;
+    }
+    const char *peer = n->peer[0] ? n->peer : "?";
+    const char *link = n->mode == MODE_PAPER ? "paper" : n->link_up ? "up" : "down";
+    if (!strcmp(cmd, ".motd")) {
+        cmd_page(n, "show motd");
+    } else if (!strcmp(cmd, ".uptime")) {
+        unsigned long s = (unsigned long)(now_mono() - n->started_at);
+        con("[uptime] %s | %luh %02lum %02lus", n->id, s / 3600, s / 60 % 60, s % 60);
+    } else if (!strcmp(cmd, ".botinfo")) {
+        con("[botinfo] %s | TransatBBS 1.3 | %s | link %s | spool %zu | routes %u", n->id,
+            n->mode == MODE_PAPER ? "paper" : n->morse ? "morse" : "binary", link, n->spool_n, n->nfwd);
+    } else if (!strcmp(cmd, ".bots")) {
+        con("[bots] local %s | peer %s (%s)", n->id, peer, link);
+        for (size_t i = 0; i < n->heard_n; i++)
+            if (strcmp(n->heard[i].id, peer)) con("[bots] heard %s at %s", n->heard[i].id, n->heard[i].last);
+    } else {
+        con("[bottree] %s (local view)", n->id);
+        con("  %s peer %s (%s)", n->nfwd ? "|--" : "`--", peer, link);
+        for (unsigned i = 0; i < n->nfwd; i++)
+            con("  %s hand-off %s -> %s", i + 1 == n->nfwd ? "`--" : "|--",
+                n->fwd[i].ids ? n->fwd[i].ids : "default", n->fwd[i].dir);
+    }
+    return true;
 }
 
 static bool party_command(node_t *n, const char *cmd, const char *arg)
@@ -3676,7 +3727,7 @@ static void handle_command(node_t *n, char *line)
         arg = line + strlen(line);
     }
     const char *cmd = line;
-    if (*cmd == '.' && party_command(n, cmd, arg)) return;
+    if (*cmd == '.' && (party_command(n, cmd, arg) || network_command(n, cmd, arg))) return;
     if (!strcmp(cmd, "exit")) cmd = "quit";
     else if (!strcmp(cmd, "?") || !strcmp(cmd, "menu")) cmd = "help";
     for (size_t i = 0; i < MENU_N && !e; i++)
@@ -4175,6 +4226,7 @@ int main(int argc, char **argv)
     sigaction(SIGPIPE, &sa, NULL);
     atexit(key_release);
 
+    n->started_at = now_mono();
     con_init(n->id, no_color);
     cmd_help(n);
     if (n->peer[0])
@@ -13088,7 +13140,10 @@ static int script_selftest(void)
     static node_t nd;
     static char sink[16384];
     static uint8_t text[WEB_PAGE_MAX];
-    static const char *const EXAMPLE[] = { "scripts/autoreply.lua", "scripts/beacon.lua", "scripts/board.lua" };
+    static const char *const EXAMPLE[] = {
+        "scripts/autoreply.lua", "scripts/beacon.lua", "scripts/board.lua", "scripts/station.lua",
+        "scripts/handover.lua", "scripts/remind.lua", "scripts/poll.lua"
+    };
     char path[64], file[64];
     const char *tmp = getenv("TMPDIR");
     uint8_t psk[KEY_LEN] = {0};
@@ -13244,7 +13299,7 @@ static int script_selftest(void)
             script_on_page_request(&nd, "board", "eu", text, &len);
             if (g_script.error[0]) ok = false;
         }
-        if (found) fail += check("example scripts: autoreply.lua, beacon.lua, board.lua load and run", ok && found == 3);
+        if (found) fail += check("all bundled Lua examples load and run", ok && found == sizeof EXAMPLE / sizeof EXAMPLE[0]);
     }
 
     script_stop(&nd);

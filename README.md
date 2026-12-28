@@ -144,6 +144,8 @@ Two computers over a serial cable (or two USB adapters and a null-modem cable):
 +----------------------------------------------------------------------------+
 |  Type a number or a command name. A number alone asks for the text.        |
 |  Party line: .away [reason] | .back | .me <action> | .who | .seen ID       |
+|  Network: .bots | .bottree | .botinfo [@ID] | .uptime | .motd [@ID]        |
+|  Messages: .note @ID <text> | .banner <text> (all stations)                |
 |  Routed: mail @na Hello | alert @* Storm | file @na F | @- = not routed    |
 |  Pages: page publish index F.gmi | page get @na index | page show na/index |
 |  Logs: read inbox 5 | read sent | export guide.txt copy.txt                |
@@ -179,6 +181,26 @@ eu> .back @na
   Notices can be delayed. There is no polling or automatic reply.
 - With `--web PORT`, refresh the station page for the roster. Choose `.away`, `.back` (empty message)
   or `.me` in **Send** and put any destination in the separate **to** field.
+
+### Station network commands
+
+These [Eggdrop-inspired](https://docs.eggheads.org/using/botnet.html) shortcuts work in C and in the simulator.
+They use existing routing and light pages, not IRC. No station can execute a console command on another.
+For the new dot commands, build from `main` or use the live demo; the v1.3.3 binaries predate them.
+
+| Command | Effect |
+| --- | --- |
+| `.bots` | Local name, direct peer and link state, then other recently heard text sources. |
+| `.bottree` | Local line and configured hand-offs. Try it on `r1` in the relay demo. This is not a discovery scan or a global map. |
+| `.uptime` | Time since station startup (simulated time in the browser). |
+| `.botinfo` | Local version, line, link state, queued frames and forwarding rule count. |
+| `.motd` | Read the locally available `motd` page, like `page show motd`. |
+| `.botinfo @na` / `.motd @na` | Ask one station for its `botinfo` or `motd` page. Once received, use `page show na/botinfo` or `page show na/motd`. |
+| `.note @na Watch starts at 18:00` | Routed mail to one named station. No broadcast or default address. Relays can read it. |
+| `.banner Net open` | Bulletin to **all reachable stations**, even with a default destination. Do not supply an address. |
+
+The first five commands without arguments send nothing. New simulator stations include sample pages.
+In C, publish the two pages yourself or run `station.lua` and set the notice with `.setmotd Line open`.
 
 ## Relay offices and routed messages
 
@@ -301,8 +323,18 @@ end
 - **Functions:** `bbs.send`, `bbs.page_get`, `bbs.page_publish`, `bbs.print`, `bbs.status`, `bbs.read`, `bbs.write`.
 - **Sandbox:** no `io`, no `os.execute`, no `require`; files only in `data_ID/script/`; each call is limited to
   10 million instructions and the script to 16 MiB. Message text is data and is never executed.
-- Ready-to-use scripts are in [`scripts/`](scripts): an auto-responder, a beacon with a status page generated on
-  demand, and a small message board.
+
+Choose **one script per station process** with `--script scripts/NAME.lua`. The browser does not execute Lua.
+
+| Example | Try it |
+| --- | --- |
+| [autoreply.lua](scripts/autoreply.lua) | Send mail to an unattended station; it replies at most once per sender per hour. |
+| [beacon.lua](scripts/beacon.lua) | Periodic presence and `page get status`. |
+| [board.lua](scripts/board.lua) | `chat !post New shift` and `page get board`. |
+| [station.lua](scripts/station.lua) | `.setmotd West line open` locally; `.motd @na` and `.botinfo @na` from another station. |
+| [handover.lua](scripts/handover.lua) | `.handover Check spare battery`, then `.handover` for the last 12 local notes, retained across restarts. |
+| [remind.lua](scripts/remind.lua) | `.remind 600 Call relay` sets one local reminder; `.remind` checks it, `.remind cancel` clears it. |
+| [poll.lua](scripts/poll.lua) | `.poll open Change shifts?` at `na`; `chat @na !vote yes` or `chat @na !vote no` and `page get @na poll` elsewhere. `.poll close` freezes results. |
 
 Release binaries include the script engine, and so does `make`. The single-file `cc` command builds a station
 without it. Specification: [docs/TRANSAT-SCRIPT.md](docs/TRANSAT-SCRIPT.md).

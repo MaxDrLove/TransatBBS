@@ -6,7 +6,7 @@ widely known, and the interpreter is built into the program, so a script
 needs nothing else on the machine.
 
 ```sh
-./transat_bbs --node na --peer eu --serial /dev/ttyUSB0 --key-file secret.key --script autoreply.lua
+./transat_bbs --node na --peer eu --serial /dev/ttyUSB0 --key-file secret.key --script scripts/autoreply.lua
 ```
 
 The script engine is optional at build time. `make` includes it. The
@@ -100,8 +100,10 @@ files are sealed.
   memory, and its last error.
 - `script reload` loads the file again (`on_stop`, then `on_start`).
 - A line that is not a station command is offered to `on_command`. The built-in
-  `.who`, `.seen`, `.away`, `.back` and `.me` commands take precedence. Incoming
+  `.who`, `.seen`, `.away`, `.back`, `.me`, `.bots`, `.bottree`, `.botinfo`,
+  `.uptime`, `.motd`, `.note` and `.banner` commands take precedence. Incoming
   party-line notices and actions reach `on_message` as ordinary `alive` and `chat` messages.
+  Notes and banners arrive as `mail` and `bulletin`. Remote text never triggers `on_command`.
 
 ## 6. Examples
 
@@ -112,3 +114,20 @@ The `scripts/` directory holds ready-to-use scripts:
 | `autoreply.lua` | answers mail while the station is unattended |
 | `beacon.lua` | sends an `alive` note at a fixed interval and serves a `status` page generated on demand |
 | `board.lua` | a small message board driven by chat commands (`!help`, `!list`, `!read N`, `!post TEXT`), also readable as the page `board` |
+| `station.lua` | `.setmotd TEXT` publishes or replaces the public `motd` page. The `botinfo` page is generated on request: station ID, version, line speed or paper mode, and UTC time. Other pages are served normally. |
+| `handover.lua` | `.handover TEXT` appends a timestamped local shift note (240 bytes max); `.handover` prints the last 12. Stored in `handover.txt` via `bbs.write`, never posted to the line. |
+| `remind.lua` | `.remind SECONDS TEXT` sets or replaces a local reminder (1–86400 seconds). `.remind` reports time remaining; `.remind cancel` clears it. It fires on the first tick at or after the due time. |
+| `poll.lua` | `.poll open QUESTION` starts an informal yes/no poll (160 UTF-8 bytes max); `.poll` shows counts; `.poll close` freezes them. A new poll replaces a closed one. |
+
+With `poll.lua` running at `na`, other stations send `chat @na !vote yes` or
+`chat @na !vote no`. Each reported origin has one replaceable vote (up to 64
+stations). Direct traffic uses the bound peer, or a shared `?` when unbound.
+Broadcast votes are ignored. `page get @na poll` returns aggregate counts, not
+voter names. The chat messages themselves are logged normally. Origins are
+not verified individual identities; do not use this for binding decisions.
+
+Reminders and polls reset on `script reload` or restart. Handover notes and the
+published notice survive both. To try the information desk on a pair, start `na`
+with `--script scripts/station.lua`, enter `.setmotd West line open` there,
+then type `.motd @na` and `.botinfo @na` at `eu`. Read the downloaded pages
+with `page show na/motd` and `page show na/botinfo`.

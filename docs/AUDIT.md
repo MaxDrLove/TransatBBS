@@ -471,7 +471,7 @@ Measured on the V1.3 code. Every item passed.
     513 and 4096 bytes, the assembler, the markup, HTML escaping, HTTP
     request parsing;
   - TRANSAT-SCRIPT: every event and function, the sandbox, the instruction
-    and memory limits, the three example scripts.
+    and memory limits, the seven example scripts.
 - **End-to-end** (`tests/loopback.sh`, 16 sections, about 395 checks with
   the script engine):
   - sections 0–9: messages, files, noise, spool reload, garbage, VISION,
@@ -496,7 +496,8 @@ Measured on the V1.3 code. Every item passed.
     foreign `Host` refused, the session token, a message sent from the
     form, received text HTML-escaped, a page rendered, cut and oversized
     requests;
-  - section 15: the three example scripts, a syntax error, an endless loop
+  - section 15: the seven example scripts, including the station card,
+    shift log, reminder and poll, a syntax error, an endless loop
     stopped by the instruction limit, an error with its line number,
     `script reload`, `on_command`.
 - **Fuzzing.** `tests/fuzz.c` feeds valid then mutated frames of every

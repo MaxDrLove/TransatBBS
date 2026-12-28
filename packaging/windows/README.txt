@@ -68,8 +68,11 @@ Light pages and scripts (V1.3):
                                    browser on this PC: status, messages, a
                                    form to send, and the pages
   transat_bbs.exe ... --script scripts\autoreply.lua
-                                   run a Lua script (auto-responder, beacon,
-                                   message board: see the scripts folder)
+                                   run one Lua script from the scripts folder
+  Network: .bots | .bottree | .botinfo [@ID] | .motd [@ID] | .uptime
+  .note @na TEXT sends mail; .banner TEXT sends a bulletin to all stations.
+  Other scripts: beacon.lua, board.lua, station.lua (.setmotd), handover.lua
+  (.handover), remind.lua (.remind), poll.lua (.poll).
 See docs\TRANSAT-WEB.md and docs\TRANSAT-SCRIPT.md.
 
 TRANSAT-VISION commands (in a node window):
