@@ -1,12 +1,16 @@
 /*
- * TransatBBS V1.2 -- peer-to-peer BBS prototype for slow or noisy links
+ * TransatBBS V1.3 -- peer-to-peer BBS prototype for slow or noisy links
  *
- * C11 + POSIX, no third-party package. Two stations only, local TCP test
+ * C11 + POSIX, no third-party package. Two stations per line, local TCP test
  * link, 8N1 serial line, Morse telegraph line or paper telegrams. The V1.1
  * wire protocol is NOT compatible with the V1 draft (version byte 0x11).
  *
  * Build:
  *   cc -std=c11 -O2 -pthread -Wall -Wextra -o transat_bbs transat_bbs.c
+ * With the optional script engine (Lua 5.4, vendored in third_party/lua; "make" does this):
+ *   cc -std=c99 -O2 -DLUA_USE_POSIX -c -o lua_one.o third_party/lua/lua_one.c
+ *   cc -std=c11 -O2 -pthread -Wall -Wextra -DTRANSAT_LUA -Ithird_party/lua/src \
+ *      -o transat_bbs transat_bbs.c lua_one.o -lm
  *
  * Examples:
  *   ./transat_bbs --gen-key secret.key
@@ -40,6 +44,56 @@
  *   ./transat_bbs --node eu --server 9001 --morse 20 --noise 150 --key-file secret.key
  *   ./transat_bbs --node eu --paper --key-file secret.key
  *   ./transat_bbs --key-print secret.key        (paper key sheet)
+ *
+ * TRANSAT-NET (section 20, docs/TRANSAT-NET.md): --peer ID gives each
+ * direction of a line its own keys, SHA-256(label || psk || from || 00 || to),
+ * so a frame or an ACK cannot be reflected or replayed the other way. A
+ * message may be routed ("mail @na Hello", flag 0x02, plaintext header
+ * ttl | origin | dest). A relay office runs one process per line; the
+ * processes hand routed messages to each other through data_ID/outbox/
+ * (custody: a frame is acknowledged once it is durable at the next hop).
+ * The sequence numbers accepted from the peer are kept in data_ID/seen
+ * (4096-frame replay window that survives a restart; console: resync).
+ *   ./transat_bbs --node eu --peer r1 --server 9000 --key-file east.key
+ *   ./transat_bbs --node r1 --peer eu --client 127.0.0.1:9000 --key-file east.key --forward data_r2
+ *   ./transat_bbs --node r2 --peer na --server 9001 --key-file west.key --forward data_r1
+ *   ./transat_bbs --node na --peer r2 --client 127.0.0.1:9001 --key-file west.key
+ *   then on eu: mail @na Hello across the office     (alert @* ...: every station)
+ *
+ * TRANSAT-VAULT (section 21, docs/TRANSAT-VAULT.md): a passphrase seals the
+ * key file (PBKDF2-HMAC-SHA256, 100-byte file "TBK1"), and a station started
+ * with a sealed key keeps what it stores encrypted and authenticated: logs
+ * (data_ID/NAME.log.tbv, one record per line), received files and images
+ * (NAME.tbv, random access while the blocks arrive), relay hand-offs.
+ * The passphrase is typed without echo or read from --pass-file FILE.
+ *   ./transat_bbs --gen-key secret.key --seal
+ *   ./transat_bbs --node eu --peer na --server 9000 --key-file secret.key
+ *   then in the console: read inbox 5 | export guide.txt /tmp/guide.txt
+ *   ./transat_bbs --node eu --key-file secret.key --vault-read inbox 20
+ *   ./transat_bbs --key-seal old.key sealed.key   (--key-unseal: the reverse)
+ *   ./transat_bbs --line-test --serial /dev/ttyUSB0 --keying rts   (field check
+ *   of a keyed line: modem lines, loopback plug, timing of the edges)
+ *
+ * TRANSAT-WEB (section 22, docs/TRANSAT-WEB.md): light pages over the slow
+ * link. A page is 1 to 4096 bytes of text in a line-based markup (headings,
+ * lists, quotations, links, preformatted blocks), published in
+ * data_ID/www/NAME.gmi. Frame type 10 (web-get) asks for a page, type 11
+ * (web-page) carries it in parts of 512 bytes with a CRC-16 of the whole
+ * page; both are ordinary spooled frames, routed or not, on every kind of
+ * line. Received pages are kept in data_ID/web/STATION/NAME.gmi (sealed
+ * files in a vault). --web PORT serves the station page to a browser on this
+ * machine (HTTP on 127.0.0.1 only, no JavaScript): status, last messages, a
+ * form to send, the pages.
+ *   in the console: page publish index home.gmi | page get @na index
+ *                   page send @* notice | page show na/index | page
+ *   ./transat_bbs --node eu --peer na --server 9000 --key-file secret.key --web 8080
+ *
+ * TRANSAT-SCRIPT (section 23, docs/TRANSAT-SCRIPT.md): --script FILE runs
+ * one Lua 5.4 script in a sandbox (no io, no os.execute, instruction and
+ * memory limits): events on_message, on_tick, on_page_request..., functions
+ * bbs.send, bbs.page_publish, bbs.read, bbs.write... Only in a binary built
+ * with -DTRANSAT_LUA (see Build); examples in scripts/.
+ *   ./transat_bbs --node na --peer eu --client 127.0.0.1:9000 --key-file secret.key --script scripts/autoreply.lua
  *
  * PROTOTYPE: hand-written cryptography, not audited, no certified
  * security. See the known limitations in the documentation.
@@ -87,10 +141,19 @@
 #include <unistd.h>
 #endif
 
+#if defined(TRANSAT_LUA)            /* optional script engine, docs/TRANSAT-SCRIPT.md */
+#include <setjmp.h>
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
+#endif
+
 #if defined(__GNUC__)
 #define PRINTF_LIKE(a, b) __attribute__((format(printf, a, b)))
+#define NOINLINE __attribute__((noinline))
 #else
 #define PRINTF_LIKE(a, b)
+#define NOINLINE
 #endif
 
 /* ====================================================================
@@ -110,8 +173,34 @@
 #define MAX_RAW         1100u   /* maximum plaintext of a frame */
 #define MAX_FRAME       (FRAME_OVERHEAD + MAX_RAW)
 #define FLAG_LZ77       0x01u
+#define FLAG_ROUTED     0x02u   /* TRANSAT-NET: the plaintext starts with a routing header */
+#define FLAG_MASK       (FLAG_LZ77 | FLAG_ROUTED)
+#define ID_MAX          16u     /* station identifier [A-Za-z0-9_-]{1,16} */
+#define ROUTE_HDR_MAX   (2u + 2u * ID_MAX)              /* 34 bytes */
+#define TTL_DEFAULT     7u
+#define TTL_MAX         15u
+#define FWD_MAX         8u      /* --forward entries */
+#define FWD_DIR_MAX     100u    /* longest --forward directory name */
+#define HOF_MAX         (MAX_RAW + 64u)                 /* largest hand-off entry accepted */
+#define HOF_NAME_MAX    48u     /* "%016llx-%s-%08x.hof" is at most 46 characters */
+#define SEEN_WINDOW     4096u   /* replay window, in sequence numbers */
+#define SEEN_COMPACT    (64u * 1024u)                   /* journal size that triggers a rewrite */
+#define SEQ_AHEAD_MAX   4000u   /* sender: numbering never further ahead of the oldest unacknowledged frame */
+#define PASS_MIN        8u      /* TRANSAT-VAULT passphrase, bytes */
+#define PASS_MAX        255u
+#define VAULT_ITER      200000u /* PBKDF2 iterations of new files */
+#define VAULT_ITER_MIN  1000u   /* accepted when reading */
+#define VAULT_ITER_MAX  10000000u
+#define VSALT_LEN       16u
+#define SKEY_LEN        100u    /* sealed key file: "TBK1" | iterations | salt | nonce | ct(32) | tag(32) */
+#define VID_LEN         56u     /* data_ID/vault.id: "TBS1" | iterations | salt | check(32) */
+#define VLOG_MAX        8192u   /* longest line of a log record */
+#define VLOG_TAG        16u
+#define VLOG_OVERHEAD   (2u + NONCE_LEN + VLOG_TAG)     /* len | nonce | ... | tag */
+#define VFILE_HDR       (4u + NONCE_LEN)                /* "TBF1" | nonce */
+#define VFILE_OVERHEAD  (VFILE_HDR + MAC_LEN)
+#define HOF_SEALED_MIN  (5u + NONCE_LEN + 1u + MAC_LEN) /* "TBH1" 01 | nonce | type | tag */
 #define NPRIO           4
-#define DEDUP_SIZE      4096
 #define FILE_BLOCK      256u
 #define FILE_MAX        (200u * 1024u)                 /* 200 KiB */
 #define FILE_MAX_BLOCKS (FILE_MAX / FILE_BLOCK)        /* 800 */
@@ -119,6 +208,22 @@
 #define SPOOL_MAX_FRAMES 4096u                         /* spool quota */
 #define SPOOL_MAX_BYTES  (4u * 1024u * 1024u)
 #define M32_ALPHABET    "ETIANSMURDHWKGVFLB5OPXCZ46JYQ372"   /* TRANSAT-MORSE letters */
+#define WEB_NAME_MAX    24u     /* TRANSAT-WEB page name [a-z0-9_-]{1,24} */
+#define WEB_PAGE_MAX    4096u   /* bytes of a page */
+#define WEB_PART        512u    /* bytes of a part; the last part holds the rest */
+#define WEB_PARTS_MAX   (WEB_PAGE_MAX / WEB_PART)       /* 8 */
+#define WEB_PART_LEN    (6u + WEB_NAME_MAX + WEB_PART)  /* longest web-page plaintext */
+#define WEB_ASM_MAX     4u      /* pages assembled at a time */
+#define WEB_CACHE_MAX   (1024u * 1024u)                 /* received pages kept, in total */
+#define WEB_CONN_MAX    4u      /* gateway (--web): connections served at a time */
+#define WEB_REQ_MAX     8192u   /* request head + body */
+#define WEB_REQ_TIME    5.0     /* seconds a request may take to arrive */
+#define WEB_TOKEN_LEN   32u     /* session token of the forms, hex */
+#define SCRIPT_STEPS    10000000    /* TRANSAT-SCRIPT: VM instructions per event call */
+#define SCRIPT_MEM_MAX  (16u * 1024u * 1024u)           /* memory of the script */
+#define SCRIPT_RATE     30u     /* bbs.send: messages per minute */
+#define SCRIPT_FILE_MAX (64u * 1024u)                   /* a file of data_ID/script/ */
+#define SCRIPT_NAME_MAX 32u     /* its name [A-Za-z0-9._-]{1,32} */
 
 /* Field offsets in the header */
 #define OFF_VERSION 2
@@ -133,7 +238,8 @@
 
 enum frame_type {
     T_MAIL = 1, T_BULLETIN, T_ALERT, T_ALIVE, T_CHAT,
-    T_FILE_META, T_FILE_BLOCK, T_FILE_END, T_ACK
+    T_FILE_META, T_FILE_BLOCK, T_FILE_END, T_ACK,
+    T_WEB_GET, T_WEB_PAGE           /* TRANSAT-WEB: 10 asks for a page, 11 carries one part of it */
 };
 
 static const char *type_name(unsigned t)
@@ -148,6 +254,8 @@ static const char *type_name(unsigned t)
     case T_FILE_BLOCK: return "file-block";
     case T_FILE_END:   return "file-end";
     case T_ACK:        return "ack";
+    case T_WEB_GET:    return "web-get";
+    case T_WEB_PAGE:   return "web-page";
     default:           return "?";
     }
 }
@@ -159,9 +267,16 @@ static uint8_t type_prio(unsigned t)
     case T_ALERT: case T_ACK:                      return 0;
     case T_CHAT:                                   return 1;
     case T_MAIL: case T_BULLETIN: case T_ALIVE:    return 2;
-    default:                                       return 3;   /* files */
+    case T_WEB_GET:                                return 2;
+    default:                                       return 3;   /* files, pages */
     }
 }
+
+/* The frame types of the wire: 1..11 */
+static bool type_valid(unsigned t) { return t >= T_MAIL && t <= T_WEB_PAGE; }
+
+/* A data frame: spooled, acknowledged, routed or not (every type but the ACK) */
+static bool type_data(unsigned t) { return type_valid(t) && t != T_ACK; }
 
 /* ====================================================================
  * 1. Utilities
@@ -188,10 +303,16 @@ static void put_le32(uint8_t *p, uint32_t v)
     p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 
+/* Zeroes key material and plaintext in a way the compiler cannot remove */
 static void secure_zero(void *p, size_t n)
 {
+#if defined(__GNUC__)
+    memset(p, 0, n);
+    __asm__ __volatile__("" : : "r"(p) : "memory");     /* the memory is "read" here: the memset stays */
+#else
     volatile uint8_t *v = p;
     while (n--) *v++ = 0;
+#endif
 }
 
 /* Constant-time comparison (MAC) */
@@ -286,28 +407,40 @@ static const uint32_t K256[64] = {
 
 #define ROR32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
 
+/* One round on the working variables v[0..7] = a..h. They are not moved:
+ * their roles rotate from one round to the next. */
+#define SHA256_ROUND(a, b, c, d, e, f, g, hh, i) do { \
+    uint32_t t1 = v[hh] + (ROR32(v[e], 6) ^ ROR32(v[e], 11) ^ ROR32(v[e], 25)) + \
+                  ((v[e] & v[f]) ^ (~v[e] & v[g])) + K256[i] + w[i]; \
+    uint32_t t2 = (ROR32(v[a], 2) ^ ROR32(v[a], 13) ^ ROR32(v[a], 22)) + \
+                  ((v[a] & v[b]) ^ (v[a] & v[c]) ^ (v[b] & v[c])); \
+    v[d] += t1; \
+    v[hh] = t1 + t2; \
+} while (0)
+
 static void sha256_compress(uint32_t h[8], const uint8_t blk[64])
 {
-    uint32_t w[64];
+    uint32_t w[64], v[8];                               /* schedule; working variables a..h */
     for (int i = 0; i < 16; i++) w[i] = get_be32(blk + 4 * i);
     for (int i = 16; i < 64; i++) {
         uint32_t s0 = ROR32(w[i - 15], 7) ^ ROR32(w[i - 15], 18) ^ (w[i - 15] >> 3);
         uint32_t s1 = ROR32(w[i - 2], 17) ^ ROR32(w[i - 2], 19) ^ (w[i - 2] >> 10);
         w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
-    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-    for (int i = 0; i < 64; i++) {
-        uint32_t S1 = ROR32(e, 6) ^ ROR32(e, 11) ^ ROR32(e, 25);
-        uint32_t ch = (e & f) ^ (~e & g);
-        uint32_t t1 = hh + S1 + ch + K256[i] + w[i];
-        uint32_t S0 = ROR32(a, 2) ^ ROR32(a, 13) ^ ROR32(a, 22);
-        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = S0 + maj;
-        hh = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
+    for (int i = 0; i < 8; i++) v[i] = h[i];
+    for (int i = 0; i < 64; i += 8) {
+        SHA256_ROUND(0, 1, 2, 3, 4, 5, 6, 7, i);
+        SHA256_ROUND(7, 0, 1, 2, 3, 4, 5, 6, i + 1);
+        SHA256_ROUND(6, 7, 0, 1, 2, 3, 4, 5, i + 2);
+        SHA256_ROUND(5, 6, 7, 0, 1, 2, 3, 4, i + 3);
+        SHA256_ROUND(4, 5, 6, 7, 0, 1, 2, 3, i + 4);
+        SHA256_ROUND(3, 4, 5, 6, 7, 0, 1, 2, i + 5);
+        SHA256_ROUND(2, 3, 4, 5, 6, 7, 0, 1, i + 6);
+        SHA256_ROUND(1, 2, 3, 4, 5, 6, 7, 0, i + 7);
     }
-    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
-    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    for (int i = 0; i < 8; i++) h[i] += v[i];
+    secure_zero(w, sizeof w);                           /* both hold message (or key) material */
+    secure_zero(v, sizeof v);
 }
 
 static void sha256_init(sha256_ctx *c)
@@ -362,31 +495,104 @@ static void sha256(const void *data, size_t n, uint8_t out[32])
 }
 
 /* ====================================================================
- * 4. HMAC-SHA256 (RFC 2104)
+ * 4. HMAC-SHA256 (RFC 2104) and PBKDF2-HMAC-SHA256 (RFC 8018)
  * ==================================================================== */
+
+typedef struct {
+    sha256_ctx in;          /* inner hash, key ^ ipad already absorbed */
+    uint8_t    opad[64];    /* key ^ opad */
+} hmac_ctx;
+
+static void hmac_init(hmac_ctx *c, const uint8_t *key, size_t klen)
+{
+    uint8_t k0[64] = {0}, pad[64];
+    if (klen > 64) sha256(key, klen, k0);
+    else memcpy(k0, key, klen);
+    for (int i = 0; i < 64; i++) {
+        pad[i] = (uint8_t)(k0[i] ^ 0x36);
+        c->opad[i] = (uint8_t)(k0[i] ^ 0x5c);
+    }
+    sha256_init(&c->in);
+    sha256_update(&c->in, pad, 64);
+    secure_zero(k0, sizeof k0);
+    secure_zero(pad, sizeof pad);
+}
+
+static void hmac_update(hmac_ctx *c, const void *data, size_t n)
+{
+    sha256_update(&c->in, data, n);
+}
+
+static void hmac_final(hmac_ctx *c, uint8_t out[32])
+{
+    uint8_t inner[32];
+    sha256_ctx o;
+    sha256_final(&c->in, inner);
+    sha256_init(&o);
+    sha256_update(&o, c->opad, 64);
+    sha256_update(&o, inner, 32);
+    sha256_final(&o, out);
+    secure_zero(inner, sizeof inner);
+    secure_zero(c, sizeof *c);
+}
 
 static void hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *msg, size_t mlen,
                         uint8_t out[32])
 {
-    uint8_t k0[64] = {0}, pad[64], inner[32];
-    sha256_ctx c;
-    if (klen > 64) sha256(key, klen, k0);
-    else memcpy(k0, key, klen);
+    hmac_ctx c;
+    hmac_init(&c, key, klen);
+    hmac_update(&c, msg, mlen);
+    hmac_final(&c, out);
+}
 
-    for (int i = 0; i < 64; i++) pad[i] = (uint8_t)(k0[i] ^ 0x36);
-    sha256_init(&c);
-    sha256_update(&c, pad, 64);
-    sha256_update(&c, msg, mlen);
-    sha256_final(&c, inner);
-
-    for (int i = 0; i < 64; i++) pad[i] = (uint8_t)(k0[i] ^ 0x5c);
-    sha256_init(&c);
-    sha256_update(&c, pad, 64);
-    sha256_update(&c, inner, 32);
-    sha256_final(&c, out);
-
-    secure_zero(k0, sizeof k0);
-    secure_zero(pad, sizeof pad);
+/* PBKDF2 (RFC 8018 section 5.2), any output length. The two pad blocks of
+ * the passphrase are compressed once; every further iteration is then two
+ * compressions of a 32-byte message (TRANSAT-VAULT section 1). */
+static void pbkdf2_sha256(const uint8_t *pass, size_t plen, const uint8_t *salt, size_t slen, uint32_t iter,
+                          uint8_t *out, size_t olen)
+{
+    hmac_ctx base, c;
+    sha256_ctx o;
+    uint32_t hi[8], ho[8], st[8];
+    uint8_t u[32], t[32], blk[64], be[4];
+    hmac_init(&base, pass, plen);
+    memcpy(hi, base.in.h, sizeof hi);
+    sha256_init(&o);
+    sha256_update(&o, base.opad, 64);
+    memcpy(ho, o.h, sizeof ho);
+    secure_zero(&o, sizeof o);
+    memset(blk, 0, sizeof blk);
+    blk[32] = 0x80;
+    blk[62] = 0x03;                                     /* (64 + 32) bytes = 768 bits */
+    for (uint32_t i = 1; olen > 0; i++) {
+        size_t take = olen < 32 ? olen : 32;
+        c = base;
+        put_be32(be, i);
+        hmac_update(&c, salt, slen);
+        hmac_update(&c, be, sizeof be);
+        hmac_final(&c, u);
+        memcpy(t, u, sizeof t);
+        for (uint32_t k = 1; k < iter; k++) {
+            memcpy(blk, u, 32);
+            memcpy(st, hi, sizeof st);
+            sha256_compress(st, blk);
+            for (int j = 0; j < 8; j++) put_be32(blk + 4 * j, st[j]);
+            memcpy(st, ho, sizeof st);
+            sha256_compress(st, blk);
+            for (int j = 0; j < 8; j++) put_be32(u + 4 * j, st[j]);
+            for (int j = 0; j < 32; j++) t[j] ^= u[j];
+        }
+        memcpy(out, t, take);
+        out += take;
+        olen -= take;
+    }
+    secure_zero(&base, sizeof base);
+    secure_zero(hi, sizeof hi);
+    secure_zero(ho, sizeof ho);
+    secure_zero(st, sizeof st);
+    secure_zero(u, sizeof u);
+    secure_zero(t, sizeof t);
+    secure_zero(blk, sizeof blk);
 }
 
 /* ====================================================================
@@ -422,6 +628,7 @@ static void chacha20_block(const uint8_t key[32], uint32_t counter, const uint8_
     }
     for (int i = 0; i < 16; i++) put_le32(out + 4 * i, x[i] + s[i]);
     secure_zero(x, sizeof x);
+    secure_zero(s, sizeof s);                           /* the initial state holds the key */
 }
 
 /* Encryption and decryption are the same operation (keystream XOR) */
@@ -522,14 +729,14 @@ static int lz77_decompress(const uint8_t *in, size_t n, uint8_t *out, size_t exp
  * 7. Frames: encoding, CRC then HMAC verification, opening
  * ==================================================================== */
 
-typedef struct {
+typedef struct {                    /* the keys of ONE direction of a line */
     uint8_t enc[KEY_LEN];
     uint8_t mac[KEY_LEN];
     uint8_t venc[KEY_LEN];          /* TRANSAT-VISION compact frames */
     uint8_t vmac[KEY_LEN];
     uint8_t menc[KEY_LEN];          /* TRANSAT-MORSE M-frames */
     uint8_t mmac[KEY_LEN];
-    char    kc[6];                  /* TRANSAT-MORSE key check code, 5 letters */
+    char    kc[6];                  /* key check code, 5 letters (the same in both directions) */
 } keys_t;
 
 typedef struct {
@@ -540,46 +747,91 @@ typedef struct {
 
 enum { FR_OK = 0, FR_CRC, FR_MAC };
 
+#define ID_ALPHABET "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+
+/* Station identifier [A-Za-z0-9_-]{1,16}, given as len bytes */
+static bool id_valid(const char *s, size_t len)
+{
+    if (len < 1 || len > ID_MAX) return false;
+    for (size_t i = 0; i < len; i++)
+        if (s[i] == '\0' || !strchr(ID_ALPHABET, s[i])) return false;
+    return true;
+}
+
 /* Simple SHA-256 derivation with domain separation.
  * The two V1.1 labels are wire constants kept verbatim (they are French
  * words): changing them would break interoperability. The TRANSAT-VISION
- * and TRANSAT-MORSE labels give the compact frames keys of their own. */
-static void derive_one(const char *label, const uint8_t psk[KEY_LEN], uint8_t out[KEY_LEN])
+ * and TRANSAT-MORSE labels give the compact frames keys of their own.
+ * TRANSAT-NET: with the two station names, SHA-256(label || psk || a || 00 || b);
+ * without them (a = NULL) the V1.2 form SHA-256(label || psk). */
+static void derive_one(const char *label, const uint8_t psk[KEY_LEN], const char *a, const char *b,
+                       uint8_t out[KEY_LEN])
 {
+    static const uint8_t sep = 0;
     sha256_ctx c;
     sha256_init(&c);
     sha256_update(&c, label, strlen(label));
     sha256_update(&c, psk, KEY_LEN);
+    if (a && b) {
+        sha256_update(&c, a, strlen(a));
+        sha256_update(&c, &sep, 1);
+        sha256_update(&c, b, strlen(b));
+    }
     sha256_final(&c, out);
+}
+
+/* Key check code: the two names in ascending byte order, so that both
+ * stations show the same 5 letters; NULL names give the V1.2 code. */
+static void key_check(const uint8_t psk[KEY_LEN], const char *a, const char *b, char kc[6])
+{
+    uint8_t d[KEY_LEN];
+    bool swap = a && b && strcmp(a, b) > 0;
+    derive_one("TRANSAT-MORSE/1/key-check", psk, swap ? b : a, swap ? a : b, d);
+    uint32_t v = get_be32(d);                /* first 25 bits = 5 MORSE-32 letters */
+    for (int i = 0; i < 5; i++) kc[i] = M32_ALPHABET[(v >> (27 - 5 * i)) & 31u];
+    kc[5] = '\0';
+    secure_zero(d, sizeof d);
+}
+
+/* Keys of the direction from -> to (both NULL: the V1.2 keys, the same both ways) */
+static void keys_derive_dir(const uint8_t psk[KEY_LEN], const char *from, const char *to, keys_t *k)
+{
+    derive_one("TRANSAT-BBS/1.1/chiffrement", psk, from, to, k->enc);
+    derive_one("TRANSAT-BBS/1.1/authentification", psk, from, to, k->mac);
+    derive_one("TRANSAT-VISION/1/encryption", psk, from, to, k->venc);
+    derive_one("TRANSAT-VISION/1/authentication", psk, from, to, k->vmac);
+    derive_one("TRANSAT-MORSE/1/encryption", psk, from, to, k->menc);
+    derive_one("TRANSAT-MORSE/1/authentication", psk, from, to, k->mmac);
+    key_check(psk, from, to, k->kc);
 }
 
 static void keys_derive(const uint8_t psk[KEY_LEN], keys_t *k)
 {
-    derive_one("TRANSAT-BBS/1.1/chiffrement", psk, k->enc);
-    derive_one("TRANSAT-BBS/1.1/authentification", psk, k->mac);
-    derive_one("TRANSAT-VISION/1/encryption", psk, k->venc);
-    derive_one("TRANSAT-VISION/1/authentication", psk, k->vmac);
-    derive_one("TRANSAT-MORSE/1/encryption", psk, k->menc);
-    derive_one("TRANSAT-MORSE/1/authentication", psk, k->mmac);
-    uint8_t d[KEY_LEN];
-    derive_one("TRANSAT-MORSE/1/key-check", psk, d);
-    uint32_t v = get_be32(d);                /* first 25 bits = 5 MORSE-32 letters */
-    for (int i = 0; i < 5; i++) k->kc[i] = M32_ALPHABET[(v >> (27 - 5 * i)) & 31u];
-    k->kc[5] = '\0';
-    secure_zero(d, sizeof d);
+    keys_derive_dir(psk, NULL, NULL, k);
 }
 
-/* Builds a complete frame into out (MAX_FRAME bytes). Returns its size. */
-static size_t frame_encode(const keys_t *k, uint8_t type, uint8_t prio, uint32_t seq, uint32_t ts,
-                           const uint8_t nonce[NONCE_LEN], const uint8_t *plain, size_t plen,
-                           uint8_t *out)
+/* Sending and receiving keys of station own on its line to peer.
+ * No peer (NULL or ""): both sets are the V1.2 keys. */
+static void keys_pair(const uint8_t psk[KEY_LEN], const char *own, const char *peer, keys_t *tx, keys_t *rx)
+{
+    bool bound = own && peer && *own && *peer;
+    keys_derive_dir(psk, bound ? own : NULL, bound ? peer : NULL, tx);
+    keys_derive_dir(psk, bound ? peer : NULL, bound ? own : NULL, rx);
+}
+
+/* Builds a complete frame into out (MAX_FRAME bytes). Returns its size.
+ * extra: FLAG_ROUTED when plain starts with a routing header, else 0. */
+static size_t frame_encode_flags(const keys_t *k, uint8_t type, uint8_t prio, uint8_t extra, uint32_t seq,
+                                 uint32_t ts, const uint8_t nonce[NONCE_LEN], const uint8_t *plain,
+                                 size_t plen, uint8_t *out)
 {
     uint8_t packed[MAX_RAW];
     const uint8_t *body = plain;
     size_t blen = plen;
-    uint8_t flags = 0;
+    uint8_t flags = extra & FLAG_ROUTED;
 
     if (plen > MAX_RAW) return 0;
+    if (type == T_ACK) flags = 0;      /* ACKs are never routed */
     if (plen >= 8) {   /* LZ77 only if the result is shorter */
         size_t c = lz77_compress(plain, plen, packed, plen - 1);
         if (c > 0) {
@@ -606,6 +858,13 @@ static size_t frame_encode(const keys_t *k, uint8_t type, uint8_t prio, uint32_t
     return HDR_LEN + blen + MAC_LEN + CRC_LEN;
 }
 
+static size_t frame_encode(const keys_t *k, uint8_t type, uint8_t prio, uint32_t seq, uint32_t ts,
+                           const uint8_t nonce[NONCE_LEN], const uint8_t *plain, size_t plen,
+                           uint8_t *out)
+{
+    return frame_encode_flags(k, type, prio, 0, seq, ts, nonce, plain, plen, out);
+}
+
 /* Header plausibility check (before waiting for the rest) */
 static int frame_header_parse(const uint8_t *b, frame_hdr_t *h)
 {
@@ -619,9 +878,10 @@ static int frame_header_parse(const uint8_t *b, frame_hdr_t *h)
     h->clen = get_be16(b + OFF_CLEN);
     h->rawlen = get_be16(b + OFF_RAWLEN);
     if (h->version != PROTO_VERSION) return -1;
-    if (h->type < T_MAIL || h->type > T_ACK) return -1;
+    if (!type_valid(h->type)) return -1;
     if (h->prio >= NPRIO) return -1;
-    if (h->flags & ~FLAG_LZ77) return -1;
+    if (h->flags & ~FLAG_MASK) return -1;
+    if (h->type == T_ACK && (h->flags & FLAG_ROUTED)) return -1;
     if (h->clen > MAX_RAW || h->rawlen > MAX_RAW) return -1;
     if (h->flags & FLAG_LZ77) {
         if (h->clen == 0 || h->clen >= h->rawlen) return -1;
@@ -654,10 +914,125 @@ static int frame_open(const keys_t *k, const uint8_t *b, const frame_hdr_t *h, u
     return rc;
 }
 
+/* --- TRANSAT-NET routing header (spec section 3.2), first bytes of a routed plaintext:
+ *     ttl<<4 | olen-1,  0<<4 | dlen-1,  origin,  dest ("*" = every station) --- */
+
+typedef struct {
+    uint8_t ttl;
+    size_t  hlen;                       /* header bytes before the body */
+    char    origin[ID_MAX + 1], dest[ID_MAX + 1];
+    char    via[ID_MAX + 1];            /* sibling process that handed the message over, "" = the line */
+} route_t;
+
+static bool route_all(const char *dest) { return dest[0] == '*' && dest[1] == '\0'; }
+
+/* Writes the header (at most ROUTE_HDR_MAX bytes); returns its length, 0 if a name is invalid */
+static size_t route_put(uint8_t *out, unsigned ttl, const char *origin, const char *dest)
+{
+    size_t ol = strlen(origin), dl = strlen(dest);
+    if (ttl > TTL_MAX || !id_valid(origin, ol) || !(route_all(dest) || id_valid(dest, dl))) return 0;
+    out[0] = (uint8_t)(ttl << 4 | (ol - 1));
+    out[1] = (uint8_t)(dl - 1);
+    memcpy(out + 2, origin, ol);
+    memcpy(out + 2 + ol, dest, dl);
+    return 2 + ol + dl;
+}
+
+/* Returns 0, or -1 when the header is malformed */
+static int route_parse(const uint8_t *p, size_t len, route_t *r)
+{
+    memset(r, 0, sizeof *r);
+    if (len < 2 || (p[1] & 0xF0u)) return -1;
+    size_t ol = (p[0] & 15u) + 1u, dl = (p[1] & 15u) + 1u;
+    if (len < 2 + ol + dl) return -1;
+    const char *o = (const char *)p + 2, *d = o + ol;
+    if (!id_valid(o, ol) || !((dl == 1 && d[0] == '*') || id_valid(d, dl))) return -1;
+    r->ttl = p[0] >> 4;
+    r->hlen = 2 + ol + dl;
+    memcpy(r->origin, o, ol);
+    memcpy(r->dest, d, dl);
+    return 0;
+}
+
+/* --- TRANSAT-NET replay window (spec section 5): newest accepted seq and
+ *     one bit for each of newest-4095 .. newest, serial arithmetic --- */
+
+typedef struct {
+    bool     have;                      /* false: no state yet, everything is new */
+    uint32_t newest;
+    uint8_t  bits[SEEN_WINDOW / 8];     /* bit seq % 4096 */
+} seen_t;
+
+enum { SEEN_NEW = 0, SEEN_DUP, SEEN_REPLAY };
+
+/* Serial arithmetic: a is ahead of b when (int32)(a - b) > 0 */
+static bool seq_ahead(uint32_t a, uint32_t b)
+{
+    return (uint32_t)(a - b - 1u) < 0x7FFFFFFFu;
+}
+
+static int seen_check(const seen_t *s, uint32_t seq)
+{
+    if (!s->have || seq_ahead(seq, s->newest)) return SEEN_NEW;
+    if (s->newest - seq >= SEEN_WINDOW) return SEEN_REPLAY;
+    return (s->bits[(seq % SEEN_WINDOW) / 8] >> (seq % 8)) & 1u ? SEEN_DUP : SEEN_NEW;
+}
+
+/* Records an accepted seq (seen_check said SEEN_NEW); the window slides when seq is ahead */
+static void seen_mark(seen_t *s, uint32_t seq)
+{
+    if (!s->have) {
+        memset(s->bits, 0, sizeof s->bits);
+        s->have = true;
+        s->newest = seq;
+    } else if (seq_ahead(seq, s->newest)) {
+        uint32_t step = seq - s->newest;
+        if (step >= SEEN_WINDOW) {
+            memset(s->bits, 0, sizeof s->bits);
+        } else {
+            for (uint32_t i = 1; i <= step; i++) {
+                uint32_t q = s->newest + i;
+                s->bits[(q % SEEN_WINDOW) / 8] &= (uint8_t)~(1u << (q % 8));
+            }
+        }
+        s->newest = seq;
+    } else if (s->newest - seq >= SEEN_WINDOW) {
+        return;
+    }
+    s->bits[(seq % SEEN_WINDOW) / 8] |= (uint8_t)(1u << (seq % 8));
+}
+
+/* Journal image (big-endian seqs in acceptance order) -> state. A trailing
+ * partial entry is ignored; returns the bytes used. */
+static size_t seen_apply(seen_t *s, const uint8_t *j, size_t len)
+{
+    size_t off = 0;
+    for (; off + 4 <= len; off += 4) {
+        uint32_t seq = get_be32(j + off);
+        if (seen_check(s, seq) == SEEN_NEW) seen_mark(s, seq);
+    }
+    return off;
+}
+
+/* State -> compact journal image, oldest first; out holds 4 * SEEN_WINDOW bytes */
+static size_t seen_dump(const seen_t *s, uint8_t *out)
+{
+    size_t len = 0;
+    if (!s->have) return 0;
+    for (uint32_t back = SEEN_WINDOW; back-- > 0;) {
+        uint32_t seq = s->newest - back;
+        if (!((s->bits[(seq % SEEN_WINDOW) / 8] >> (seq % 8)) & 1u)) continue;
+        put_be32(out + len, seq);
+        len += 4;
+    }
+    return len;
+}
+
 /* ====================================================================
  * 8. Self-tests: ./transat_bbs --selftest
  *    FIPS 180-4, RFC 4231 and RFC 8439 vectors, CRC32 "123456789",
- *    LZ77 round trips and frame error detection.
+ *    LZ77 round trips and frame error detection; then the VISION, MORSE,
+ *    NET, VAULT, WEB and SCRIPT groups (sections 16, 18, 20, 21, 22 and 23).
  * ==================================================================== */
 
 static size_t hex2bin(const char *hex, uint8_t *out, size_t cap)
@@ -693,6 +1068,10 @@ static uint32_t test_rng(uint32_t *s)   /* deterministic xorshift32 for the test
 
 static int vision_selftest(void);       /* section 16 */
 static int morse_selftest(void);        /* section 18 */
+static int net_selftest(void);          /* section 20 */
+static int vault_selftest(void);        /* section 21 */
+static int web_selftest(void);          /* section 22 */
+static int script_selftest(void);       /* section 23 */
 
 static int selftest(void)
 {
@@ -700,7 +1079,7 @@ static int selftest(void)
     uint8_t out[1200], buf[1200], key[64], msg[256];
     size_t n;
 
-    printf("TransatBBS V1.2 -- self-tests\n");
+    printf("TransatBBS V1.3 -- self-tests\n");
 
     fail += check("CRC32(\"123456789\") = cbf43926",
                   crc32_ieee((const uint8_t *)"123456789", 9) == 0xCBF43926u);
@@ -788,7 +1167,7 @@ static int selftest(void)
         keys_t k;
         frame_hdr_t h;
         uint8_t psk[32], nonce[12], frame[MAX_FRAME], plain[MAX_RAW];
-        const char *txt = "Bonjour Bonjour Bonjour TRANSAT";
+        const char *txt = "Hello Hello Hello TRANSAT";
         char hex[2 * MAX_FRAME + 1];
         for (int i = 0; i < 32; i++) psk[i] = (uint8_t)i;
         for (int i = 0; i < 12; i++) nonce[i] = (uint8_t)i;
@@ -819,6 +1198,10 @@ static int selftest(void)
 
     fail += vision_selftest();
     fail += morse_selftest();
+    fail += net_selftest();
+    fail += vault_selftest();
+    fail += web_selftest();
+    fail += script_selftest();
 
     printf("%s: %d failure(s)\n", fail ? "FAILURE" : "SUCCESS", fail);
     return fail;
@@ -849,16 +1232,61 @@ typedef struct {
     uint16_t nblocks, received;
     int      fd;
     char     name[FILE_NAME_MAX + 1];
+    char     origin[ID_MAX + 1];    /* routed transfer: where it comes from */
     char     part_path[160];
+    bool     sealed;                /* TRANSAT-VAULT: the partial file is a sealed file ("TBF1") */
+    uint8_t  nonce[NONCE_LEN];
     uint8_t  got[FILE_MAX_BLOCKS / 8 + 1];
 } rx_file_t;
 
 typedef struct {
     unsigned long tx_frames, tx_retrans, tx_acks, tx_bytes;
     unsigned long rx_frames, rx_bytes, rx_acks, rx_crc, rx_mac, rx_malformed, rx_dup, rx_orphans;
+    unsigned long rx_replay;
     unsigned long rx_vframes;
     unsigned long m_fixed, m_erased, m_blocks_lost, m_bad, m_timeouts;   /* TRANSAT-MORSE */
+    unsigned long r_forwarded, r_delivered, r_noroute, r_hops, r_loops, r_bad;   /* TRANSAT-NET */
+    unsigned long w_pages, w_served, w_dropped, w_requests;     /* TRANSAT-WEB: pages received, pages sent, gateway */
 } stats_t;
+
+typedef struct {                    /* TRANSAT-VAULT: the keys of one data directory (spec sections 3 and 4) */
+    bool     open;                  /* false: clear station, nothing below is used */
+    bool     created;               /* vault.id was written by this process */
+    uint32_t iter;                  /* PBKDF2 iterations of its vault.id */
+    uint8_t  lenc[KEY_LEN], lmac[KEY_LEN];      /* log records */
+    uint8_t  fenc[KEY_LEN], fmac[KEY_LEN];      /* sealed files */
+    uint8_t  henc[KEY_LEN], hmac[KEY_LEN];      /* hand-off entries of its outbox */
+} vault_t;
+
+typedef struct {                    /* --forward [ID[,ID...]=]DIR (TRANSAT-NET section 4.1) */
+    const char *ids;                /* "na,zz"; NULL = default route */
+    char        dir[FWD_DIR_MAX + 1];   /* data directory of the sibling process */
+    bool        sealed;             /* DIR is a vault: entries are sealed with its hand-off keys */
+    uint8_t     henc[KEY_LEN], hmac[KEY_LEN];
+} fwd_t;
+
+typedef struct {                    /* TRANSAT-WEB: a page being assembled (spec section 4), memory only */
+    bool          used;
+    char          station[ID_MAX + 1], name[WEB_NAME_MAX + 1];
+    uint16_t      crc;              /* CRC-16 of the whole page, from its parts */
+    uint8_t       parts, got;       /* got: bit i = part i is here */
+    uint16_t      last_len;         /* bytes of the last part */
+    unsigned long stamp;            /* when it was last fed: the oldest is dropped for a fifth page */
+    uint8_t       data[WEB_PAGE_MAX];
+} wasm_t;
+
+enum { WC_FREE = 0, WC_READ, WC_WRITE, WC_DRAIN };
+
+typedef struct {                    /* TRANSAT-WEB gateway: one HTTP connection (spec section 5) */
+    int      state;                 /* WC_READ: request arriving; WC_WRITE: response leaving; WC_DRAIN: closing */
+    int      fd;                    /* -1 = no socket (self-tests, fuzzer) */
+    int      pi;                    /* its place in the poll set of this turn, -1 = none */
+    double   deadline;
+    size_t   len;                   /* request bytes received */
+    char    *out;                   /* response, allocated */
+    size_t   out_len, out_off;
+    uint8_t  in[WEB_REQ_MAX];
+} wconn_t;
 
 /* --------------------------------------------------------------------
  * TRANSAT-MORSE state (codec in section 18, line in section 19)
@@ -994,7 +1422,18 @@ typedef struct {
     char           port[8];
     const char    *serial_dev;
     unsigned       baud, noise;
-    keys_t         keys;
+    char           peer[ID_MAX + 1];   /* station at the other end of the line, "" = not bound (V1.2 keys) */
+    keys_t         ktx, krx;           /* sending keys (own -> peer), receiving keys (peer -> own) */
+    vault_t        vault;              /* TRANSAT-VAULT: open when the key file is sealed */
+    char           dest[ID_MAX + 1];   /* default destination of the messages, "" = not routed */
+    unsigned       ttl;                /* hop limit of the routed messages sent from here */
+    fwd_t          fwd[FWD_MAX];       /* relay office: forwarding table */
+    unsigned       nfwd;
+    uint32_t       hof_count;          /* hand-off entries written */
+    double         outbox_at;          /* next scan of data_ID/outbox */
+    bool           outbox_held, outbox_warned;
+    bool           vault_warned;       /* a forwarding target turned out to be a vault (clear station) */
+    unsigned long  relay_blocks;       /* file blocks forwarded (reported every 25) */
     int            listen_fd, link_fd;
     bool           link_up, connect_warned;
     double         next_connect;
@@ -1003,8 +1442,9 @@ typedef struct {
     uint8_t        rx[2 * MAX_FRAME];
     size_t         rxlen;
     double         last_rx;
-    uint32_t       dedup[DEDUP_SIZE];
-    size_t         dedup_n, dedup_pos;
+    seen_t         seen;               /* replay window of the peer's sequence numbers */
+    int            seen_fd;            /* journal data_ID/seen, -1 = not open */
+    size_t         seen_bytes;
     rx_file_t      in;
     stats_t        st;
     uint64_t       noise_state;
@@ -1024,6 +1464,14 @@ typedef struct {
     bool           copy_hint;
     unsigned long  m_txn;              /* own transmissions (echo filter) */
     unsigned       key_line_name, sense_line_name;  /* 1 CTS 2 DSR 3 DCD 4 RTS 5 DTR */
+    wasm_t         wasm[WEB_ASM_MAX];  /* TRANSAT-WEB: pages being assembled */
+    unsigned long  wasm_clock;
+    int            web_fd;             /* gateway (--web): listening socket, -1 = none */
+    unsigned       web_port;
+    int            web_pi;             /* its place in the poll set of this turn */
+    char           web_token[WEB_TOKEN_LEN + 1];    /* session token of the forms */
+    wconn_t        wc[WEB_CONN_MAX];
+    time_t         tick_at;            /* TRANSAT-SCRIPT: second of the last on_tick */
 } node_t;
 
 /* TRANSAT-VISION entry points (sections 16 and 17) */
@@ -1050,15 +1498,84 @@ static double morse_item_air(const node_t *n, const spool_item_t *it, size_t *le
 static void cmd_telegram(node_t *n, const char *arg);
 static void cmd_copy(node_t *n, const char *text);
 static void key_release(void);
-static int tool_tg_encode(const char *key_file, char *const *a);
-static int tool_tg_decode(const char *key_file);
-static int tool_key_print(const char *path);
-static int tool_key_import(const char *path);
+static int tool_tg_encode(const node_t *n, const char *key_file, char *const *a);
+static int tool_tg_decode(const node_t *n, const char *key_file);
+static int tool_key_print(const node_t *n, const char *path);
+static int tool_key_import(const node_t *n, const char *path, bool seal);
 static void morse_line_desc(const node_t *n, char *out, size_t cap);
 static double morse_dit(unsigned wpm);
+static size_t tg_web_body(uint8_t type, const char *text, uint8_t *out);   /* section 22 */
+
+/* TRANSAT-NET entry points (section 20) */
+static bool relay_in(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const uint8_t *p, size_t len);
+static void relay_start(node_t *n);
+static void relay_tick(node_t *n);
+static void relay_status(const node_t *n);
+static void fwd_add(node_t *n, char *arg);
+
+/* TRANSAT-VAULT entry points (section 21) */
+static void vault_log_append(const node_t *n, const char *name, const char *line, size_t len);
+static void vfile_header(const uint8_t nonce[NONCE_LEN], uint8_t hdr[VFILE_HDR]);
+static void vfile_xor(const vault_t *v, const uint8_t nonce[NONCE_LEN], uint64_t pos, const uint8_t *in,
+                      uint8_t *out, size_t len);
+static void vfile_mac_init(const vault_t *v, hmac_ctx *c, const uint8_t hdr[VFILE_HDR]);
+static size_t vfile_seal(const vault_t *v, const uint8_t *plain, size_t len, uint8_t *out);
+static size_t hof_seal(const uint8_t henc[KEY_LEN], const uint8_t hmac[KEY_LEN], const uint8_t nonce[NONCE_LEN],
+                       uint8_t type, const uint8_t *plain, size_t plen, uint8_t *out);
+static int hof_open(const vault_t *v, const uint8_t *e, size_t len, uint8_t *type, uint8_t *plain, size_t *plen);
+static void vault_forward(node_t *n, fwd_t *f);
+static void vault_status(const node_t *n);
+static void cmd_read(const node_t *n, const char *arg);
+static void cmd_export(const node_t *n, const char *arg);
+static void pass_wipe(void);
+
+/* TRANSAT-WEB entry points (section 22) */
+static void web_get_in(node_t *n, uint32_t seq, const uint8_t *p, size_t len, const route_t *rt);
+static void web_page_in(node_t *n, uint32_t seq, const uint8_t *p, size_t len, const route_t *rt);
+static void cmd_page(node_t *n, const char *arg);
+static void web_status(const node_t *n);
+static void web_start(node_t *n);
+static void web_stop(node_t *n);
+static int web_poll_set(node_t *n, struct pollfd *pf);
+static void web_poll_done(node_t *n, const struct pollfd *pf);
+
+/* TRANSAT-SCRIPT entry points (section 23); they do nothing in a build without the script engine */
+static void script_start(node_t *n, const char *file);
+static void script_stop(node_t *n);
+static void script_tick(node_t *n);
+static void script_on_link(node_t *n, bool up);
+static void script_on_message(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const uint8_t *p, size_t len,
+                              const route_t *rt);
+static void script_on_file(node_t *n, const char *name, uint32_t size, const char *sha_hex, const char *origin);
+static void script_on_ack(node_t *n, uint32_t seq, uint8_t type);
+static void script_on_page(node_t *n, const char *station, const char *name, const uint8_t *text, size_t len);
+static bool script_on_page_request(node_t *n, const char *name, const char *from, uint8_t *text, size_t *len);
+static bool script_on_command(node_t *n, const char *line);
+static void cmd_script(node_t *n, const char *arg);
 
 static int g_key_fd = -1;           /* serial keying: line to release on exit */
 static int g_key_bit;
+
+/* TRANSAT-VAULT passphrase: read once (terminal or --pass-file), wiped once
+ * the key and the vaults are open. The iteration counts are variables for
+ * the tests only (tests/fuzz.c lowers them). */
+static const char *g_pass_file;
+static uint8_t  g_pass[PASS_MAX + 1];
+static size_t   g_pass_len;         /* 0 = not read yet */
+static uint32_t g_vault_iter = VAULT_ITER;          /* new sealed keys and new vaults */
+static uint32_t g_vault_iter_max = VAULT_ITER_MAX;  /* largest count accepted when reading */
+
+enum { VE_OK = 0, VE_FORMAT, VE_ITER, VE_PASS };    /* sealed key file, vault.id */
+
+static void pass_get(bool confirm);
+static void key_write_new(const char *path, const uint8_t psk[KEY_LEN], bool seal, const char *opt);
+static int skey_open(const uint8_t f[SKEY_LEN], const uint8_t *pass, size_t plen, uint8_t psk[KEY_LEN]);
+static void vault_start(node_t *n, bool sealed);
+static void vault_banner(const node_t *n);
+static int tool_key_seal(const node_t *n, const char *in, const char *out, bool seal);
+static int tool_vault(node_t *n, const char *key_file, const char *box, const char *count, const char *name,
+                      const char *path);
+static int tool_line_test(node_t *n, bool expect_loop);
 
 static volatile sig_atomic_t g_quit;
 
@@ -1132,6 +1649,11 @@ static const menu_entry_t MENU[] = {
       "image F.pgm, video SRC, test, show or stop" },
     { 't', "telegram", "[seq]",         "print queued frames as Morse telegrams", "paper", NULL },
     { 'r', "copy",     "<= groups +>",  "type in a received telegram",    "paper",  "the groups, from = to +" },
+    { 's', "resync",   "",              "forget the peer's replay window",  "",       NULL },
+    { 'l', "read",     "[box] [n]",     "last entries of a log (inbox, sent...)", "",    NULL },
+    { 'x', "export",   "<name> <path>", "write a received file in clear", "",       "the file name, then the new path" },
+    { 'p', "page",     "[get|show..]",  "light pages: publish, get, send, show", "prio 3", NULL },
+    { 'k', "script",   "[reload]",      "station script (Lua): state, reload", "",    NULL },
     { '0', "quit",     "",              "stop the node (spool is kept)",  "",       NULL },
 };
 #define MENU_N (sizeof MENU / sizeof MENU[0])
@@ -1242,13 +1764,20 @@ static const char *msg_color(const char *m)
         { "[rx]",        "\033[33m" },      { "[error]",   "\033[1;31m" },
         { "[console]",   "\033[33m" },      { "[stop]",    "\033[1m" },
         { "[vision]",    "\033[1;96m" },    { "[morse]",   "\033[1;93m" },
-        { "[paper]",     "\033[93m" },
+        { "[paper]",     "\033[93m" },      { "[relay]",   "\033[1;94m" },
+        { "[vault]",     "\033[1;95m" },    { "[read]",    "\033[36m" },
+        { "[export]",    "\033[35m" },      { "[page]",    "\033[1;36m" },
+        { "[web]",       "\033[36m" },      { "[script]",  "\033[1;33m" },
     };
     if (*m == '\a') m++;
     for (size_t i = 0; i < sizeof tab / sizeof tab[0]; i++)
         if (!strncmp(m, tab[i].tag, strlen(tab[i].tag))) return tab[i].color;
     return "";
 }
+
+/* Self-tests of the script engine: the console lines are collected here instead of being shown */
+static char  *g_con_sink;
+static size_t g_con_sink_len, g_con_sink_cap;
 
 static void con(const char *fmt, ...) PRINTF_LIKE(1, 2);
 static void con(const char *fmt, ...)
@@ -1262,6 +1791,16 @@ static void con(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
+    if (g_con_sink) {
+        size_t ml = strlen(msg);
+        if (g_con_sink_len + ml + 2 <= g_con_sink_cap) {
+            memcpy(g_con_sink + g_con_sink_len, msg, ml);
+            g_con_sink_len += ml;
+            g_con_sink[g_con_sink_len++] = '\n';
+            g_con_sink[g_con_sink_len] = '\0';
+        }
+        return;
+    }
     const char *col = g_con.color ? msg_color(msg) : "";
     prompt_hide();
     printf("%s[%s]%s %s%s%s\n", ansi(A_DIM), ts, ansi(A_RESET), col, msg, *col ? A_RESET : "");
@@ -1415,6 +1954,7 @@ static void die(const char *fmt, ...)
     va_list ap;
     key_release();
     con_restore();
+    secure_zero(g_pass, sizeof g_pass);
     fputs("transat_bbs: ", stderr);
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
@@ -1456,19 +1996,30 @@ static void log_escape(const uint8_t *in, size_t n, char *out, size_t cap)
     out[j] = '\0';
 }
 
-/* Append-only text log, durable (fsync) before returning */
+/* Append-only log, durable (fsync) before returning: a text line, or in a
+ * vault one sealed record of data_ID/NAME.tbv (TRANSAT-VAULT section 3.3) */
 static void log_line(const node_t *n, const char *file, const char *fmt, ...) PRINTF_LIKE(3, 4);
 static void log_line(const node_t *n, const char *file, const char *fmt, ...)
 {
     char path[64], ts[24];
     va_list ap;
+    fmt_time((uint32_t)time(NULL), ts);
+    if (n->vault.open) {
+        static char line[VLOG_MAX + 1];
+        int k = snprintf(line, sizeof line, "%s ", ts);
+        va_start(ap, fmt);
+        vsnprintf(line + k, sizeof line - (size_t)k, fmt, ap);
+        va_end(ap);
+        vault_log_append(n, file, line, strlen(line));
+        secure_zero(line, sizeof line);
+        return;
+    }
     snprintf(path, sizeof path, "%s/%s", n->dir, file);
     FILE *f = fopen(path, "a");
     if (!f) {
         con("[error] log %s: %s", path, strerror(errno));
         return;
     }
-    fmt_time((uint32_t)time(NULL), ts);
     fprintf(f, "%s ", ts);
     va_start(ap, fmt);
     vfprintf(f, fmt, ap);
@@ -1578,19 +2129,55 @@ static bool spool_room(const node_t *n, size_t frames, size_t bytes)
     return n->spool_n + frames <= SPOOL_MAX_FRAMES && n->spool_bytes + bytes <= SPOOL_MAX_BYTES;
 }
 
-/* Encrypts, stores durably, then queues. Returns the item or NULL. */
-static spool_item_t *spool_add(node_t *n, uint8_t type, const uint8_t *plain, size_t plen)
+/* Sender side of the replay window (TRANSAT-NET section 5): the last of
+ * 'frames' new sequence numbers starting at next stays at most
+ * SEQ_AHEAD_MAX ahead of the oldest unacknowledged frame. */
+static bool seq_window_ok(uint32_t next, uint32_t oldest, size_t frames)
+{
+    return frames <= SEQ_AHEAD_MAX && (uint32_t)(next - oldest) <= SEQ_AHEAD_MAX - (uint32_t)frames + 1u;
+}
+
+/* The oldest unacknowledged frame: the one furthest behind the next seq (serial arithmetic) */
+static bool spool_oldest(const node_t *n, uint32_t *oldest)
+{
+    uint32_t far = 0;
+    for (const spool_item_t *it = n->spool; it; it = it->next) {
+        uint32_t back = n->next_seq - it->seq;
+        if (back >= far) {
+            far = back;
+            *oldest = it->seq;
+        }
+    }
+    return n->spool != NULL;
+}
+
+static bool spool_window(const node_t *n, size_t frames)
+{
+    uint32_t oldest = 0;
+    return !spool_oldest(n, &oldest) || seq_window_ok(n->next_seq, oldest, frames);
+}
+
+/* Encrypts, stores durably, then queues. Returns the item or NULL.
+ * flags: FLAG_ROUTED when plain starts with a routing header, else 0. */
+static spool_item_t *spool_add(node_t *n, uint8_t type, uint8_t flags, const uint8_t *plain, size_t plen)
 {
     uint8_t frame[MAX_FRAME], nonce[NONCE_LEN];
+    uint32_t oldest = 0;
     if (!spool_room(n, 1, FRAME_OVERHEAD + plen)) {
         con("[spool] full (%zu frame(s), %zu B; limits %u frames, %u B): frame refused",
             n->spool_n, n->spool_bytes, SPOOL_MAX_FRAMES, SPOOL_MAX_BYTES);
         return NULL;
     }
+    if (spool_oldest(n, &oldest) && !seq_window_ok(n->next_seq, oldest, 1)) {
+        con("[spool] seq=%08" PRIx32 " is still not acknowledged and the numbering is %u ahead of it (limit %u, "
+            "replay window of the other station): frame refused", oldest, (unsigned)(n->next_seq - oldest),
+            SEQ_AHEAD_MAX);
+        return NULL;
+    }
     if (random_bytes(nonce, sizeof nonce) != 0) die("randomness unavailable (/dev/urandom)");
     uint32_t seq = seq_alloc(n);
-    size_t len = frame_encode(&n->keys, type, type_prio(type), seq, (uint32_t)time(NULL),
-                              nonce, plain, plen, frame);
+    size_t len = frame_encode_flags(&n->ktx, type, type_prio(type), flags, seq, (uint32_t)time(NULL),
+                                    nonce, plain, plen, frame);
     if (len == 0) return NULL;
     spool_item_t *it = calloc(1, sizeof *it + len);
     if (!it) return NULL;
@@ -1626,11 +2213,13 @@ static spool_item_t *spool_take(node_t *n, uint32_t seq)
     return NULL;
 }
 
-/* Reload at restart: each .frm is re-validated (header + CRC) */
+/* Reload at restart: each .frm is re-validated (header + CRC). A frame whose
+ * HMAC does not verify with the current sending key was sealed for another
+ * peer or with another key: it is set aside as SEQ.frm.old (TRANSAT-NET 2). */
 static void spool_load(node_t *n)
 {
-    char dpath[48], path[64];
-    unsigned loaded = 0, bad = 0;
+    char dpath[48], path[64], old[72];
+    unsigned loaded = 0, bad = 0, aside = 0;
     snprintf(dpath, sizeof dpath, "%s/spool", n->dir);
     DIR *d = opendir(dpath);
     if (!d) return;
@@ -1656,6 +2245,13 @@ static void spool_load(node_t *n)
             bad++;
             continue;
         }
+        if (h.seq >= n->next_seq) n->next_seq = h.seq + 1;
+        if (frame_verify(&n->ktx, buf, (size_t)len) != FR_OK) {
+            snprintf(old, sizeof old, "%s.old", path);
+            if (rename(path, old) != 0) con("[error] spool %s: %s", path, strerror(errno));
+            aside++;
+            continue;
+        }
         spool_item_t *it = calloc(1, sizeof *it + (size_t)len);
         if (!it) die("out of memory");
         it->seq = h.seq;
@@ -1664,14 +2260,14 @@ static void spool_load(node_t *n)
         it->len = (uint16_t)len;
         memcpy(it->frame, buf, (size_t)len);
         spool_insert(n, it);
-        if (h.seq >= n->next_seq) n->next_seq = h.seq + 1;
         loaded++;
     }
     closedir(d);
-    if (loaded || bad) {
-        seq_save(n);
-        con("[spool] %u frame(s) reloaded from %s, %u invalid", loaded, dpath, bad);
-    }
+    if (loaded || bad || aside) seq_save(n);
+    if (loaded || bad) con("[spool] %u frame(s) reloaded from %s, %u invalid", loaded, dpath, bad);
+    if (aside)
+        con("[spool] %u frame(s) sealed with other keys (other key file, --node or --peer) set aside "
+            "as %s/SEQ.frm.old: not sent", aside, dpath);
 }
 
 /* ====================================================================
@@ -1733,11 +2329,13 @@ static void link_set_up(node_t *n, int fd, const char *desc)
     n->last_rx = now_mono();
     con("[link] %s", desc);
     if (n->morse) morse_link_up(n);
+    script_on_link(n, true);
 }
 
 /* In-flight frames will be retransmitted after reconnection */
 static void link_close(node_t *n, const char *why)
 {
+    bool was_up = n->link_up;
     if (n->link_fd >= 0 && n->link_fd == g_key_fd) key_release();
     if (n->link_fd >= 0) close(n->link_fd);
     n->link_fd = -1;
@@ -1747,6 +2345,7 @@ static void link_close(node_t *n, const char *why)
     n->mp.open = false;
     for (spool_item_t *it = n->spool; it; it = it->next) it->in_flight = false;
     n->next_connect = now_mono() + 3.0;
+    if (was_up) script_on_link(n, false);
 }
 
 static void tcp_listen(node_t *n)
@@ -2023,18 +2622,116 @@ static void scheduler_tick(node_t *n)
  *     recent deduplication, ACK; incoming file transfers
  * ==================================================================== */
 
-static bool dedup_seen(const node_t *n, uint32_t seq)
+/* --- Replay window of the peer's sequence numbers (TRANSAT-NET section 5),
+ *     kept across restarts in the journal data_ID/seen: big-endian 32-bit
+ *     seqs in acceptance order, appended and fsynced before the ACK --- */
+
+static void seen_close(node_t *n)
 {
-    for (size_t i = 0; i < n->dedup_n; i++)
-        if (n->dedup[i] == seq) return true;
-    return false;
+    if (n->seen_fd >= 0) close(n->seen_fd);
+    n->seen_fd = -1;
 }
 
-static void dedup_add(node_t *n, uint32_t seq)
+/* Compaction: the journal is rewritten atomically with the seqs still in the window */
+static int seen_rewrite(node_t *n)
 {
-    n->dedup[n->dedup_pos] = seq;
-    n->dedup_pos = (n->dedup_pos + 1) % DEDUP_SIZE;
-    if (n->dedup_n < DEDUP_SIZE) n->dedup_n++;
+    static uint8_t img[4 * SEEN_WINDOW];
+    char path[64], tmp[64];
+    size_t len = seen_dump(&n->seen, img);
+    snprintf(path, sizeof path, "%s/seen", n->dir);
+    snprintf(tmp, sizeof tmp, "%s/seen.tmp", n->dir);
+    seen_close(n);
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    bool ok = write_all_fd(fd, img, len) == 0 && fsync(fd) == 0;
+    if (close(fd) != 0) ok = false;
+    if (!ok || rename(tmp, path) != 0) {
+        int e = errno;
+        unlink(tmp);
+        errno = e;
+        return -1;
+    }
+    int dfd = open(n->dir, O_RDONLY);
+    if (dfd >= 0) {
+        fsync(dfd);
+        close(dfd);
+    }
+    n->seen_bytes = len;
+    return 0;
+}
+
+/* Start: newest and the window are rebuilt from the journal (a trailing
+ * partial entry is ignored), then the journal is compacted */
+static void seen_load(node_t *n)
+{
+    char path[64];
+    uint8_t buf[4096];
+    size_t have = 0, entries = 0;
+    ssize_t r;
+    bool whole = true;
+    memset(&n->seen, 0, sizeof n->seen);
+    n->seen_fd = -1;
+    n->seen_bytes = 0;
+    snprintf(path, sizeof path, "%s/seen", n->dir);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        if (errno != ENOENT) con("[error] replay journal %s: %s", path, strerror(errno));
+        return;
+    }
+    while ((r = read(fd, buf + have, sizeof buf - have)) != 0) {
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) {
+            con("[error] replay journal %s: %s", path, strerror(errno));
+            whole = false;
+            break;
+        }
+        have += (size_t)r;
+        size_t used = seen_apply(&n->seen, buf, have);
+        entries += used / 4;
+        memmove(buf, buf + used, have - used);
+        have -= used;
+    }
+    close(fd);
+    if (whole && seen_rewrite(n) != 0) con("[error] replay journal %s: %s", path, strerror(errno));
+    if (n->seen.have)
+        con("[rx] replay window reloaded from %s: newest seq=%08" PRIx32 " (%zu entr%s)", path, n->seen.newest,
+            entries, entries == 1 ? "y" : "ies");
+}
+
+/* A new frame was accepted: window, then journal (durable before the ACK) */
+static void seen_record(node_t *n, uint32_t seq)
+{
+    char path[64];
+    uint8_t be[4];
+    seen_mark(&n->seen, seq);
+    snprintf(path, sizeof path, "%s/seen", n->dir);
+    if (n->seen_bytes >= SEEN_COMPACT) {
+        if (seen_rewrite(n) != 0) con("[error] replay journal %s: %s", path, strerror(errno));
+        return;                                         /* the rewrite holds seq already */
+    }
+    if (n->seen_fd < 0) n->seen_fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    put_be32(be, seq);
+    if (n->seen_fd < 0 || write_all_fd(n->seen_fd, be, sizeof be) != 0 || fsync(n->seen_fd) != 0) {
+        con("[error] replay journal %s: %s (seq=%08" PRIx32 " is remembered until the node stops)", path,
+            strerror(errno), seq);
+        seen_close(n);
+        return;
+    }
+    n->seen_bytes += sizeof be;
+}
+
+/* Console "resync": the state is forgotten, in memory and on disk */
+static void seen_forget(node_t *n)
+{
+    char path[64];
+    snprintf(path, sizeof path, "%s/seen", n->dir);
+    seen_close(n);
+    memset(&n->seen, 0, sizeof n->seen);
+    n->seen_bytes = 0;
+    if (unlink(path) != 0 && errno != ENOENT) con("[error] replay journal %s: %s", path, strerror(errno));
+    con("[rx] resync: replay window forgotten (memory and %s); the next frame of the other station is "
+        "accepted whatever its seq", path);
 }
 
 /* Authenticated ACK (HMAC), never spooled: seq = acknowledged frame, empty content */
@@ -2042,7 +2739,7 @@ static void send_ack(node_t *n, uint32_t seq)
 {
     uint8_t frame[MAX_FRAME], nonce[NONCE_LEN];
     if (random_bytes(nonce, sizeof nonce) != 0) die("randomness unavailable (/dev/urandom)");
-    size_t len = frame_encode(&n->keys, T_ACK, 0, seq, (uint32_t)time(NULL), nonce, NULL, 0, frame);
+    size_t len = frame_encode(&n->ktx, T_ACK, 0, seq, (uint32_t)time(NULL), nonce, NULL, 0, frame);
     if (link_send(n, frame, len) == 0) n->st.tx_acks++;
 }
 
@@ -2054,7 +2751,7 @@ static void handle_ack(node_t *n, uint32_t seq)
     if (it->type == T_FILE_BLOCK) {
         unsigned left = 0;
         for (spool_item_t *s = n->spool; s; s = s->next)
-            if (s->prio == 3) left++;
+            if (s->type >= T_FILE_META && s->type <= T_FILE_END) left++;
         if (left % 25 == 0) con("[file] block acknowledged, %u file frame(s) left", left);
     } else if (it->type == T_FILE_END) {
         con("[ack] seq=%08" PRIx32 " end of file acknowledged: outgoing transfer complete", seq);
@@ -2062,7 +2759,9 @@ static void handle_ack(node_t *n, uint32_t seq)
         con("[ack] seq=%08" PRIx32 " %s p%u acknowledged (%u attempt(s))",
             seq, type_name(it->type), it->prio, it->tries);
     }
+    uint8_t type = it->type;
     free(it);
+    script_on_ack(n, seq, type);
 }
 
 static void sanitize_filename(const char *in, size_t n, char out[FILE_NAME_MAX + 1])
@@ -2087,9 +2786,10 @@ static void file_close(node_t *n)
     n->in.active = false;
 }
 
-static void file_meta(node_t *n, const uint8_t *p, size_t len)
+static void file_meta(node_t *n, const uint8_t *p, size_t len, const route_t *rt)
 {
     rx_file_t *f = &n->in;
+    char from[32] = "";
     if (len < 11 || len != 11u + p[10]) {
         n->st.rx_malformed++;
         con("[file] malformed metadata, ignored");
@@ -2108,10 +2808,12 @@ static void file_meta(node_t *n, const uint8_t *p, size_t len)
     }
     memset(f, 0, sizeof *f);
     sanitize_filename((const char *)p + 11, p[10], f->name);
+    f->sealed = n->vault.open;                          /* TRANSAT-VAULT: NAME.tbv.part, a sealed file */
+    const char *ext = f->sealed ? ".tbv" : "";
     int fd = -1;
     for (int k = 0; k < 100 && fd < 0; k++) {     /* an existing .part is never overwritten */
-        if (k == 0) snprintf(f->part_path, sizeof f->part_path, "%s/files/%s.part", n->dir, f->name);
-        else snprintf(f->part_path, sizeof f->part_path, "%s/files/%s.%d.part", n->dir, f->name, k);
+        if (k == 0) snprintf(f->part_path, sizeof f->part_path, "%s/files/%s%s.part", n->dir, f->name, ext);
+        else snprintf(f->part_path, sizeof f->part_path, "%s/files/%s.%d%s.part", n->dir, f->name, k, ext);
         fd = open(f->part_path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
         if (fd < 0 && errno != EEXIST) break;
     }
@@ -2119,12 +2821,27 @@ static void file_meta(node_t *n, const uint8_t *p, size_t len)
         con("[file] cannot create %s: %s", f->part_path, strerror(errno));
         return;
     }
+    if (f->sealed) {
+        uint8_t hdr[VFILE_HDR];
+        if (random_bytes(f->nonce, sizeof f->nonce) != 0) die("randomness unavailable (/dev/urandom)");
+        vfile_header(f->nonce, hdr);
+        if (pwrite(fd, hdr, sizeof hdr, 0) != (ssize_t)sizeof hdr) {
+            con("[file] cannot write %s: %s", f->part_path, strerror(errno));
+            close(fd);
+            unlink(f->part_path);
+            return;
+        }
+    }
     f->fd = fd;
     f->id = id;
     f->size = size;
     f->nblocks = nb;
     f->active = true;
-    con("[file] receiving %s (%" PRIu32 " B, %u blocks) -> %s", f->name, size, nb, f->part_path);
+    if (rt) {
+        memcpy(f->origin, rt->origin, sizeof f->origin);
+        snprintf(from, sizeof from, " from %s", rt->origin);
+    }
+    con("[file] receiving %s%s (%" PRIu32 " B, %u blocks) -> %s", f->name, from, size, nb, f->part_path);
 }
 
 static void file_block(node_t *n, const uint8_t *p, size_t len)
@@ -2148,7 +2865,15 @@ static void file_block(node_t *n, const uint8_t *p, size_t len)
         con("[file] invalid block %u, ignored", idx);
         return;
     }
-    if (pwrite(f->fd, p + 6, dlen, (off_t)idx * FILE_BLOCK) != (ssize_t)dlen || fsync(f->fd) != 0) {
+    uint8_t enc[FILE_BLOCK];
+    const uint8_t *data = p + 6;
+    off_t at = (off_t)idx * FILE_BLOCK;
+    if (f->sealed) {                    /* keystream byte = plaintext position: any block order */
+        vfile_xor(&n->vault, f->nonce, (uint64_t)idx * FILE_BLOCK, data, enc, dlen);
+        data = enc;
+        at += (off_t)VFILE_HDR;
+    }
+    if (pwrite(f->fd, data, dlen, at) != (ssize_t)dlen || fsync(f->fd) != 0) {
         con("[file] write %s: %s, transfer abandoned", f->part_path, strerror(errno));
         file_close(n);
         return;
@@ -2167,11 +2892,14 @@ static void file_block(node_t *n, const uint8_t *p, size_t len)
 static void file_end(node_t *n, const uint8_t *p, size_t len)
 {
     rx_file_t *f = &n->in;
-    char final[160], hex[65];
-    uint8_t digest[32], buf[4096];
+    char final[160], hex[65], from[32] = "";
+    uint8_t digest[32], buf[4096], tag[MAC_LEN] = {0};
     sha256_ctx c;
-    off_t off = 0;
+    hmac_ctx hm;
+    off_t off = 0, base = f->sealed ? (off_t)VFILE_HDR : 0;
     ssize_t r;
+    bool head = true;
+    memset(&hm, 0, sizeof hm);
     if (len != 4 + 32) {
         n->st.rx_malformed++;
         return;
@@ -2187,20 +2915,39 @@ static void file_end(node_t *n, const uint8_t *p, size_t len)
         file_close(n);
         return;
     }
+    if (f->sealed) {                    /* the tag covers what is on the disk: "F" | header | ciphertext */
+        uint8_t hdr[VFILE_HDR], want[VFILE_HDR];
+        vfile_header(f->nonce, want);
+        head = pread(f->fd, hdr, sizeof hdr, 0) == (ssize_t)sizeof hdr && !memcmp(hdr, want, sizeof hdr);
+        vfile_mac_init(&n->vault, &hm, want);
+    }
     sha256_init(&c);
-    while ((r = pread(f->fd, buf, sizeof buf, off)) > 0) {
+    while ((r = pread(f->fd, buf, sizeof buf, base + off)) > 0) {
+        if (f->sealed) {
+            hmac_update(&hm, buf, (size_t)r);
+            vfile_xor(&n->vault, f->nonce, (uint64_t)off, buf, buf, (size_t)r);
+        }
         sha256_update(&c, buf, (size_t)r);
         off += r;
     }
     sha256_final(&c, digest);
+    if (f->sealed) {
+        hmac_final(&hm, tag);
+        secure_zero(buf, sizeof buf);
+    }
     to_hex(digest, 32, hex);
     fsync(f->fd);
-    if (r < 0 || (uint64_t)off != f->size || !ct_equal(digest, p + 4, 32)) {
+    if (r < 0 || !head || (uint64_t)off != f->size || !ct_equal(digest, p + 4, 32)) {
         con("[file] %s: SHA256 mismatch (%s), partial kept: %s", f->name, hex, f->part_path);
         file_close(n);
         return;
     }
-    snprintf(final, sizeof final, "%s/files/%s", n->dir, f->name);
+    if (f->sealed && (pwrite(f->fd, tag, sizeof tag, base + off) != (ssize_t)sizeof tag || fsync(f->fd) != 0)) {
+        con("[file] write %s: %s, partial kept", f->part_path, strerror(errno));
+        file_close(n);
+        return;
+    }
+    snprintf(final, sizeof final, "%s/files/%s%s", n->dir, f->name, f->sealed ? ".tbv" : "");
     bool placed = false;
     if (link(f->part_path, final) == 0) {               /* fails if the name already exists */
         unlink(f->part_path);
@@ -2209,6 +2956,7 @@ static void file_end(node_t *n, const uint8_t *p, size_t len)
         struct stat st;
         if (lstat(final, &st) != 0 && rename(f->part_path, final) == 0) placed = true;
     }
+    if (f->origin[0]) snprintf(from, sizeof from, " from=%s", f->origin);
     if (placed) {
         char dpath[48];
         snprintf(dpath, sizeof dpath, "%s/files", n->dir);
@@ -2218,19 +2966,33 @@ static void file_end(node_t *n, const uint8_t *p, size_t len)
             close(dfd);
         }
         con("[file] %s received, SHA256 ok -> %s", f->name, final);
-        log_line(n, "files.log", "%s %" PRIu32 " B sha256=%s", final, f->size, hex);
+        log_line(n, "files.log", "%s %" PRIu32 " B sha256=%s%s", final, f->size, hex, from);
     } else {
         con("[file] %s received, SHA256 ok, name already taken: kept as %s", f->name, f->part_path);
-        log_line(n, "files.log", "%s %" PRIu32 " B sha256=%s (collision)", f->part_path, f->size, hex);
+        log_line(n, "files.log", "%s %" PRIu32 " B sha256=%s (collision)%s", f->part_path, f->size, hex, from);
     }
     con("[file] SHA256 %s", hex);
     file_close(n);
+    script_on_file(n, f->name, f->size, hex, f->origin);
 }
 
-static void show_text(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const uint8_t *p, size_t len)
+/* " from eu", " from eu to all", " from eu via r1" (console) or " from=eu to=na" (logs) */
+static void route_words(const route_t *rt, bool log, char *out, size_t cap)
+{
+    out[0] = '\0';
+    if (!rt) return;
+    if (log)
+        snprintf(out, cap, " from=%s to=%s%s%s", rt->origin, rt->dest, rt->via[0] ? " via=" : "", rt->via);
+    else
+        snprintf(out, cap, " from %s%s%s%s", rt->origin, route_all(rt->dest) ? " to all" : "",
+                 rt->via[0] ? " via " : "", rt->via);
+}
+
+static void show_text(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const uint8_t *p, size_t len,
+                      const route_t *rt)
 {
     const char *label = "MAIL", *file = "inbox.log", *how = "sent";
-    char disp[MAX_RAW + 1], when[24], esc[4 * MAX_RAW + 1];
+    char disp[MAX_RAW + 1], when[24], esc[4 * MAX_RAW + 1], who[80], wlog[80];
     switch (type) {
     case T_BULLETIN: label = "BULLETIN"; file = "bulletins.log"; break;
     case T_ALERT:    label = "ALERT";    file = "alerts.log";    break;
@@ -2245,39 +3007,67 @@ static void show_text(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const 
     sanitize_display(p, len, disp, sizeof disp);
     log_escape(p, len, esc, sizeof esc);
     fmt_time(ts, when);
+    route_words(rt, false, who, sizeof who);
+    route_words(rt, true, wlog, sizeof wlog);
     if (type == T_ALERT)
-        con("\a!!! ALERT !!! seq=%08" PRIx32 " %s %s: %s", seq, how, when, disp);
+        con("\a!!! ALERT !!! seq=%08" PRIx32 "%s %s %s: %s", seq, who, how, when, disp);
     else
-        con("[%s] seq=%08" PRIx32 " %s %s: %s", label, seq, how, when, disp);
-    log_line(n, file, "seq=%08" PRIx32 " %s=%s %s", seq, how, when, esc);
+        con("[%s] seq=%08" PRIx32 "%s %s %s: %s", label, seq, who, how, when, disp);
+    log_line(n, file, "seq=%08" PRIx32 "%s %s=%s %s", seq, wlog, how, when, esc);
+    script_on_message(n, type, seq, ts, p, len, rt);
 }
 
-/* Duplicate (its ACK was lost): true if already delivered */
-static bool rx_duplicate(node_t *n, uint8_t type, uint32_t seq)
+/* Replay window (TRANSAT-NET section 5). SEEN_NEW: deliver, record, acknowledge.
+ * SEEN_DUP: its ACK was lost, acknowledge again. SEEN_REPLAY: no ACK. */
+static int rx_seen(node_t *n, uint8_t type, uint32_t seq)
 {
-    if (!dedup_seen(n, seq)) return false;
-    n->st.rx_dup++;
-    con("[rx] duplicate seq=%08" PRIx32 " (%s), acknowledged again", seq, type_name(type));
-    return true;
+    int s = seen_check(&n->seen, seq);
+    if (s == SEEN_DUP) {
+        n->st.rx_dup++;
+        con("[rx] duplicate seq=%08" PRIx32 " (%s), acknowledged again", seq, type_name(type));
+    } else if (s == SEEN_REPLAY) {
+        n->st.rx_replay++;
+        con("[rx] seq=%08" PRIx32 " is older than the replay window (newest %08" PRIx32 "): rejected as a "
+            "replay. If the other station lost its data directory, type: resync", seq, n->seen.newest);
+    }
+    return s;
 }
 
-/* Shared by the binary link, the Morse line and the paper telegrams: the
- * content is shown and written durably; the caller then acknowledges.
- * ts = 0: no sender timestamp (TRANSAT-MORSE). */
-static void rx_deliver(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const uint8_t *p, size_t len, bool opened)
+/* Shared by the binary link, the Morse line, the paper telegrams and the
+ * relay hand-offs: the content is shown and written durably.
+ * ts = 0: no sender timestamp (TRANSAT-MORSE). rt: routed message, p is its body. */
+static void rx_deliver(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const uint8_t *p, size_t len,
+                       bool opened, const route_t *rt)
 {
     if (!opened) {
         n->st.rx_malformed++;
         con("[rx] seq=%08" PRIx32 ": decompression failed, frame ignored", seq);
-    } else {
-        switch (type) {
-        case T_FILE_META:  file_meta(n, p, len);  break;
-        case T_FILE_BLOCK: file_block(n, p, len); break;
-        case T_FILE_END:   file_end(n, p, len);   break;
-        default:           show_text(n, type, seq, ts, p, len); break;
-        }
+        return;
     }
-    dedup_add(n, seq);
+    switch (type) {
+    case T_FILE_META:  file_meta(n, p, len, rt); break;
+    case T_FILE_BLOCK: file_block(n, p, len);    break;
+    case T_FILE_END:   file_end(n, p, len);      break;
+    case T_WEB_GET:    web_get_in(n, seq, p, len, rt);  break;
+    case T_WEB_PAGE:   web_page_in(n, seq, p, len, rt); break;
+    default:           show_text(n, type, seq, ts, p, len, rt); break;
+    }
+}
+
+/* A new authentic data frame: local delivery, or the routing rules of
+ * TRANSAT-NET 3.4. Returns true when the frame is to be acknowledged; it is
+ * then recorded as seen. false: a hand-off could not be written, the frame
+ * is neither recorded nor acknowledged and the sender will repeat it. */
+static bool rx_accept(node_t *n, uint8_t type, bool routed, uint32_t seq, uint32_t ts, const uint8_t *p,
+                      size_t len, bool opened)
+{
+    if (routed && opened) {
+        if (!relay_in(n, type, seq, ts, p, len)) return false;
+    } else {
+        rx_deliver(n, type, seq, ts, p, len, opened, NULL);
+    }
+    seen_record(n, seq);
+    return true;
 }
 
 static void handle_frame(node_t *n, const uint8_t *b, const frame_hdr_t *h)
@@ -2288,11 +3078,16 @@ static void handle_frame(node_t *n, const uint8_t *b, const frame_hdr_t *h)
         handle_ack(n, h->seq);
         return;
     }
-    if (!rx_duplicate(n, h->type, h->seq)) {
-        bool ok = frame_open(&n->keys, b, h, plain) == 0;
-        rx_deliver(n, h->type, h->seq, h->ts ? h->ts : 1u, plain, h->rawlen, ok);
+    int s = rx_seen(n, h->type, h->seq);
+    if (s == SEEN_REPLAY) return;
+    if (s == SEEN_NEW) {
+        bool ok = frame_open(&n->krx, b, h, plain) == 0;
+        bool ack = rx_accept(n, h->type, (h->flags & FLAG_ROUTED) != 0, h->seq, h->ts ? h->ts : 1u, plain,
+                             h->rawlen, ok);
+        secure_zero(plain, sizeof plain);
+        if (!ack) return;
     }
-    send_ack(n, h->seq);       /* after the durable writes (logs, file blocks) */
+    send_ack(n, h->seq);       /* after the durable writes (logs, file blocks, hand-offs, journal) */
 }
 
 /* Stream parsing: find AA 55 (BBS frame) or A5 5A (TRANSAT-VISION frame),
@@ -2334,7 +3129,7 @@ static void rx_process(node_t *n)
         }
         size_t total = FRAME_OVERHEAD + h.clen;
         if (avail < total) break;
-        int v = frame_verify(&n->keys, b, total);
+        int v = frame_verify(&n->krx, b, total);
         if (v == FR_CRC) {
             n->st.rx_crc++;
             con("[rx] CRC invalid (%zu B), resynchronising", total);
@@ -2343,7 +3138,7 @@ static void rx_process(node_t *n)
         }
         if (v == FR_MAC) {
             n->st.rx_mac++;
-            con("[rx] HMAC invalid (different key or forgery), frame rejected");
+            con("[rx] HMAC invalid (other key, or other --node/--peer names), frame rejected");
             pos += total;
             continue;
         }
@@ -2421,9 +3216,9 @@ static void cmd_help(const node_t *n)
     mode_desc(n, desc, sizeof desc);
     prompt_hide();
     box_rule('=');
-    box_text(A_TITLE, "  TransatBBS V1.2  -  peer-to-peer BBS for slow or noisy links");
+    box_text(A_TITLE, "  TransatBBS V1.3  -  peer-to-peer BBS for slow or noisy links");
     if (n->morse || n->mode == MODE_PAPER) {
-        snprintf(line, sizeof line, "  node %s  |  %s  |  key check %s", n->id, desc, n->keys.kc);
+        snprintf(line, sizeof line, "  node %s  |  %s  |  key check %s", n->id, desc, n->ktx.kc);
         box_text(A_BOLD, line);
         line[0] = line[1] = ' ';
         morse_line_desc(n, line + 2, sizeof line - 2);
@@ -2431,6 +3226,11 @@ static void cmd_help(const node_t *n)
     } else {
         snprintf(line, sizeof line, "  node %s  |  %s  |  %u baud  |  noise %u/10000",
                  n->id, desc, n->baud, n->noise);
+        box_text(A_BOLD, line);
+    }
+    if (n->peer[0] || n->dest[0] || n->nfwd) {          /* TRANSAT-NET */
+        snprintf(line, sizeof line, "  peer %s  |  key check %s  |  dest %s  |  ttl %u  |  forward %u",
+                 n->peer[0] ? n->peer : "none", n->ktx.kc, n->dest[0] ? n->dest : "none", n->ttl, n->nfwd);
         box_text(A_BOLD, line);
     }
     box_rule('-');
@@ -2443,6 +3243,10 @@ static void cmd_help(const node_t *n)
     }
     box_rule('-');
     box_text(A_DIM, "  Type a number or a command name. A number alone asks for the text.");
+    box_text(A_DIM, "  Routed: mail @na Hello | alert @* Storm | file @na F | @- = not routed");
+    box_text(A_DIM, "  Pages: page publish index F.gmi | page get @na index | page show na/index");
+    box_text(A_DIM, n->vault.open ? "  Vault: read inbox 5 | read sent | export guide.txt copy.txt (decrypted)"
+                                  : "  Logs: read inbox 5 | read sent | export guide.txt copy.txt");
     box_rule('=');
     prompt_draw();
     fflush(stdout);
@@ -2464,6 +3268,10 @@ static void cmd_status(const node_t *n)
     snprintf(v, sizeof v, "%s  |  %s  |  next seq %08" PRIx32,
              n->link_up ? "connected" : "disconnected", desc, n->next_seq);
     box_row("link", n->link_up ? A_OK : A_BAD, v);
+    if (n->peer[0]) snprintf(v, sizeof v, "%s | direction-bound keys | key check %s", n->peer, n->ktx.kc);
+    else snprintf(v, sizeof v, "none: frames not bound to a direction (V1.2 compatible)");
+    box_row("peer", "", v);
+    vault_status(n);
     double ber = link_byte_error(n);
     if (n->morse || n->mode == MODE_PAPER) morse_status(n);
     else if (ber < 0) snprintf(v, sizeof v, "%u baud 8N1 | noise %u/10000 | measured errors: n/a", n->baud, n->noise);
@@ -2490,6 +3298,10 @@ static void cmd_status(const node_t *n)
     snprintf(v, sizeof v, "CRC %lu | HMAC %lu | malformed %lu | duplicates %lu | orphans %lu",
              n->st.rx_crc, n->st.rx_mac, n->st.rx_malformed, n->st.rx_dup, n->st.rx_orphans);
     box_row("rejected", "", v);
+    if (n->seen.have) snprintf(v, sizeof v, "newest seq %08" PRIx32 " | %lu replay(s) rejected", n->seen.newest,
+                               n->st.rx_replay);
+    else snprintf(v, sizeof v, "no frame accepted yet | %lu replay(s) rejected", n->st.rx_replay);
+    box_row("replay", "", v);
     if (n->in.active) {
         progress_bar(n->in.received, n->in.nblocks, bar);
         snprintf(v, sizeof v, "%s [%s] %u/%u blocks", n->in.name, bar, n->in.received, n->in.nblocks);
@@ -2500,15 +3312,84 @@ static void cmd_status(const node_t *n)
     if (cnt[3]) snprintf(v, sizeof v, "%u file frame(s) queued", cnt[3]);
     else strcpy(v, "none");
     box_row("outgoing", "", v);
+    relay_status(n);
+    web_status(n);
     vision_status(n);
     box_rule('=');
     prompt_draw();
     fflush(stdout);
 }
 
+/* Destination of a message command: a leading "@DEST" word ("@*" every
+ * station, "@-" not routed), else the --dest default. Returns NULL when the
+ * message is not routed; *text is moved past the word. *err: why it is refused. */
+static const char *route_dest(const node_t *n, const char **text, char buf[ID_MAX + 1], const char **err)
+{
+    const char *t = *text;
+    *err = NULL;
+    if (t[0] != '@') return n->dest[0] ? n->dest : NULL;
+    size_t wl = strcspn(t + 1, " ");
+    const char *rest = t + 1 + wl;
+    while (*rest == ' ') rest++;
+    *text = rest;
+    if (wl == 1 && t[1] == '-') return NULL;
+    if (!(wl == 1 && t[1] == '*') && !id_valid(t + 1, wl)) {
+        *err = "invalid destination: @ID ([A-Za-z0-9_-]{1,16}), @* (every station) or @- (not routed)";
+        return NULL;
+    }
+    memcpy(buf, t + 1, wl);
+    buf[wl] = '\0';
+    if (!strcmp(buf, n->id)) {
+        *err = "the destination is this station";
+        return NULL;
+    }
+    return buf;
+}
+
+/* Queues a message of a text type for dest (NULL: not routed), shows it and
+ * logs it in sent.log: the console, the web gateway and the scripts send
+ * through here. Returns the item, or NULL with *why. */
+static spool_item_t *text_send(node_t *n, uint8_t type, const char *dest, const uint8_t *text, size_t len,
+                               const char **why)
+{
+    uint8_t pl[ROUTE_HDR_MAX + MAX_TEXT];
+    char to[32] = "";
+    size_t hl = 0;
+    *why = NULL;
+    if (len == 0) *why = "missing text";
+    else if (len > MAX_TEXT) *why = "text too long (1024 bytes at most)";
+    else if (dest && !(hl = route_put(pl, n->ttl, n->id, dest))) *why = "invalid destination";
+    if (*why) return NULL;
+    if (dest) snprintf(to, sizeof to, " to=%s", dest);
+    memcpy(pl + hl, text, len);
+    spool_item_t *it = spool_add(n, type, dest ? FLAG_ROUTED : 0, pl, hl + len);
+    secure_zero(pl, sizeof pl);
+    if (!it) {
+        *why = "spool full, or the frame could not be stored";
+        return NULL;
+    }
+    if (it->frame[OFF_FLAGS] & FLAG_LZ77)
+        con("[spool] %s seq=%08" PRIx32 " p%u queued%s%s: %zu B -> %u B LZ77, frame %u B", type_name(type), it->seq,
+            it->prio, dest ? " for " : "", dest ? dest : "", hl + len, get_be16(it->frame + OFF_CLEN), it->len);
+    else
+        con("[spool] %s seq=%08" PRIx32 " p%u queued%s%s: %zu B, frame %u B", type_name(type), it->seq, it->prio,
+            dest ? " for " : "", dest ? dest : "", hl + len, it->len);
+    char esc[4 * MAX_TEXT + 1];
+    log_escape(text, len, esc, sizeof esc);
+    log_line(n, "sent.log", "%s seq=%08" PRIx32 "%s %s", type_name(type), it->seq, to, esc);
+    if (n->morse || n->mode == MODE_PAPER) morse_queued(n, it);
+    return it;
+}
+
 static void cmd_text(node_t *n, uint8_t type, const char *text)
 {
+    char db[ID_MAX + 1];
+    const char *err, *dest = route_dest(n, &text, db, &err);
     size_t len = strlen(text);
+    if (err) {
+        con("[console] %s", err);
+        return;
+    }
     if (len == 0) {
         con("[console] missing text: %s <text>", type_name(type));
         return;
@@ -2517,18 +3398,7 @@ static void cmd_text(node_t *n, uint8_t type, const char *text)
         con("[console] text too long (%zu B, max %u)", len, MAX_TEXT);
         return;
     }
-    spool_item_t *it = spool_add(n, type, (const uint8_t *)text, len);
-    if (!it) return;
-    if (it->frame[OFF_FLAGS] & FLAG_LZ77)
-        con("[spool] %s seq=%08" PRIx32 " p%u queued: %zu B -> %u B LZ77, frame %u B",
-            type_name(type), it->seq, it->prio, len, get_be16(it->frame + OFF_CLEN), it->len);
-    else
-        con("[spool] %s seq=%08" PRIx32 " p%u queued: %zu B, frame %u B",
-            type_name(type), it->seq, it->prio, len, it->len);
-    char esc[4 * MAX_TEXT + 1];
-    log_escape((const uint8_t *)text, len, esc, sizeof esc);
-    log_line(n, "sent.log", "%s seq=%08" PRIx32 " %s", type_name(type), it->seq, esc);
-    if (n->morse || n->mode == MODE_PAPER) morse_queued(n, it);
+    text_send(n, type, dest, (const uint8_t *)text, len, &err);
 }
 
 /* Metadata, 256-byte blocks, then end with SHA256, all at priority 3 */
@@ -2536,11 +3406,19 @@ static void cmd_file(node_t *n, const char *path)
 {
     struct stat st;
     uint8_t digest[32], pl[MAX_RAW];
-    char name[FILE_NAME_MAX + 1], hex[65];
+    char name[FILE_NAME_MAX + 1], hex[65], db[ID_MAX + 1], to[32] = "";
+    const char *err, *dest = route_dest(n, &path, db, &err);
+    uint8_t fl = dest ? FLAG_ROUTED : 0;
+    size_t hl = dest ? route_put(pl, n->ttl, n->id, dest) : 0;
+    uint8_t *bd = pl + hl;                              /* body, after the routing header */
     uint32_t id;
     size_t got = 0;
     unsigned queued = 0;
 
+    if (err) {
+        con("[console] %s", err);
+        return;
+    }
     if (!*path) {
         con("[console] usage: file <path>");
         return;
@@ -2585,11 +3463,19 @@ static void cmd_file(node_t *n, const char *path)
     sanitize_filename(path, strlen(path), name);
     unsigned nb = (unsigned)((size + FILE_BLOCK - 1) / FILE_BLOCK);
     size_t nl = strlen(name);
-    size_t need = (size_t)nb * (FRAME_OVERHEAD + 6 + FILE_BLOCK) + 2 * FRAME_OVERHEAD + 11 + nl + 36;
+    size_t need = (size_t)nb * (FRAME_OVERHEAD + 6 + FILE_BLOCK) + 2 * FRAME_OVERHEAD + 11 + nl + 36 +
+                  (nb + 2u) * hl;
     if (!spool_room(n, nb + 2u, need)) {               /* all or nothing */
         con("[file] %s: spool quota exceeded (needs %u frames, up to %zu B; spool holds %zu frame(s), "
             "%zu B; limits %u frames, %u B)", name, nb + 2u, need, n->spool_n, n->spool_bytes,
             SPOOL_MAX_FRAMES, SPOOL_MAX_BYTES);
+        free(data);
+        return;
+    }
+    if (!spool_window(n, nb + 2u)) {                   /* all or nothing here too */
+        con("[file] %s: needs %u frames, but the oldest queued frame is not acknowledged yet and the "
+            "numbering may not run more than %u ahead of it: retry once the spool has drained", name, nb + 2u,
+            SEQ_AHEAD_MAX);
         free(data);
         return;
     }
@@ -2598,27 +3484,27 @@ static void cmd_file(node_t *n, const char *path)
     size_t letters = 0;
     spool_item_t *it;
 
-    put_be32(pl, id);
-    put_be32(pl + 4, (uint32_t)size);
-    put_be16(pl + 8, (uint16_t)nb);
-    pl[10] = (uint8_t)nl;
-    memcpy(pl + 11, name, nl);
-    bool ok = (it = spool_add(n, T_FILE_META, pl, 11 + nl)) != NULL;
+    put_be32(bd, id);
+    put_be32(bd + 4, (uint32_t)size);
+    put_be16(bd + 8, (uint16_t)nb);
+    bd[10] = (uint8_t)nl;
+    memcpy(bd + 11, name, nl);
+    bool ok = (it = spool_add(n, T_FILE_META, fl, pl, hl + 11 + nl)) != NULL;
     if (ok && est) air += morse_item_air(n, it, &letters);
     for (unsigned i = 0; ok && i < nb; i++) {
         size_t off = (size_t)i * FILE_BLOCK;
         size_t dl = size - off < FILE_BLOCK ? size - off : FILE_BLOCK;
-        put_be32(pl, id);
-        put_be16(pl + 4, (uint16_t)i);
-        memcpy(pl + 6, data + off, dl);
-        ok = (it = spool_add(n, T_FILE_BLOCK, pl, 6 + dl)) != NULL;
+        put_be32(bd, id);
+        put_be16(bd + 4, (uint16_t)i);
+        memcpy(bd + 6, data + off, dl);
+        ok = (it = spool_add(n, T_FILE_BLOCK, fl, pl, hl + 6 + dl)) != NULL;
         if (ok) queued++;
         if (ok && est) air += morse_item_air(n, it, &letters);
     }
     if (ok) {
-        put_be32(pl, id);
-        memcpy(pl + 4, digest, 32);
-        ok = (it = spool_add(n, T_FILE_END, pl, 36)) != NULL;
+        put_be32(bd, id);
+        memcpy(bd + 4, digest, 32);
+        ok = (it = spool_add(n, T_FILE_END, fl, pl, hl + 36)) != NULL;
         if (ok && est) air += morse_item_air(n, it, &letters);
     }
     free(data);
@@ -2627,9 +3513,14 @@ static void cmd_file(node_t *n, const char *path)
             name, queued, nb);
         return;
     }
-    con("[file] %s: %zu B, meta + %u block(s) + end queued (p3)", name, size, nb);
+    if (dest) {
+        snprintf(to, sizeof to, " to=%s", dest);
+        con("[file] %s: %zu B, meta + %u block(s) + end queued (p3) for %s", name, size, nb, dest);
+    } else {
+        con("[file] %s: %zu B, meta + %u block(s) + end queued (p3)", name, size, nb);
+    }
     con("[file] SHA256 %s", hex);
-    log_line(n, "sent.log", "file %s %zu B sha256=%s", name, size, hex);
+    log_line(n, "sent.log", "file %s %zu B sha256=%s%s", name, size, hex, to);
     if (est) {
         con("[morse] file %s: %u frame(s), %zu letters, about %.0f s (%.1f h) at %u WPM", name, nb + 2u,
             letters, air, air / 3600.0, n->wpm);
@@ -2661,6 +3552,11 @@ static void run_command(node_t *n, const menu_entry_t *e, const char *arg, bool 
     case '9': cmd_vision(n, arg);             break;
     case 't': cmd_telegram(n, arg);           break;
     case 'r': cmd_copy(n, arg);               break;
+    case 's': seen_forget(n);                 break;
+    case 'l': cmd_read(n, arg);               break;
+    case 'x': cmd_export(n, arg);             break;
+    case 'p': cmd_page(n, arg);               break;
+    case 'k': cmd_script(n, arg);             break;
     default:  cmd_help(n);                    break;
     }
 }
@@ -2693,7 +3589,7 @@ static void handle_command(node_t *n, char *line)
         con("[paper] telegram header line, not needed: type or paste the groups from = to +");
         return;
     }
-    char *arg = strchr(line, ' ');
+    char *arg = strchr(line, ' '), *cut = arg;
     if (arg) {
         *arg++ = '\0';
         while (*arg == ' ') arg++;
@@ -2706,6 +3602,9 @@ static void handle_command(node_t *n, char *line)
     for (size_t i = 0; i < MENU_N && !e; i++)
         if ((cmd[0] == MENU[i].key && cmd[1] == '\0') || !strcmp(cmd, MENU[i].cmd)) e = &MENU[i];
     if (!e) {
+        if (cut) *cut = ' ';                            /* the whole line again, for the script */
+        if (script_on_command(n, line)) return;
+        if (cut) *cut = '\0';
         con("[console] unknown command: %s (8 or help shows the menu)", line);
         return;
     }
@@ -2740,18 +3639,33 @@ static void con_service(node_t *n)
 
 static void usage(void)
 {
-    fputs("TransatBBS V1.2 -- peer-to-peer BBS for slow or noisy links\n"
+    fputs("TransatBBS V1.3 -- peer-to-peer BBS for slow or noisy links\n"
           "Usage:\n"
           "  transat_bbs --node ID (--server PORT | --client HOST:PORT | --serial DEVICE | --paper)\n"
           "              --key-file secret.key [--baud N] [--noise N] [--vision-size WxH] [--no-color]\n"
           "              [--morse WPM [--ook | --keying rts|dtr [--sense cts|dsr|dcd] [--sense-invert]]]\n"
-          "  transat_bbs --gen-key secret.key\n"
+          "              [--peer ID] [--dest ID] [--ttl N] [--forward [ID[,ID...]=]DIR]... [--pass-file FILE]\n"
+          "              [--web PORT] [--script FILE.lua]\n"
+          "  transat_bbs [--node ID --peer ID] --gen-key secret.key [--seal]\n"
           "  transat_bbs --vision-encode IN.pgm OUT.pgm [--baud N] [--noise N] [--vision-size WxH]\n"
-          "  transat_bbs --key-file F --tg-encode TYPE SEQ SALT TEXT | --tg-decode\n"
-          "  transat_bbs --key-print F | --key-import F\n"
+          "  transat_bbs [--node ID --peer ID [--ttl N]] --key-file F --tg-encode TYPE SEQ SALT TEXT | --tg-decode\n"
+          "  transat_bbs [--node ID --peer ID] --key-print F | --key-import F [--seal]\n"
+          "  transat_bbs --key-seal IN OUT | --key-unseal IN OUT\n"
+          "  transat_bbs --node ID --key-file F --vault-read BOX [N] | --vault-export NAME PATH\n"
+          "  transat_bbs --line-test --serial DEVICE --keying rts|dtr [--sense cts|dsr|dcd] [--sense-invert]\n"
+          "              [--morse WPM] [--expect-loop]\n"
           "  transat_bbs --selftest\n"
           "Options:\n"
           "  --node ID        identifier [A-Za-z0-9_-]{1,16}, data in data_ID/\n"
+          "  --peer ID        station at the other end of the line: each direction gets its own\n"
+          "                   keys (no reflection, no replay the other way); both stations\n"
+          "                   must name each other. Without it: V1.2 keys, same both ways\n"
+          "  --dest ID        default destination of the messages (routed); a command may start\n"
+          "                   with @ID, @* (every station) or @- (not routed)\n"
+          "  --ttl N          hop limit of the routed messages sent from here, 1..15, default 7\n"
+          "  --forward [ID[,ID...]=]DIR  relay office, up to 8 times: routed messages for the\n"
+          "                   listed stations (no list: default route) are handed to the sibling\n"
+          "                   process whose data directory is DIR (files in DIR/outbox/)\n"
           "  --server PORT    TCP listen on 127.0.0.1 only\n"
           "  --client H:P     TCP connection to the server\n"
           "  --serial DEVICE  8N1 serial port, e.g. /dev/ttyUSB0\n"
@@ -2760,7 +3674,18 @@ static void usage(void)
           "  --baud N         simulated (TCP) or real (serial) rate, default 1200 (TCP: 25..115200)\n"
           "  --noise N        corrupted bytes per 10000 sent (0..10000), default 0;\n"
           "                   Morse line: letters dropped, changed or added per 10000\n"
-          "  --key-file F     pre-shared key: exactly 32 random bytes\n"
+          "  --key-file F     pre-shared key: exactly 32 random bytes, or a sealed key file\n"
+          "                   (100 bytes, TRANSAT-VAULT): the passphrase is then asked, and the\n"
+          "                   station keeps its logs, received files, images and relay hand-offs\n"
+          "                   encrypted in data_ID/ (a vault: data_ID/vault.id)\n"
+          "  --pass-file FILE passphrase read from the first line of FILE (8 to 255 bytes) instead\n"
+          "                   of the terminal, e.g. a file on a removable medium\n"
+          "  --web PORT       local web gateway (TRANSAT-WEB): the station page on\n"
+          "                   http://127.0.0.1:PORT/ for a browser on this machine only: status,\n"
+          "                   last messages, a form to send, the light pages; no JavaScript\n"
+          "  --script FILE    station script in Lua 5.4 (TRANSAT-SCRIPT): on_message, on_tick,\n"
+          "                   on_page_request..., bbs.send, bbs.page_publish...; sandboxed, examples\n"
+          "                   in scripts/ (needs a binary built with the script engine, see below)\n"
           "  --morse WPM      TRANSAT-MORSE line, 5..200 words per minute: Morse text\n"
           "                   (letters paced at WPM) with Reed-Solomon FEC\n"
           "  --ook            with --server/--client: keyed line simulation, one byte per\n"
@@ -2771,20 +3696,53 @@ static void usage(void)
           "  --vision-size WxH size of the TRANSAT-VISION images sent, default 64x48 (max 128x96)\n"
           "  --no-color       no ANSI colours (the NO_COLOR variable does the same)\n"
           "  --gen-key F      create a new random 32-byte key file (mode 0600) and exit\n"
+          "  --seal           with --gen-key or --key-import: write the key sealed with a passphrase\n"
+          "                   (asked twice), so that it never touches the disk in clear\n"
+          "  --key-seal I O   seal the clear key file I into the new file O (I is left in place)\n"
+          "  --key-unseal I O write the sealed key I in clear into the new file O\n"
+          "  --vault-read BOX [N]  print the last N entries (default 10) of a log of data_ID/:\n"
+          "                   inbox, sent, bulletins, alerts, registry, chat, files or web\n"
+          "  --vault-export NAME PATH  write the received file or image NAME of data_ID/ in\n"
+          "                   clear to the new file PATH (mode 0600)\n"
+          "  --line-test      field check of a keyed line: opens the port, keys about 20 dits and\n"
+          "                   dahs (--morse WPM, default 20), reads the sensed line after each\n"
+          "                   edge and reports the modem lines, the loop and the timing\n"
+          "  --expect-loop    with --line-test: exit status 0 only if the sensed line followed\n"
+          "                   every edge (loopback plug RTS-CTS or DTR-DSR, or a closed loop)\n"
           "  --vision-encode I O  progressive coding of image I offline: bytes, airtime and\n"
           "                   error per pass, O = the image the receiver ends with\n"
           "  --tg-encode TYPE SEQ SALT TEXT  print the Morse wire text of one frame\n"
-          "                   (TYPE mail|bulletin|alert|alive|chat|ack, SEQ hex, SALT 8 hex)\n"
+          "                   (TYPE mail|bulletin|alert|alive|chat|ack|web-get|web-page, SEQ hex,\n"
+          "                   SALT 8 hex); with --node, a TEXT starting with @DEST gives a routed\n"
+          "                   frame; web-get: TEXT = page name; web-page: TEXT = NAME TEXT...\n"
+          "                   (the page text in one part)\n"
           "  --tg-decode      decode Morse wire text from stdin, one result line per frame\n"
-          "  --key-print F    print key F as a paper key sheet (Morse groups with FEC)\n"
+          "                   (--node and --peer select the keys of the receiving station)\n"
+          "  --key-print F    print key F as a paper key sheet (Morse groups with FEC); F may be sealed\n"
           "  --key-import F   read a paper key sheet from stdin into the new key file F\n"
-          "  --selftest       RFC 8439, FIPS 180-4, RFC 4231, CRC, LZ77, frame, VISION, MORSE vectors\n"
+          "  --selftest       RFC 8439, FIPS 180-4, RFC 4231, RFC 7914, CRC, LZ77, frame, VISION, MORSE,\n"
+          "                   NET, VAULT, WEB and SCRIPT vectors\n"
           "Console: 1-9/0 or names; 9 = vision image F.pgm | video SRC | test | show | stop\n"
           "  t = telegram [seq], r = copy (= groups +): paper telegrams, in every mode\n"
+          "  s = resync: forget the replay window (data_ID/seen) when the other station lost\n"
+          "  its data directory and its frames are rejected as replays\n"
+          "  l = read [BOX] [N]: last entries of a log; x = export NAME PATH: a received file\n"
+          "  in clear (in a vault both decrypt; they work on a clear station too)\n"
+          "  mail @na Hello, alert @* Storm, file @na guide.txt: routed messages (TRANSAT-NET)\n"
+          "  p = page: list the pages | page publish NAME FILE | page get [@STATION] [NAME]\n"
+          "  | page send [@DEST] NAME | page show [STATION/]NAME | page remove [STATION/]NAME\n"
+          "  k = script: the script, its events, memory and last error | script reload\n"
+          "  a line that is not a command is offered to the script (on_command)\n"
           "  video SRC reads a stream of PGM/PPM frames, e.g. a FIFO fed by a webcam:\n"
           "  mkfifo cam.fifo\n"
           "  ffmpeg -f v4l2 -i /dev/video0 -vf fps=2,scale=-2:120,format=gray -f image2pipe -c:v pgm -y cam.fifo\n",
           stderr);
+#if defined(TRANSAT_LUA)
+    fputs("script engine: " LUA_RELEASE ", built in\n", stderr);
+#else
+    fputs("script engine: not built in\n"
+          "  (build with make, or with the two cc commands of third_party/lua/README.md)\n", stderr);
+#endif
 }
 
 static unsigned long parse_num(const char *opt, const char *v, unsigned long lo, unsigned long hi)
@@ -2797,27 +3755,80 @@ static unsigned long parse_num(const char *opt, const char *v, unsigned long lo,
     return x;
 }
 
-static void read_key_raw(const char *path, uint8_t psk[KEY_LEN])
+/* Reads a key file whole: 32 bytes in clear, or the 100-byte sealed form
+ * ("TBK1", TRANSAT-VAULT section 2). Returns its size. */
+static size_t key_file_read(const char *path, uint8_t buf[SKEY_LEN])
 {
     struct stat st;
+    size_t got = 0;
     int fd = open(path, O_RDONLY);
     if (fd < 0) die("key %s: %s", path, strerror(errno));
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) die("key %s: not a regular file", path);
-    if (st.st_size != (off_t)KEY_LEN)
-        die("key %s: %lld bytes, exactly 32 are required (create one with --gen-key FILE)",
-            path, (long long)st.st_size);
+    if (st.st_size != (off_t)KEY_LEN && st.st_size != (off_t)SKEY_LEN)
+        die("key %s: %lld bytes, exactly 32 are required, or 100 for a sealed key (create one with "
+            "--gen-key FILE [--seal])", path, (long long)st.st_size);
     if (st.st_mode & 077)
         fprintf(stderr, "transat_bbs: warning: %s is readable by group or others (chmod 600)\n", path);
-    if (read(fd, psk, KEY_LEN) != (ssize_t)KEY_LEN) die("cannot read key %s", path);
+    size_t want = (size_t)st.st_size;
+    while (got < want) {
+        ssize_t r = read(fd, buf + got, want - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
     close(fd);
+    if (got != want) die("cannot read key %s", path);
+    if (want == SKEY_LEN && memcmp(buf, "TBK1", 4) != 0)
+        die("key %s: 100 bytes, but not a sealed key file (it does not start with TBK1)", path);
+    return want;
 }
 
-static void load_key(const char *path, keys_t *k)
+/* Opens the sealed key image buf, read from path, with the passphrase (asked once) */
+static void key_unseal(const char *path, const uint8_t buf[SKEY_LEN], uint8_t psk[KEY_LEN])
+{
+    pass_get(false);
+    int rc = skey_open(buf, g_pass, g_pass_len, psk);
+    if (rc == VE_ITER)
+        die("key %s: sealed key with %" PRIu32 " PBKDF2 iterations, outside %u..%u", path, get_be32(buf + 4),
+            VAULT_ITER_MIN, VAULT_ITER_MAX);
+    if (rc != VE_OK) die("key %s: wrong passphrase, or damaged sealed key file", path);
+}
+
+/* The 32-byte key of a clear or sealed key file. Returns true when the file is sealed. */
+static bool read_key_raw(const char *path, uint8_t psk[KEY_LEN])
+{
+    uint8_t buf[SKEY_LEN];
+    size_t len = key_file_read(path, buf);
+    bool sealed = len == SKEY_LEN;
+    if (sealed) key_unseal(path, buf, psk);
+    else memcpy(psk, buf, KEY_LEN);
+    secure_zero(buf, sizeof buf);
+    return sealed;
+}
+
+/* Sending and receiving keys of station own; bound to the direction when a
+ * peer is named. Returns true when the key file is sealed. */
+static bool load_keys(const char *path, const char *own, const char *peer, keys_t *tx, keys_t *rx)
 {
     uint8_t psk[KEY_LEN];
-    read_key_raw(path, psk);
-    keys_derive(psk, k);
+    bool sealed = read_key_raw(path, psk);
+    keys_pair(psk, own, peer, tx, rx);
     secure_zero(psk, sizeof psk);
+    return sealed;
+}
+
+/* Key check code shown by the tools: peer-bound when --node and --peer are given */
+static void tool_key_check(const node_t *n, const uint8_t psk[KEY_LEN], char kc[6])
+{
+    bool bound = n->id[0] && n->peer[0];
+    key_check(psk, bound ? n->id : NULL, bound ? n->peer : NULL, kc);
+}
+
+static void parse_id(const char *opt, const char *v, bool star, char out[ID_MAX + 1])
+{
+    size_t l = strlen(v);
+    if (!(star && route_all(v)) && !id_valid(v, l)) die("%s: identifier [A-Za-z0-9_-]{1,16} expected", opt);
+    memcpy(out, v, l + 1);
 }
 
 static void make_dir(const char *p)
@@ -2825,24 +3836,45 @@ static void make_dir(const char *p)
     if (mkdir(p, 0700) != 0 && errno != EEXIST) die("mkdir %s: %s", p, strerror(errno));
 }
 
-/* --gen-key: 32 random bytes in a new file created with mode 0600 */
-static void gen_key(const char *path)
+/* --gen-key: 32 random bytes in a new file created with mode 0600; with
+ * --seal the file is the sealed form and the key never reaches the disk in clear */
+static void gen_key(const node_t *n, const char *path, bool seal)
 {
     uint8_t psk[KEY_LEN];
+    char kc[6];
     if (random_bytes(psk, sizeof psk) != 0) die("randomness unavailable (/dev/urandom)");
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (fd < 0) die("key %s: %s", path, strerror(errno));
-    bool ok = write(fd, psk, KEY_LEN) == (ssize_t)KEY_LEN && fsync(fd) == 0;
-    keys_t k;
-    keys_derive(psk, &k);
+    tool_key_check(n, psk, kc);
+    key_write_new(path, psk, seal, "key");
     secure_zero(psk, sizeof psk);
-    if (close(fd) != 0 || !ok) {
-        unlink(path);
-        die("cannot write key %s", path);
-    }
-    printf("32-byte key written to %s (mode 0600), key check %s.\n"
-           "Copy it to the other station out of band and never publish it.\n", path, k.kc);
-    secure_zero(&k, sizeof k);
+    if (seal)
+        printf("sealed 32-byte key written to %s (100 bytes, mode 0600, PBKDF2 %" PRIu32 " iterations), "
+               "key check %s.\nCopy it to the other station out of band; the passphrase travels apart.\n"
+               "A station started with this file keeps its data directory encrypted (vault).\n", path,
+               g_vault_iter, kc);
+    else
+        printf("32-byte key written to %s (mode 0600), key check %s.\n"
+               "Copy it to the other station out of band and never publish it.\n", path, kc);
+}
+
+/* --keying rts|dtr, --sense cts|dsr|dcd: the modem lines of a keyed serial line */
+static void keying_setup(node_t *n, const char *keying, const char *sense)
+{
+#if defined(TIOCMGET) && defined(TIOCMBIS) && defined(TIOCMBIC) && defined(TIOCM_RTS) && defined(TIOCM_DTR) && \
+    defined(TIOCM_CTS) && defined(TIOCM_DSR) && defined(TIOCM_CAR)
+    if (!strcmp(keying, "rts"))      { n->key_line = TIOCM_RTS; n->key_line_name = 4; }
+    else if (!strcmp(keying, "dtr")) { n->key_line = TIOCM_DTR; n->key_line_name = 5; }
+    else die("--keying: rts or dtr expected");
+    if (!sense || !strcmp(sense, "cts")) { n->sense_line = TIOCM_CTS; n->sense_line_name = 1; }
+    else if (!strcmp(sense, "dsr"))      { n->sense_line = TIOCM_DSR; n->sense_line_name = 2; }
+    else if (!strcmp(sense, "dcd"))      { n->sense_line = TIOCM_CAR; n->sense_line_name = 3; }
+    else die("--sense: cts, dsr or dcd expected");
+    n->ook = true;
+#else
+    (void)n;
+    (void)keying;
+    (void)sense;
+    die("--keying: modem control lines (TIOCMGET/TIOCMBIS) are not available on this system");
+#endif
 }
 
 int main(int argc, char **argv)
@@ -2850,29 +3882,56 @@ int main(int argc, char **argv)
     static node_t node;
     node_t *n = &node;
     const char *key_file = NULL, *venc_in = NULL, *venc_out = NULL, *keying = NULL, *sense = NULL;
+    const char *key_new = NULL, *key_print = NULL, *key_import = NULL;
+    const char *seal_in = NULL, *seal_out = NULL, *unseal_in = NULL, *unseal_out = NULL;
+    const char *vr_box = NULL, *vr_count = NULL, *vx_name = NULL, *vx_path = NULL, *script = NULL;
     char path[48], **tg_enc = NULL;
-    bool no_color = false, tg_dec = false, paper = false;
+    bool no_color = false, tg_dec = false, paper = false, seal = false, line_test = false, expect_loop = false;
 
     n->baud = 1200;
     n->listen_fd = -1;
     n->link_fd = -1;
+    n->seen_fd = -1;
+    n->web_fd = -1;
+    n->ttl = TTL_DEFAULT;
     n->vis_w = 64;
     n->vis_h = 48;
     n->vtx.fd = -1;
 
+    /* Every option is read before a tool runs: --node and --peer may follow it */
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--selftest")) return selftest() ? 1 : 0;
         if (!strcmp(a, "--help") || !strcmp(a, "-h")) { usage(); return 0; }
         if (!strcmp(a, "--no-color")) { no_color = true; continue; }
-        if (!strcmp(a, "--gen-key")) {
-            if (i + 1 >= argc) die("--gen-key: file name expected");
-            gen_key(argv[i + 1]);
-            return 0;
+        if (!strcmp(a, "--seal")) { seal = true; continue; }
+        if (!strcmp(a, "--line-test")) { line_test = true; continue; }
+        if (!strcmp(a, "--expect-loop")) { expect_loop = true; continue; }
+        if (!strcmp(a, "--key-seal") || !strcmp(a, "--key-unseal")) {
+            if (i + 2 >= argc) die("%s: IN OUT expected (key file to read, new key file)", a);
+            if (a[6] == 's') { seal_in = argv[++i]; seal_out = argv[++i]; }
+            else { unseal_in = argv[++i]; unseal_out = argv[++i]; }
+            continue;
         }
-        if (!strcmp(a, "--key-print") || !strcmp(a, "--key-import")) {
+        if (!strcmp(a, "--vault-read")) {
+            if (i + 1 >= argc) die("--vault-read: BOX expected (inbox, sent, bulletins, alerts, registry, chat, files, web)");
+            vr_box = argv[++i];
+            if (i + 1 < argc && argv[i + 1][0] && strspn(argv[i + 1], "0123456789") == strlen(argv[i + 1]))
+                vr_count = argv[++i];
+            continue;
+        }
+        if (!strcmp(a, "--vault-export")) {
+            if (i + 2 >= argc) die("--vault-export: NAME PATH expected");
+            vx_name = argv[++i];
+            vx_path = argv[++i];
+            continue;
+        }
+        if (!strcmp(a, "--gen-key") || !strcmp(a, "--key-print") || !strcmp(a, "--key-import")) {
             if (i + 1 >= argc) die("%s: file name expected", a);
-            return !strcmp(a, "--key-print") ? tool_key_print(argv[i + 1]) : tool_key_import(argv[i + 1]);
+            if (a[2] == 'g') key_new = argv[++i];
+            else if (a[6] == 'p') key_print = argv[++i];
+            else key_import = argv[++i];
+            continue;
         }
         if (!strcmp(a, "--tg-encode")) {
             if (i + 4 >= argc) die("--tg-encode: TYPE SEQ SALT TEXT expected");
@@ -2898,10 +3957,15 @@ int main(int argc, char **argv)
         if (i + 1 >= argc) { usage(); die("unknown option or missing value: %s", a); }
         const char *v = argv[++i];
         if (!strcmp(a, "--node")) {
-            size_t l = strlen(v);
-            if (l < 1 || l > 16 || strspn(v, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != l)
-                die("--node: identifier [A-Za-z0-9_-]{1,16} expected");
-            memcpy(n->id, v, l + 1);
+            parse_id(a, v, false, n->id);
+        } else if (!strcmp(a, "--peer")) {
+            parse_id(a, v, false, n->peer);
+        } else if (!strcmp(a, "--dest")) {
+            parse_id(a, v, true, n->dest);
+        } else if (!strcmp(a, "--ttl")) {
+            n->ttl = (unsigned)parse_num(a, v, 1, TTL_MAX);
+        } else if (!strcmp(a, "--forward")) {
+            fwd_add(n, argv[i]);
         } else if (!strcmp(a, "--server") || !strcmp(a, "--client") || !strcmp(a, "--serial")) {
             if (n->mode != MODE_NONE) die("only one mode among --server, --client, --serial, --paper");
             if (!strcmp(a, "--server")) {
@@ -2933,6 +3997,16 @@ int main(int argc, char **argv)
             n->noise = (unsigned)parse_num(a, v, 0, 10000);
         } else if (!strcmp(a, "--key-file")) {
             key_file = v;
+        } else if (!strcmp(a, "--pass-file")) {
+            g_pass_file = v;
+        } else if (!strcmp(a, "--web")) {
+            n->web_port = (unsigned)parse_num(a, v, 1, 65535);
+        } else if (!strcmp(a, "--script")) {
+#if !defined(TRANSAT_LUA)
+            die("--script: this program was built without the script engine (Lua). Build it with make, or with "
+                "the two cc commands of third_party/lua/README.md (-DTRANSAT_LUA), then start it again");
+#endif
+            script = v;
         } else if (!strcmp(a, "--morse")) {
             n->wpm = (unsigned)parse_num(a, v, 5, 200);
             n->morse = true;
@@ -2945,10 +4019,36 @@ int main(int argc, char **argv)
             die("unknown option: %s", a);
         }
     }
+    if (n->peer[0] && !n->id[0]) die("--peer needs --node");
+    if (n->peer[0] && !strcmp(n->peer, n->id)) die("--peer: the peer must differ from --node");
+    if (n->dest[0] && !strcmp(n->dest, n->id)) die("--dest: the destination must differ from --node");
+    if (seal && !key_new && !key_import)
+        die("--seal goes with --gen-key or --key-import (an existing key file: --key-seal IN OUT)");
+    if (expect_loop && !line_test) die("--expect-loop goes with --line-test");
+    if (key_new) {
+        gen_key(n, key_new, seal);
+        pass_wipe();
+        return 0;
+    }
+    if (key_print) return tool_key_print(n, key_print);
+    if (key_import) return tool_key_import(n, key_import, seal);
+    if (seal_in) return tool_key_seal(n, seal_in, seal_out, true);
+    if (unseal_in) return tool_key_seal(n, unseal_in, unseal_out, false);
     if (venc_in) return vision_encode_tool(n, venc_in, venc_out);
+    if (line_test) {
+        if (n->mode != MODE_SERIAL || !keying)
+            die("--line-test needs --serial DEVICE and --keying rts|dtr (see --help)");
+        if (n->ook || paper) die("--line-test checks a serial port: no --ook, no --paper");
+        keying_setup(n, keying, sense);
+        return tool_line_test(n, expect_loop);
+    }
     if (tg_enc || tg_dec) {
         if (!key_file) die("--tg-encode and --tg-decode need --key-file");
-        return tg_enc ? tool_tg_encode(key_file, tg_enc) : tool_tg_decode(key_file);
+        return tg_enc ? tool_tg_encode(n, key_file, tg_enc) : tool_tg_decode(n, key_file);
+    }
+    if (vr_box || vx_name) {
+        if (!n->id[0] || !key_file) die("--vault-read and --vault-export need --node ID and --key-file F");
+        return tool_vault(n, key_file, vr_box, vr_count, vx_name, vx_path);
     }
     if (!n->id[0] || n->mode == MODE_NONE || !key_file) {
         usage();
@@ -2962,32 +4062,25 @@ int main(int argc, char **argv)
     if (n->ook && n->mode == MODE_SERIAL) die("--ook simulates a keyed line over TCP; on --serial use --keying rts|dtr");
     if (keying && n->mode != MODE_SERIAL) die("--keying needs --serial (use --ook over TCP)");
     if ((sense || n->sense_invert) && !keying) die("--sense and --sense-invert need --keying");
-    if (keying) {
-#if defined(TIOCMGET) && defined(TIOCMBIS) && defined(TIOCMBIC) && defined(TIOCM_RTS) && defined(TIOCM_DTR) && \
-    defined(TIOCM_CTS) && defined(TIOCM_DSR) && defined(TIOCM_CAR)
-        if (!strcmp(keying, "rts"))      { n->key_line = TIOCM_RTS; n->key_line_name = 4; }
-        else if (!strcmp(keying, "dtr")) { n->key_line = TIOCM_DTR; n->key_line_name = 5; }
-        else die("--keying: rts or dtr expected");
-        if (!sense || !strcmp(sense, "cts")) { n->sense_line = TIOCM_CTS; n->sense_line_name = 1; }
-        else if (!strcmp(sense, "dsr"))      { n->sense_line = TIOCM_DSR; n->sense_line_name = 2; }
-        else if (!strcmp(sense, "dcd"))      { n->sense_line = TIOCM_CAR; n->sense_line_name = 3; }
-        else die("--sense: cts, dsr or dcd expected");
-        n->ook = true;
-#else
-        die("--keying: modem control lines (TIOCMGET/TIOCMBIS) are not available on this system");
-#endif
-    }
+    if (keying) keying_setup(n, keying, sense);
     if (n->mode == MODE_SERIAL && baud_to_speed(n->baud) == B0)
         die("--baud %u: unsupported serial speed (50, 75, 110, 150, 200, 300, 1200, 9600...)", n->baud);
 
-    load_key(key_file, &n->keys);
     snprintf(n->dir, sizeof n->dir, "data_%.16s", n->id);
+    for (unsigned i = 0; i < n->nfwd; i++)
+        if (!strcmp(n->fwd[i].dir, n->dir)) die("--forward %s: this is the station's own data directory", n->dir);
+    bool sealed = load_keys(key_file, n->id, n->peer, &n->ktx, &n->krx);
     make_dir(n->dir);
+    vault_start(n, sealed);
+    snprintf(path, sizeof path, "%.*s/outbox", (int)sizeof n->dir - 1, n->dir);
+    make_dir(path);
     snprintf(path, sizeof path, "%.*s/spool", (int)sizeof n->dir - 1, n->dir);
     make_dir(path);
     snprintf(path, sizeof path, "%.*s/files", (int)sizeof n->dir - 1, n->dir);
     make_dir(path);
     snprintf(path, sizeof path, "%.*s/vision", (int)sizeof n->dir - 1, n->dir);
+    make_dir(path);
+    snprintf(path, sizeof path, "%.*s/www", (int)sizeof n->dir - 1, n->dir);
     make_dir(path);
     if (random_bytes(&n->noise_state, sizeof n->noise_state) != 0) die("randomness unavailable (/dev/urandom)");
     n->noise_state |= 1u;
@@ -3004,13 +4097,24 @@ int main(int argc, char **argv)
 
     con_init(n->id, no_color);
     cmd_help(n);
+    if (n->peer[0])
+        con("[link] peer %s: keys bound to each direction, key check %s (compare it with the other station)",
+            n->peer, n->ktx.kc);
+    else
+        con("[link] no --peer: frames are not bound to a direction (V1.2 compatible)");
+    vault_banner(n);
     seq_load(n);
     spool_load(n);
+    seen_load(n);
+    relay_start(n);
+    pass_wipe();                              /* the key and every vault are open */
     if (n->mode == MODE_SERVER) tcp_listen(n);
+    if (n->web_port) web_start(n);
+    if (script) script_start(n, script);
 
     while (!g_quit) {
-        struct pollfd pf[4];
-        int np = 0, i_in = -1, i_link = -1, i_lst = -1, i_vid = -1;
+        struct pollfd pf[5 + WEB_CONN_MAX];
+        int np = 0, i_in = -1, i_link = -1, i_lst = -1, i_vid = -1, i_web;
 
         if (!n->link_up && n->mode != MODE_SERVER && n->mode != MODE_PAPER && now_mono() >= n->next_connect) {
             if (n->mode == MODE_CLIENT) tcp_connect(n);
@@ -3018,6 +4122,8 @@ int main(int argc, char **argv)
             if (!n->link_up) n->next_connect = now_mono() + 3.0;
         }
         vision_tick(n);
+        relay_tick(n);
+        script_tick(n);
         scheduler_tick(n);
         con_service(n);                       /* lines typed while a frame was being sent */
         if (g_quit) break;
@@ -3028,6 +4134,8 @@ int main(int argc, char **argv)
         if (n->vtx.src == VSRC_STREAM && n->vtx.fd >= 0) {
             pf[np].fd = n->vtx.fd; pf[np].events = POLLIN; pf[np].revents = 0; i_vid = np++;
         }
+        i_web = np;
+        np += web_poll_set(n, pf + np);       /* gateway: listening socket and connections */
 
         int wait_ms = 100;
         if (n->morse && n->ook && n->link_up) {              /* keyed line: gap timers, sense polling */
@@ -3047,6 +4155,7 @@ int main(int argc, char **argv)
             else link_close(n, "hang-up");
         }
         if (i_vid >= 0 && pf[i_vid].revents) vision_source_read(n);
+        web_poll_done(n, pf + i_web);
         if (i_in >= 0 && pf[i_in].revents) {
             con_read();
             con_service(n);
@@ -3054,6 +4163,8 @@ int main(int argc, char **argv)
         rx_gap_check(n);
         morse_tick(n);
     }
+    script_stop(n);
+    web_stop(n);
     key_release();
     con_restore();
 
@@ -3071,7 +4182,11 @@ int main(int argc, char **argv)
     vision_close(n);
     if (n->link_fd >= 0) close(n->link_fd);
     if (n->listen_fd >= 0) close(n->listen_fd);
-    secure_zero(&n->keys, sizeof n->keys);
+    seen_close(n);
+    secure_zero(&n->ktx, sizeof n->ktx);
+    secure_zero(&n->krx, sizeof n->krx);
+    secure_zero(&n->vault, sizeof n->vault);
+    secure_zero(n->fwd, sizeof n->fwd);
     con("[stop] node %s stopped, %u frame(s) kept in %s/spool", n->id, left, n->dir);
     return 0;
 }
@@ -3635,7 +4750,7 @@ static void vsend(node_t *n, unsigned type, unsigned flags, const uint8_t *pay, 
 {
     vtx_t *v = &n->vtx;
     uint8_t frame[VMAX_FRAME];
-    size_t len = vframe_encode(&n->keys, type, flags, v->stream, v->seq, v->salt, pay, plen, enc_from, frame);
+    size_t len = vframe_encode(&n->ktx, type, flags, v->stream, v->seq, v->salt, pay, plen, enc_from, frame);
     v->seq++;
     if (link_send(n, frame, len) == 0) {
         v->frames++;
@@ -3669,7 +4784,7 @@ static void vrx_feed(node_t *n, unsigned stream, const uint8_t salt[4], unsigned
     pay[0] = (uint8_t)kind;
     if (elen) memcpy(pay + 1, extra, elen);
     n->vrx.feed_seq++;
-    size_t len = vframe_encode(&n->keys, V_FEED, 0, stream, n->vrx.feed_seq, salt, pay, 1 + elen, 1 + elen, frame);
+    size_t len = vframe_encode(&n->ktx, V_FEED, 0, stream, n->vrx.feed_seq, salt, pay, 1 + elen, 1 + elen, frame);
     link_send(n, frame, len);
 }
 
@@ -3965,20 +5080,26 @@ static void vtx_feedback(node_t *n, const uint8_t *p, size_t len)
 /* --- Receiver ------------------------------------------------------- */
 
 /* Saves a PGM in data_ID/vision: "last" is replaced atomically, a final
- * image never overwrites an existing file (O_EXCL, numbered suffixes). */
+ * image never overwrites an existing file (O_EXCL, numbered suffixes).
+ * In a vault the image is a sealed file, NAME.pgm.tbv (TRANSAT-VAULT 3.4). */
 static void pgm_save(const node_t *n, const char *name, const vimage_t *im, bool final)
 {
-    char path[200], tmp[210], hdr[32];
+    static uint8_t img[32 + VIS_MAX_W * VIS_MAX_H], sealed[sizeof img + VFILE_OVERHEAD];
+    char path[200], tmp[210];
+    const char *ext = n->vault.open ? ".tbv" : "";
+    const uint8_t *data = img;
+    size_t px = (size_t)im->w * im->h;
     int fd = -1;
+    if (px > sizeof im->px) return;
     if (final) {
         for (int i = 0; i < 100 && fd < 0; i++) {
-            if (i == 0) snprintf(path, sizeof path, "%s/vision/%s.pgm", n->dir, name);
-            else snprintf(path, sizeof path, "%s/vision/%s.%d.pgm", n->dir, name, i);
+            if (i == 0) snprintf(path, sizeof path, "%s/vision/%s.pgm%s", n->dir, name, ext);
+            else snprintf(path, sizeof path, "%s/vision/%s.%d.pgm%s", n->dir, name, i, ext);
             fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
             if (fd < 0 && errno != EEXIST) break;
         }
     } else {
-        snprintf(path, sizeof path, "%s/vision/%s.pgm", n->dir, name);
+        snprintf(path, sizeof path, "%s/vision/%s.pgm%s", n->dir, name, ext);
         snprintf(tmp, sizeof tmp, "%s.tmp", path);
         fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     }
@@ -3986,9 +5107,15 @@ static void pgm_save(const node_t *n, const char *name, const vimage_t *im, bool
         if (final) con("[error] vision image %s not saved: %s", name, strerror(errno));
         return;
     }
-    int hl = snprintf(hdr, sizeof hdr, "P5\n%u %u\n255\n", im->w, im->h);
-    bool ok = write_all_fd(fd, (const uint8_t *)hdr, (size_t)hl) == 0 &&
-              write_all_fd(fd, im->px, (size_t)im->w * im->h) == 0;
+    size_t len = (size_t)snprintf((char *)img, 32, "P5\n%u %u\n255\n", im->w, im->h);
+    memcpy(img + len, im->px, px);
+    len += px;
+    if (n->vault.open) {
+        len = vfile_seal(&n->vault, img, len, sealed);
+        data = sealed;
+        secure_zero(img, sizeof img);
+    }
+    bool ok = write_all_fd(fd, data, len) == 0;
     if (close(fd) != 0) ok = false;
     if (final) {
         if (ok) con("[vision] image saved: %s", path);
@@ -4154,8 +5281,8 @@ static void vision_rx_frame(node_t *n, const uint8_t *b, size_t total)
     if (type == V_FEED) {
         static const uint8_t zero[4] = { 0, 0, 0, 0 };
         if (!v->active || stream != v->stream) return;
-        if (!vframe_auth(&n->keys, b, s16, v->salt) &&
-            !(len >= 1 && pay[0] == VK_RESTART && vframe_auth(&n->keys, b, s16, zero))) {
+        if (!vframe_auth(&n->krx, b, s16, v->salt) &&
+            !(len >= 1 && pay[0] == VK_RESTART && vframe_auth(&n->krx, b, s16, zero))) {
             n->st.rx_mac++;
             con("[rx] HMAC invalid (vision feedback), rejected");
             return;
@@ -4167,12 +5294,12 @@ static void vision_rx_frame(node_t *n, const uint8_t *b, size_t total)
         return;
     }
     if (type == V_START) {
-        if (len < 10 || !vframe_auth(&n->keys, b, s16, pay)) {
+        if (len < 10 || !vframe_auth(&n->krx, b, s16, pay)) {
             n->st.rx_mac++;
             con("[rx] HMAC invalid (vision start), rejected");
             return;
         }
-        vframe_open(&n->keys, b, s16, pay, 4, plain);
+        vframe_open(&n->krx, b, s16, pay, 4, plain);
         unsigned mode = plain[4], wb = plain[5], hb = plain[6], nch = get_be16(plain + 7), nl = plain[9];
         if ((mode != 1 && mode != 2) || wb < 1 || wb > VIS_MAX_W / 8u || hb < 1 || hb > VIS_MAX_H / 8u ||
             nl > len - 10 || nl > FILE_NAME_MAX || nch > VIS_MAX_CHUNKS || (mode == 1 && nch == 0)) {
@@ -4218,7 +5345,8 @@ static void vision_rx_frame(node_t *n, const uint8_t *b, size_t total)
         if (mode == 1)
             con("[vision] incoming image %s, %ux%u, %u chunks in %u progressive passes", r->name, w, h, nch, VIS_PASSES);
         else
-            con("[vision] incoming video %s, %ux%u, 8x8 motion blocks -> %s/vision/last.pgm", r->name, w, h, n->dir);
+            con("[vision] incoming video %s, %ux%u, 8x8 motion blocks -> %s/vision/last.pgm%s", r->name, w, h, n->dir,
+                n->vault.open ? ".tbv" : "");
         vrx_feed(n, stream, r->salt, VK_START_OK, NULL, 0);
         return;
     }
@@ -4232,7 +5360,7 @@ static void vision_rx_frame(node_t *n, const uint8_t *b, size_t total)
         return;
     }
     uint32_t seq32 = vseq_extend(r->max_seq, s16);
-    if (!vframe_auth(&n->keys, b, seq32, r->salt)) {
+    if (!vframe_auth(&n->krx, b, seq32, r->salt)) {
         n->st.rx_mac++;
         con("[rx] HMAC invalid (vision frame), rejected");
         return;
@@ -4268,7 +5396,7 @@ static void vision_rx_frame(node_t *n, const uint8_t *b, size_t total)
         if (!r->nack_again) r->nack_n = 0;
     }
     if (seq32 > r->max_seq) r->max_seq = seq32;
-    vframe_open(&n->keys, b, seq32, r->salt, 0, plain);
+    vframe_open(&n->krx, b, seq32, r->salt, 0, plain);
     r->frames++;
     r->bytes += len;
     r->last_data = now;
@@ -4783,8 +5911,9 @@ static int vision_encode_tool(node_t *n, const char *in, const char *out)
 
 /* ====================================================================
  * 18. TRANSAT-MORSE codec: MORSE-32, Reed-Solomon GF(32), M-frames
- *     M-frame: type<<4|prio<<2|Z<<1 | seq(4) | ACK: tag(4)
- *                                            | DATA: salt(4) | cipher | tag(8)
+ *     M-frame: type<<4|prio<<2|Z<<1|R | seq(4) | ACK: tag(4)
+ *                                              | DATA: salt(4) | cipher | tag(8)
+ *     R = routed (TRANSAT-NET): the plaintext starts with a routing header
  *     bytes -> 5-bit letters -> RS(31,25) blocks -> "= GGGGG GGGGG ... +"
  * ==================================================================== */
 
@@ -4802,8 +5931,8 @@ static int vision_encode_tool(node_t *n, const char *in, const char *out)
 #define M_ACK_EXPECT   "= 5EEEE ETHRE 5A54R XRULH Z +\n"
 #define M_KC_EXPECT    "MCXYC"
 
-enum { MR_OK = 0, MR_FEC, MR_LENGTH, MR_FORMAT, MR_TAG, MR_LZ77 };
-static const char *const MR_NAME[] = { "ok", "fec", "length", "format", "tag", "lz77" };
+enum { MR_OK = 0, MR_FEC, MR_LENGTH, MR_FORMAT, MR_TAG, MR_LZ77, MR_ROUTE };
+static const char *const MR_NAME[] = { "ok", "fec", "length", "format", "tag", "lz77", "route" };
 
 static const char *const M32_CODE[32] = {
     ".", "-", "..", ".-", "-.", "...", "--", "..-", ".-.", "-..", "....", ".--", "-.-", "--.",
@@ -4820,7 +5949,7 @@ static const struct { char ch; const char *code; } M_EXTRA[] = {
 typedef struct { unsigned fixed, erased, lost, bad_block, blocks; } mfec_t;
 
 typedef struct {
-    uint8_t  type, prio, z;
+    uint8_t  type, prio, z, r;      /* r: routed */
     uint32_t seq;
     size_t   len;                   /* plaintext */
 } mframe_t;
@@ -5115,6 +6244,7 @@ static size_t mframe_from_v11(const keys_t *k, const uint8_t *f, size_t len, uin
         return M_ACK_LEN;
     }
     if (h.flags & FLAG_LZ77) m[0] |= 0x02u;
+    if (h.flags & FLAG_ROUTED) m[0] |= 0x01u;
     chacha20_xor(k->enc, 1, f + OFF_NONCE, f + HDR_LEN, body, h.clen);
     memcpy(m + 5, f + OFF_NONCE, 4);
     m_nonce(nonce, m + 5, h.seq);
@@ -5134,9 +6264,10 @@ static int mframe_open(const keys_t *k, const uint8_t *m, size_t len, mframe_t *
     o->type = m[0] >> 4;
     o->prio = (m[0] >> 2) & 3u;
     o->z = (m[0] >> 1) & 1u;
-    if ((m[0] & 1u) || o->type < T_MAIL || o->type > T_ACK || o->prio != type_prio(o->type)) return MR_FORMAT;
+    o->r = m[0] & 1u;
+    if (!type_valid(o->type) || o->prio != type_prio(o->type)) return MR_FORMAT;
     if (o->type == T_ACK) {
-        if (len != M_ACK_LEN || o->z) return MR_FORMAT;
+        if (len != M_ACK_LEN || o->z || o->r) return MR_FORMAT;
         o->seq = get_be32(m + 1);
         hmac_sha256(k->mmac, KEY_LEN, m, 5, tag);
         return ct_equal(tag, m + 5, 4) ? MR_OK : MR_TAG;
@@ -5529,7 +6660,7 @@ static int morse_selftest(void)
         if (morse_char_of(M_EXTRA[i].code, strlen(M_EXTRA[i].code)) != M_EXTRA[i].ch ||
             m32_value(M_EXTRA[i].ch) >= 0) ok = false;
     for (size_t n = 0; n <= 40 && ok; n++) {
-        uint8_t in[40], back[40];
+        uint8_t in[40] = {0}, back[40] = {0};
         for (size_t i = 0; i < n; i++) in[i] = (uint8_t)test_rng(&rng);
         size_t L = m32_from_bytes(in, n, v);
         ok = L == (8 * n + 4) / 5 && m32_to_bytes(v, L, back, sizeof back) == (long)n && !memcmp(in, back, n);
@@ -5903,7 +7034,7 @@ static int morse_link_send(node_t *n, const uint8_t *frame, size_t len)
     static char text[M_TEXT_MAX], noisy[M_TEXT_MAX];
     char head[48];
     frame_hdr_t h;
-    size_t T = m_frame_symbols(&n->keys, frame, len, sym);
+    size_t T = m_frame_symbols(&n->ktx, frame, len, sym);
     if (!T || frame_header_parse(frame, &h) != 0) return -1;
     size_t tl = m_wire_text(sym, T, 0, text, sizeof text);
     if (h.type == T_ACK) snprintf(head, sizeof head, "[morse] tx ack seq=%08" PRIx32 ":", h.seq);
@@ -5923,7 +7054,7 @@ static double m_text_air(const node_t *n, const uint8_t *frame, size_t len, size
 {
     static uint8_t sym[M_MAX_SYM];
     static char text[M_TEXT_MAX];
-    size_t T = m_frame_symbols(&n->keys, frame, len, sym);
+    size_t T = m_frame_symbols(&n->ktx, frame, len, sym);
     size_t tl = m_wire_text(sym, T, 0, text, sizeof text);
     if (letters) *letters += T;
     return (double)morse_text_dits(text, tl) * morse_dit(n->wpm);
@@ -5937,7 +7068,7 @@ static double morse_item_air(const node_t *n, const spool_item_t *it, size_t *le
 static double m_ack_air(const node_t *n, uint32_t seq)
 {
     uint8_t frame[MAX_FRAME], nonce[NONCE_LEN] = {0};
-    size_t len = frame_encode(&n->keys, T_ACK, 0, seq, 0, nonce, NULL, 0, frame);
+    size_t len = frame_encode(&n->ktx, T_ACK, 0, seq, 0, nonce, NULL, 0, frame);
     return m_text_air(n, frame, len, NULL);
 }
 
@@ -5987,10 +7118,10 @@ static void paper_ack(node_t *n, uint32_t seq)
 {
     uint8_t frame[MAX_FRAME], nonce[NONCE_LEN] = {0}, sym[64];
     char text[160], all[256];
-    size_t len = frame_encode(&n->keys, T_ACK, 0, seq, 0, nonce, NULL, 0, frame);
-    size_t T = m_frame_symbols(&n->keys, frame, len, sym);
+    size_t len = frame_encode(&n->ktx, T_ACK, 0, seq, 0, nonce, NULL, 0, frame);
+    size_t T = m_frame_symbols(&n->ktx, frame, len, sym);
     if (!T || !m_wire_text(sym, T, 6, text, sizeof text)) return;
-    snprintf(all, sizeof all, "ACK NR %08" PRIX32 " KC %s\n%s", seq, n->keys.kc, text);
+    snprintf(all, sizeof all, "ACK NR %08" PRIX32 " KC %s\n%s", seq, n->ktx.kc, text);
     con("[paper] ACK telegram to send back (also appended to %s/telegrams.txt):", n->dir);
     m_print_plain(all);
     m_append_durable(n, "telegrams.txt", all);
@@ -6011,7 +7142,7 @@ static void morse_frame_in(node_t *n, mparse_t *p, bool paper)
     n->st.m_fixed += r.fixed;
     n->st.m_erased += r.erased;
     n->st.m_blocks_lost += r.lost;
-    if (rc == MR_OK) rc = mframe_open(&n->keys, m, ml, &f, plain);
+    if (rc == MR_OK) rc = mframe_open(&n->krx, m, ml, &f, plain);
     if (rc == MR_FEC) snprintf(fec, sizeof fec, "(FEC: block %u of %u lost)", r.bad_block, r.blocks);
     else if (r.fixed || r.erased) snprintf(fec, sizeof fec, "(FEC fixed %u, erased %u)", r.fixed, r.erased);
     else snprintf(fec, sizeof fec, "(no error)");
@@ -6037,7 +7168,8 @@ static void morse_frame_in(node_t *n, mparse_t *p, bool paper)
             con("%s %s: invalid M-frame header, %s", tag, paper ? "telegram rejected" : "frame lost", after);
             break;
         default:
-            con("%s authentication failed: other key? (our key check %s)", tag, n->keys.kc);
+            con("%s authentication failed: other key, or other --node/--peer names? (our key check %s)", tag,
+                n->ktx.kc);
             break;
         }
         return;
@@ -6050,8 +7182,14 @@ static void morse_frame_in(node_t *n, mparse_t *p, bool paper)
             con("[paper] ACK seq=%08" PRIx32 ": not in the spool (already acknowledged)", f.seq);
         return;
     }
-    if (!rx_duplicate(n, f.type, f.seq)) rx_deliver(n, f.type, f.seq, 0, plain, f.len, rc == MR_OK);
+    int s = rx_seen(n, f.type, f.seq);
+    bool ack = s == SEEN_DUP ||
+               (s == SEEN_NEW && rx_accept(n, f.type, f.r != 0, f.seq, 0, plain, f.len, rc == MR_OK));
     secure_zero(plain, sizeof plain);
+    if (!ack) {                                         /* replay, or a hand-off could not be written */
+        if (paper) con("[paper] no ACK telegram for seq=%08" PRIx32, f.seq);
+        return;
+    }
     if (paper) paper_ack(n, f.seq);
     else send_ack(n, f.seq);                            /* right after the '+' */
 }
@@ -6136,12 +7274,12 @@ static void morse_status(const node_t *n)
     if (n->mode == MODE_PAPER) {
         snprintf(v, sizeof v, "paper telegrams, no line | estimates at %u WPM", n->wpm);
         box_row("line", "", v);
-        snprintf(v, sizeof v, "key check %s", n->keys.kc);
+        snprintf(v, sizeof v, "key check %s", n->ktx.kc);
     } else {
         snprintf(v, sizeof v, "Morse %u WPM %s | ~%.1f bit/s", n->wpm, m_kind(n, kb, sizeof kb),
                  5.0 * n->wpm / (12.74 * 1.2));
         box_row("line", "", v);
-        snprintf(v, sizeof v, "noise %u/10000 chars | key check %s", n->noise, n->keys.kc);
+        snprintf(v, sizeof v, "noise %u/10000 chars | key check %s", n->noise, n->ktx.kc);
     }
     box_row("morse", "", v);
     snprintf(v, sizeof v, "FEC: %lu letter(s) fixed, %lu erasure(s), %lu block(s) lost",
@@ -6169,7 +7307,7 @@ static void morse_link_up(node_t *n)
         n->ook_rx.down = n->sense_level;
     }
     con("[morse] %s line, %u WPM, key check %s (compare it with the other station)",
-        m_kind(n, kb, sizeof kb), n->wpm, n->keys.kc);
+        m_kind(n, kb, sizeof kb), n->wpm, n->ktx.kc);
 }
 
 static void morse_queued(node_t *n, const spool_item_t *it)
@@ -6232,11 +7370,11 @@ static void cmd_telegram(node_t *n, const char *arg)
     if (!all) die("out of memory");
     all[0] = '\0';
     for (const spool_item_t *it = n->spool; it; it = it->next) {
-        size_t T = m_frame_symbols(&n->keys, it->frame, it->len, sym);
+        size_t T = m_frame_symbols(&n->ktx, it->frame, it->len, sym);
         if (!T || !m_wire_text(sym, T, 6, text, sizeof text)) continue;
         m_type_upper(it->type, tn);
         snprintf(head, sizeof head, "NR %08" PRIX32 " %c %s %s GR %zu KC %s\n", it->seq, PREC_LETTER[it->prio],
-                 PREC_WORD[it->prio], tn, (T + 4) / 5, n->keys.kc);
+                 PREC_WORD[it->prio], tn, (T + 4) / 5, n->ktx.kc);
         size_t need = strlen(head) + strlen(text) + 2;
         while (used + need >= cap) {
             char *bigger = realloc(all, cap * 2);
@@ -6312,30 +7450,45 @@ static void cmd_copy(node_t *n, const char *text)
 
 /* --- Offline tools --- */
 
-static int tool_tg_encode(const char *key_file, char *const *a)
+/* The frame is sealed with the sending keys of --node/--peer (V1.2 keys without
+ * --peer). With --node, a TEXT starting with @DEST gives a routed frame. */
+static int tool_tg_encode(const node_t *n, const char *key_file, char *const *a)
 {
-    static const uint8_t TYPES[] = { T_MAIL, T_BULLETIN, T_ALERT, T_ALIVE, T_CHAT, T_ACK };
+    static const uint8_t TYPES[] = { T_MAIL, T_BULLETIN, T_ALERT, T_ALIVE, T_CHAT, T_ACK, T_WEB_GET, T_WEB_PAGE };
     static uint8_t sym[M_MAX_SYM];
     static char text[M_TEXT_MAX];
-    uint8_t frame[MAX_FRAME], nonce[NONCE_LEN] = {0}, type = 0;
-    keys_t k;
+    uint8_t frame[MAX_FRAME], pl[ROUTE_HDR_MAX + MAX_RAW], nonce[NONCE_LEN] = {0}, type = 0;
+    keys_t k, krx;
     size_t hl = strspn(a[1], "0123456789abcdefABCDEF"), len;
     for (size_t i = 0; i < sizeof TYPES; i++)
         if (!strcmp(a[0], type_name(TYPES[i]))) type = TYPES[i];
-    if (!type) die("--tg-encode: TYPE must be mail, bulletin, alert, alive, chat or ack");
+    if (!type) die("--tg-encode: TYPE must be mail, bulletin, alert, alive, chat, ack, web-get or web-page");
     if (hl < 1 || hl > 8 || a[1][hl]) die("--tg-encode: SEQ must be 1 to 8 hex digits");
     uint32_t seq = (uint32_t)strtoul(a[1], NULL, 16);
-    read_key_raw(key_file, frame);
-    keys_derive(frame, &k);
-    secure_zero(frame, KEY_LEN);
+    load_keys(key_file, n->id, n->peer, &k, &krx);
+    pass_wipe();
+    secure_zero(&krx, sizeof krx);
     if (type == T_ACK) {
         len = frame_encode(&k, T_ACK, 0, seq, 0, nonce, NULL, 0, frame);
     } else {
-        size_t tl = strlen(a[3]);
+        char db[ID_MAX + 1];
+        const char *body = a[3], *err = NULL, *dest = n->id[0] ? route_dest(n, &body, db, &err) : NULL;
+        size_t tl = strlen(body), rl = 0;
+        if (err) die("--tg-encode: %s", err);
         if (strlen(a[2]) != 8 || strspn(a[2], "0123456789abcdefABCDEF") != 8 || hex2bin(a[2], nonce, 4) != 4)
             die("--tg-encode: SALT must be exactly 8 hex digits");
-        if (tl > MAX_RAW) die("--tg-encode: TEXT longer than %u bytes", MAX_RAW);
-        len = frame_encode(&k, type, type_prio(type), seq, 0, nonce, (const uint8_t *)a[3], tl, frame);
+        if (dest) rl = route_put(pl, n->ttl, n->id, dest);
+        if (type == T_WEB_GET || type == T_WEB_PAGE) {  /* TRANSAT-WEB: NAME, or NAME TEXT (one part, status 0) */
+            tl = tg_web_body(type, body, pl + rl);
+            if (!tl) die("--tg-encode: %s", type == T_WEB_GET ? "web-get: TEXT is a page name, [a-z0-9_-]{1,24}" :
+                         "web-page: TEXT is NAME TEXT..., a page name then 1 to 512 bytes of page text");
+        } else {
+            if (rl + tl > MAX_RAW) die("--tg-encode: TEXT longer than %u bytes", MAX_RAW);
+            memcpy(pl + rl, body, tl);
+        }
+        len = frame_encode_flags(&k, type, type_prio(type), dest ? FLAG_ROUTED : 0, seq, 0, nonce, pl, rl + tl,
+                                 frame);
+        secure_zero(pl, sizeof pl);
     }
     size_t T = m_frame_symbols(&k, frame, len, sym);
     if (!T || !m_wire_text(sym, T, 0, text, sizeof text)) die("--tg-encode: encoding failed");
@@ -6351,22 +7504,28 @@ static void tg_print(const keys_t *k, mparse_t *p)
     char disp[MAX_RAW + 1], hex[65];
     mfec_t r;
     mframe_t f;
-    size_t ml;
+    route_t rt;
+    size_t ml, hl = 0;
     int rc = mp_frame_bytes(p, m, sizeof m, &ml, &r);
     if (rc == MR_OK) rc = mframe_open(k, m, ml, &f, plain);
+    if (rc == MR_OK && f.r) {
+        if (route_parse(plain, f.len, &rt) != 0) rc = MR_ROUTE;
+        else hl = rt.hlen;
+    }
     if (rc != MR_OK) {
         printf("BAD reason=%s\n", MR_NAME[rc]);
     } else if (f.type == T_ACK) {
         printf("ACK seq=%08" PRIx32 " fixed=%u erased=%u\n", f.seq, r.fixed, r.erased);
     } else {
         printf("MSG type=%s prio=%u seq=%08" PRIx32 " z=%u len=%zu fixed=%u erased=%u ", type_name(f.type),
-               f.prio, f.seq, f.z, f.len, r.fixed, r.erased);
+               f.prio, f.seq, f.z, f.len - hl, r.fixed, r.erased);
+        if (f.r) printf("from=%s to=%s ttl=%u ", rt.origin, rt.dest, rt.ttl);
         if (f.type <= T_CHAT) {
-            sanitize_display(plain, f.len, disp, sizeof disp);
+            sanitize_display(plain + hl, f.len - hl, disp, sizeof disp);
             printf("text=%s\n", disp);
         } else {
             uint8_t d[32];
-            sha256(plain, f.len, d);
+            sha256(plain + hl, f.len - hl, d);
             to_hex(d, 32, hex);
             printf("sha256=%s\n", hex);
         }
@@ -6374,15 +7533,15 @@ static void tg_print(const keys_t *k, mparse_t *p)
     secure_zero(plain, sizeof plain);
 }
 
-static int tool_tg_decode(const char *key_file)
+/* Frames are opened with the receiving keys of --node/--peer (V1.2 keys without --peer) */
+static int tool_tg_decode(const node_t *n, const char *key_file)
 {
     static mparse_t p;
-    uint8_t psk[KEY_LEN];
-    keys_t k;
+    keys_t k, ktx;
     int c;
-    read_key_raw(key_file, psk);
-    keys_derive(psk, &k);
-    secure_zero(psk, sizeof psk);
+    load_keys(key_file, n->id, n->peer, &ktx, &k);
+    pass_wipe();
+    secure_zero(&ktx, sizeof ktx);
     mp_reset(&p);
     while ((c = getchar()) != EOF)
         if (mp_feed(&p, c, 0.0) == 1) tg_print(&k, &p);
@@ -6391,55 +7550,5616 @@ static int tool_tg_decode(const char *key_file)
     return 0;
 }
 
-static int tool_key_print(const char *path)
+static int tool_key_print(const node_t *n, const char *path)
 {
     uint8_t psk[KEY_LEN];
-    char text[256];
+    char text[256], kc[6];
     size_t groups;
-    keys_t k;
-    read_key_raw(path, psk);
-    keys_derive(psk, &k);
+    read_key_raw(path, psk);                            /* clear or sealed (the passphrase is asked) */
+    pass_wipe();
+    tool_key_check(n, psk, kc);
     if (!paper_key_text(psk, text, sizeof text, &groups)) die("--key-print: encoding failed");
     secure_zero(psk, sizeof psk);
-    printf("TRANSAT PAPER KEY KC %s GR %zu\n%s", k.kc, groups, text);
+    printf("TRANSAT PAPER KEY KC %s GR %zu\n%s", kc, groups, text);
     printf("SECRET: carry this sheet sealed, burn it once imported.\n"
            "Import: transat_bbs --key-import NEW.key, then type the groups and Ctrl-D.\n"
-           "Both stations must then show key check %s.\n", k.kc);
+           "Both stations must then show key check %s.\n", kc);
     secure_zero(text, sizeof text);
-    secure_zero(&k, sizeof k);
     return 0;
 }
 
-static int tool_key_import(const char *path)
+/* With --seal the new file is a sealed key: the passphrase is asked before the sheet is read */
+static int tool_key_import(const node_t *n, const char *path, bool seal)
 {
     static mparse_t p;
     uint8_t psk[KEY_LEN];
     mfec_t r;
-    keys_t k;
+    struct stat st;
+    char kc[6];
     int c, rc = -1;
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (fd < 0) die("--key-import: %s: %s (an existing key is never overwritten)", path, strerror(errno));
+    if (lstat(path, &st) == 0)
+        die("--key-import: %s: %s (an existing key is never overwritten)", path, strerror(EEXIST));
+    if (seal) pass_get(true);
     mp_reset(&p);
     memset(&r, 0, sizeof r);
     while (rc < 0 && (c = getchar()) != EOF)
         if (mp_feed(&p, c, 0.0) == 1) rc = paper_key_decode(&p, psk, &r);
     if (rc != MR_OK) {
-        close(fd);
-        unlink(path);
+        pass_wipe();
         if (rc < 0) die("--key-import: no key found on standard input (groups from = to +)");
         if (rc == MR_FEC) die("--key-import: key unreadable, too many errors in block %u of %u", r.bad_block, r.blocks);
         die("--key-import: key unreadable (%s)", rc == MR_FORMAT ? "not a key or bad CRC" : "wrong number of letters");
     }
-    bool ok = write(fd, psk, KEY_LEN) == (ssize_t)KEY_LEN && fsync(fd) == 0;
-    if (close(fd) != 0 || !ok) {
-        unlink(path);
-        secure_zero(psk, sizeof psk);
-        die("cannot write key %s", path);
-    }
-    keys_derive(psk, &k);
+    key_write_new(path, psk, seal, "--key-import:");
+    pass_wipe();
+    tool_key_check(n, psk, kc);
     secure_zero(psk, sizeof psk);
-    printf("key written to %s, key check %s\n", path, k.kc);
+    printf("%s written to %s, key check %s\n", seal ? "sealed key" : "key", path, kc);
     if (r.fixed || r.erased) printf("FEC corrected %u letter(s), %u erasure(s)\n", r.fixed, r.erased);
-    secure_zero(&k, sizeof k);
     return 0;
 }
+
+/* ====================================================================
+ * 20. TRANSAT-NET relay office (docs/TRANSAT-NET.md sections 3.4 and 4)
+ *     One process per line. A routed frame for another station is handed
+ *     to a sibling process as a file DIR/outbox/<name>.hof; each process
+ *     takes the entries of its own outbox, oldest first, and queues them
+ *     for its line. A frame is acknowledged once the entry is durable.
+ * ==================================================================== */
+
+/* "na,zz": a non-empty list of station identifiers */
+static bool fwd_ids_valid(const char *ids)
+{
+    for (;;) {
+        size_t l = strcspn(ids, ",");
+        if (!id_valid(ids, l)) return false;
+        ids += l;
+        if (!*ids) return true;
+        ids++;
+    }
+}
+
+static bool fwd_lists(const char *ids, const char *dest)
+{
+    size_t dl = strlen(dest);
+    while (*ids) {
+        size_t l = strcspn(ids, ",");
+        if (l == dl && memcmp(ids, dest, dl) == 0) return true;
+        ids += l;
+        if (*ids == ',') ids++;
+    }
+    return false;
+}
+
+/* --forward [ID[,ID...]=]DIR; arg is cut at the '=' and kept */
+static void fwd_add(node_t *n, char *arg)
+{
+    char *eq = strchr(arg, '=');
+    const char *dir = eq ? eq + 1 : arg;
+    size_t dl = strlen(dir);
+    if (n->nfwd >= FWD_MAX) die("--forward: at most %u entries", FWD_MAX);
+    while (dl > 1 && dir[dl - 1] == '/') dl--;
+    if (dl < 1) die("--forward: [ID[,ID...]=]DIR expected");
+    if (dl > FWD_DIR_MAX) die("--forward: directory name longer than %u characters", FWD_DIR_MAX);
+    fwd_t *f = &n->fwd[n->nfwd++];
+    memcpy(f->dir, dir, dl);
+    f->dir[dl] = '\0';
+    f->ids = NULL;
+    if (eq) {
+        *eq = '\0';
+        if (!fwd_ids_valid(arg))
+            die("--forward: identifiers [A-Za-z0-9_-]{1,16} expected before '=' (ID[,ID...]=DIR)");
+        f->ids = arg;
+    }
+}
+
+/* Selection rule (spec 4.1): the entries listing dest; if there is none,
+ * every default entry; for "*", every entry. A directory is selected once.
+ * Returns the number of indexes written to sel. */
+static unsigned fwd_select(const fwd_t *tab, unsigned nf, const char *dest, unsigned sel[FWD_MAX])
+{
+    unsigned k = 0;
+    bool all = route_all(dest);
+    if (nf > FWD_MAX) nf = FWD_MAX;
+    for (int pass = 0; pass < 2 && k == 0; pass++) {
+        for (unsigned i = 0; i < nf; i++) {
+            bool take = all || (pass == 0 ? tab[i].ids && fwd_lists(tab[i].ids, dest) : !tab[i].ids);
+            for (unsigned j = 0; j < k && take; j++)
+                if (!strcmp(tab[sel[j]].dir, tab[i].dir)) take = false;
+            if (take) sel[k++] = i;
+        }
+    }
+    return k;
+}
+
+/* --- Hand-off entries (spec 4.2) --- */
+
+enum { HO_OK = 0, HO_FORMAT, HO_CRC, HO_SEALED, HO_ROUTE, HO_TAG, HO_CLEAR };
+static const char *const HO_NAME[] = {
+    "ok", "not a hand-off entry", "CRC", "sealed entry (TRANSAT-VAULT), this station has no vault",
+    "malformed routing header", "tag: sealed with another passphrase, or damaged",
+    "clear entry, this station is a vault"
+};
+
+/* Builds an entry for the outbox of the sibling 'to'; out holds HOF_MAX bytes.
+ * Clear form: "TBH1" 00 | type | plaintext | CRC-32 (BE) of all preceding bytes.
+ * Sealed form, when the target directory is a vault (TRANSAT-VAULT section 4):
+ * "TBH1" 01 | nonce | ChaCha20(type | plaintext) | tag, with the keys of that vault.
+ * Returns the length, 0 on error. */
+static size_t handoff_write(const fwd_t *to, uint8_t type, const uint8_t *plain, size_t plen, uint8_t *out)
+{
+    if (!type_data(type) || plen > MAX_RAW) return 0;
+    if (to && to->sealed) {
+        uint8_t nonce[NONCE_LEN];
+        if (random_bytes(nonce, sizeof nonce) != 0) return 0;
+        return hof_seal(to->henc, to->hmac, nonce, type, plain, plen, out);
+    }
+    memcpy(out, "TBH1", 4);
+    out[4] = 0;
+    out[5] = type;
+    memcpy(out + 6, plain, plen);
+    put_be32(out + 6 + plen, crc32_ieee(out, 6 + plen));
+    return plen + 10;
+}
+
+/* Checks an entry found in the outbox of station n; plain holds MAX_RAW bytes.
+ * A clear station accepts the clear form only, a vault the sealed form only
+ * (n = NULL: a clear station). Returns an HO_ code. */
+static int handoff_read(const node_t *n, const uint8_t *e, size_t len, uint8_t *type, uint8_t *plain,
+                        size_t *plen)
+{
+    bool vault = n && n->vault.open;
+    if (len < 5 || memcmp(e, "TBH1", 4) != 0) return HO_FORMAT;
+    if (e[4] == 1) return vault ? hof_open(&n->vault, e, len, type, plain, plen) : HO_SEALED;
+    if (e[4] != 0 || len < 10 || len > MAX_RAW + 10) return HO_FORMAT;
+    if (vault) return HO_CLEAR;
+    if (crc32_ieee(e, len - 4) != get_be32(e + len - 4)) return HO_CRC;
+    if (!type_data(e[5])) return HO_FORMAT;
+    *type = e[5];
+    *plen = len - 10;
+    memcpy(plain, e + 6, len - 10);
+    return HO_OK;
+}
+
+/* One entry into DIR/outbox: <name>.tmp, fsync, rename to <name>.hof, directory
+ * fsync. <name> = real-time clock in ns, writer, counter of the writer:
+ * ascending names are first in, first out. */
+static int handoff_store(node_t *n, const fwd_t *to, uint8_t type, const uint8_t *plain, size_t plen)
+{
+    uint8_t e[HOF_MAX];
+    char dir[FWD_DIR_MAX + 16], tmp[FWD_DIR_MAX + 96], path[FWD_DIR_MAX + 96];
+    struct timespec ts;
+    struct stat st;
+    snprintf(path, sizeof path, "%s/vault.id", to->dir);
+    if (!to->sealed && lstat(path, &st) == 0) {         /* a clear station never forwards into a vault */
+        if (!n->vault_warned)
+            con("[relay] %s is a vault (%s) and this station runs with a clear key: nothing is handed to it; "
+                "seal the key of this station with the passphrase of the office (--key-seal)", to->dir, path);
+        n->vault_warned = true;
+        errno = EACCES;
+        return -1;
+    }
+    size_t len = handoff_write(to, type, plain, plen, e);
+    if (!len) {
+        errno = EINVAL;
+        return -1;
+    }
+    clock_gettime(CLOCK_REALTIME, &ts);
+    unsigned long long ns = (unsigned long long)ts.tv_sec * 1000000000ULL + (unsigned long long)ts.tv_nsec;
+    snprintf(dir, sizeof dir, "%s/outbox", to->dir);
+    snprintf(tmp, sizeof tmp, "%s/%016llx-%.16s-%08" PRIx32 ".tmp", dir, ns, n->id, n->hof_count);
+    snprintf(path, sizeof path, "%s/%016llx-%.16s-%08" PRIx32 ".hof", dir, ns, n->id, n->hof_count);
+    n->hof_count++;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        secure_zero(e, sizeof e);
+        return -1;
+    }
+    bool ok = write_all_fd(fd, e, len) == 0 && fsync(fd) == 0;
+    secure_zero(e, sizeof e);
+    if (close(fd) != 0) ok = false;
+    if (!ok || rename(tmp, path) != 0) {
+        int err = errno;
+        unlink(tmp);
+        errno = err;
+        return -1;
+    }
+    int dfd = open(dir, O_RDONLY);
+    if (dfd >= 0) {
+        fsync(dfd);
+        close(dfd);
+    }
+    return 0;
+}
+
+/* --- Reception of a routed frame (spec 3.4) --- */
+
+/* p = plaintext of a new authentic routed frame, routing header first.
+ * Returns false when a hand-off entry could not be written: the frame is
+ * then neither acknowledged nor recorded as seen, the sender repeats it. */
+static bool relay_in(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const uint8_t *p, size_t len)
+{
+    route_t rt;
+    unsigned sel[FWD_MAX];
+    char what[96];
+    if (len > MAX_RAW || route_parse(p, len, &rt) != 0) {
+        n->st.rx_malformed++;
+        con("[relay] seq=%08" PRIx32 " %s: malformed routing header, dropped", seq, type_name(type));
+        return true;
+    }
+    snprintf(what, sizeof what, "seq=%08" PRIx32 " %s from %s to %s", seq, type_name(type), rt.origin, rt.dest);
+    if (!strcmp(rt.origin, n->id)) {
+        n->st.r_loops++;
+        con("[relay] %s came back to its origin: routing loop, dropped", what);
+        return true;
+    }
+    if (!strcmp(rt.dest, n->id)) {
+        n->st.r_delivered++;
+        rx_deliver(n, type, seq, ts, p + rt.hlen, len - rt.hlen, true, &rt);
+        return true;
+    }
+    bool all = route_all(rt.dest);
+    unsigned ns = fwd_select(n->fwd, n->nfwd, rt.dest, sel);
+    if (ns == 0) {
+        if (!all) {
+            n->st.r_noroute++;
+            con("[relay] %s: no route, dropped", what);
+            return true;
+        }
+    } else if (rt.ttl == 0) {
+        n->st.r_hops++;
+        con("[relay] %s: hop limit reached, %s", what, all ? "not forwarded" : "dropped");
+        if (!all) return true;
+    } else {
+        uint8_t fw[MAX_RAW];
+        memcpy(fw, p, len);
+        fw[0] = (uint8_t)((rt.ttl - 1u) << 4 | (p[0] & 15u));
+        for (unsigned i = 0; i < ns; i++) {
+            const fwd_t *to = &n->fwd[sel[i]];
+            if (handoff_store(n, to, type, fw, len) == 0) continue;
+            con("[relay] %s: cannot write to %s/outbox (%s): not acknowledged, the sender will repeat it",
+                what, to->dir, strerror(errno));
+            secure_zero(fw, sizeof fw);
+            return false;
+        }
+        secure_zero(fw, sizeof fw);
+        n->st.r_forwarded++;
+        if (type != T_FILE_BLOCK)
+            con("[relay] %s: handed to %s/outbox%s, ttl %u", what, n->fwd[sel[0]].dir,
+                ns > 1 ? " and others" : "", rt.ttl - 1u);
+        else if (++n->relay_blocks % 25 == 0)
+            con("[relay] file blocks from %s to %s: %lu handed over", rt.origin, rt.dest, n->relay_blocks);
+    }
+    if (all) {
+        n->st.r_delivered++;
+        rx_deliver(n, type, seq, ts, p + rt.hlen, len - rt.hlen, true, &rt);
+    }
+    return true;
+}
+
+/* --- Taking the entries of the own outbox (spec 4.3) --- */
+
+#define HOF_BATCH 64u               /* entries taken per scan */
+
+/* "<16 hex>-<writer>-<8 hex>.hof": writer and counter; false = not an entry name */
+static bool hof_name_parse(const char *nm, char writer[ID_MAX + 1], uint32_t *count)
+{
+    size_t l = strlen(nm);
+    if (l < 31 || l > 30 + ID_MAX) return false;
+    if (strcmp(nm + l - 4, ".hof") != 0 || nm[16] != '-' || nm[l - 13] != '-') return false;
+    if (strspn(nm, "0123456789abcdef") != 16 || strspn(nm + l - 12, "0123456789abcdef") != 8) return false;
+    if (!id_valid(nm + 17, l - 30)) return false;
+    memcpy(writer, nm + 17, l - 30);
+    writer[l - 30] = '\0';
+    *count = (uint32_t)strtoul(nm + l - 12, NULL, 16);
+    return true;
+}
+
+/* The first HOF_BATCH entry names of data_ID/outbox in ascending order
+ * (names may be NULL: count only). Returns how many were stored;
+ * *total = entries waiting. */
+static unsigned outbox_list(const node_t *n, char names[][HOF_NAME_MAX], unsigned *total)
+{
+    char dpath[48], writer[ID_MAX + 1];
+    uint32_t count;
+    unsigned k = 0;
+    *total = 0;
+    snprintf(dpath, sizeof dpath, "%s/outbox", n->dir);
+    DIR *d = opendir(dpath);
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *nm = de->d_name;
+        if (!hof_name_parse(nm, writer, &count)) continue;
+        (*total)++;
+        if (!names) continue;
+        size_t nl = strlen(nm);
+        unsigned at = k;
+        while (at > 0 && strcmp(nm, names[at - 1]) < 0) at--;
+        if (at >= HOF_BATCH || nl >= HOF_NAME_MAX) continue;
+        unsigned last = k < HOF_BATCH ? k : HOF_BATCH - 1u;
+        for (unsigned i = last; i > at; i--) memcpy(names[i], names[i - 1], HOF_NAME_MAX);
+        memcpy(names[at], nm, nl + 1);
+        if (k < HOF_BATCH) k++;
+    }
+    closedir(d);
+    return k;
+}
+
+/* One entry: local delivery, or a new routed frame for the line. Returns
+ * true when the entry is gone (taken, or set aside as <name>.bad); false:
+ * it stays and the scan stops (spool full, or a file error). */
+static bool outbox_take(node_t *n, const char *name)
+{
+    uint8_t e[HOF_MAX + 1], plain[MAX_RAW], type = 0;
+    char path[96], bad[96], writer[ID_MAX + 1];
+    route_t rt;
+    uint32_t count = 0;
+    size_t plen = 0, len = 0;
+    struct stat st;
+    int rc = HO_FORMAT;
+    if (!hof_name_parse(name, writer, &count)) return true;
+    snprintf(path, sizeof path, "%s/outbox/%s", n->dir, name);
+    snprintf(bad, sizeof bad, "%s/outbox/%.*s.bad", n->dir, (int)strlen(name) - 4, name);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0 && errno == ENOENT) return true;
+    if (fd >= 0) {
+        bool whole = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+        while (whole && len < sizeof e) {
+            ssize_t r = read(fd, e + len, sizeof e - len);
+            if (r < 0 && errno == EINTR) continue;
+            if (r < 0) whole = false;
+            if (r <= 0) break;
+            len += (size_t)r;
+        }
+        close(fd);
+        if (whole && len <= HOF_MAX) rc = handoff_read(n, e, len, &type, plain, &plen);
+    }
+    secure_zero(e, sizeof e);
+    memset(&rt, 0, sizeof rt);
+    if (rc == HO_OK && route_parse(plain, plen, &rt) != 0) rc = HO_ROUTE;
+    if (rc != HO_OK) {
+        secure_zero(plain, sizeof plain);
+        if (rename(path, bad) != 0) {
+            if (!n->outbox_warned)
+                con("[relay] entry %s is invalid (%s) and cannot be set aside: %s", name, HO_NAME[rc],
+                    strerror(errno));
+            n->outbox_warned = true;
+            return false;
+        }
+        n->st.r_bad++;
+        con("[relay] entry %s is invalid (%s): set aside as .bad", name, HO_NAME[rc]);
+        return true;
+    }
+    if (!strcmp(rt.dest, n->id)) {
+        memcpy(rt.via, writer, sizeof rt.via);
+        n->st.r_delivered++;
+        rx_deliver(n, type, count, 0, plain + rt.hlen, plen - rt.hlen, true, &rt);
+    } else {
+        bool full = !spool_room(n, 1, FRAME_OVERHEAD + plen);
+        if (full || !spool_window(n, 1)) {
+            if (!n->outbox_held)
+                con("[relay] %s: the entries of %s/outbox wait", full ? "spool full" :
+                    "an old frame is not acknowledged yet (numbering 4000 ahead of it)", n->dir);
+            n->outbox_held = true;
+            secure_zero(plain, sizeof plain);
+            return false;
+        }
+        spool_item_t *it = spool_add(n, type, FLAG_ROUTED, plain, plen);
+        if (!it) {
+            secure_zero(plain, sizeof plain);
+            return false;
+        }
+        n->outbox_held = false;
+        if (type != T_FILE_BLOCK)
+            con("[relay] %s from %s to %s taken from the outbox (written by %s): queued seq=%08" PRIx32
+                ", ttl %u", type_name(type), rt.origin, rt.dest, writer, it->seq, rt.ttl);
+    }
+    secure_zero(plain, sizeof plain);
+    if (unlink(path) != 0 && errno != ENOENT) {
+        con("[relay] cannot delete %s (%s): the outbox is no longer scanned, repair it and restart", path,
+            strerror(errno));
+        n->outbox_at = 1e300;
+        return false;
+    }
+    return true;
+}
+
+/* Returns true when entries still wait after a full batch was taken */
+static bool outbox_scan(node_t *n)
+{
+    static char names[HOF_BATCH][HOF_NAME_MAX];
+    unsigned total, k = outbox_list(n, names, &total);
+    for (unsigned i = 0; i < k; i++)
+        if (!outbox_take(n, names[i])) return false;
+    return total > k;
+}
+
+/* Main loop: the outbox is scanned about once per second */
+static void relay_tick(node_t *n)
+{
+    double now = now_mono();
+    if (now < n->outbox_at) return;
+    n->outbox_at = now + 1.0;
+    if (outbox_scan(n) && n->outbox_at < 1e299) n->outbox_at = now;
+}
+
+/* Start: the outboxes of the siblings exist, the table is shown, first scan.
+ * A vault opens (or creates) the vault of each sibling directory with its own
+ * passphrase and seals its entries with those keys (TRANSAT-VAULT section 4). */
+static void relay_start(node_t *n)
+{
+    char path[FWD_DIR_MAX + 16];
+    for (unsigned i = 0; i < n->nfwd; i++) {
+        fwd_t *f = &n->fwd[i];
+        struct stat st;
+        bool fresh = stat(f->dir, &st) != 0;
+        make_dir(f->dir);
+        snprintf(path, sizeof path, "%s/outbox", f->dir);
+        make_dir(path);
+        vault_forward(n, f);
+        con("[relay] forward %s -> %s%s%s", f->ids ? f->ids : "(default route)", path,
+            f->sealed ? ", sealed with the keys of its vault" : "",
+            fresh ? " (directory created: its process has not run yet)" : "");
+    }
+    relay_tick(n);
+}
+
+static void relay_status(const node_t *n)
+{
+    char v[400];
+    unsigned waiting;
+    outbox_list(n, NULL, &waiting);
+    snprintf(v, sizeof v, "default dest %s | ttl %u", n->dest[0] ? n->dest : "none (@ID routes a message)",
+             n->ttl);
+    box_row("routing", "", v);
+    for (unsigned i = 0; i < n->nfwd; i++) {
+        snprintf(v, sizeof v, "%s -> %s", n->fwd[i].ids ? n->fwd[i].ids : "default", n->fwd[i].dir);
+        box_row(i ? "" : "forward", "", v);
+    }
+    if (!n->nfwd) box_row("forward", "", "none (this station does not relay)");
+    snprintf(v, sizeof v, "%u entr%s waiting in %s/outbox | %lu set aside (.bad)", waiting,
+             waiting == 1 ? "y" : "ies", n->dir, n->st.r_bad);
+    box_row("outbox", "", v);
+    snprintf(v, sizeof v, "forwarded %lu | delivered %lu | no route %lu | hop limit %lu | loops %lu",
+             n->st.r_forwarded, n->st.r_delivered, n->st.r_noroute, n->st.r_hops, n->st.r_loops);
+    box_row("routed", "", v);
+}
+
+/* --- Self-tests --- */
+
+/* Vectors of docs/TRANSAT-NET.md, key = bytes 00..1f */
+#define NET_KC_EU_NA     "PPX4R"
+#define NET_KC_NA_R1     "OCGQK"
+#define NET_HDR_EXPECT   "710165756e6148454c4c4f"
+#define NET_HELLO_EXPECT "= ANEEE ETHEN TEMTA CJHSN 3ZXD3 N7X4W R2HUQ BAG2E WWMFD YD47W 5JGJP PI +\n"
+#define NET_HOF_EXPECT   "544248310001610165756e6148454c4c4f62bba680"
+
+static bool keys_same(const keys_t *a, const keys_t *b)
+{
+    return !memcmp(a->enc, b->enc, KEY_LEN) && !memcmp(a->mac, b->mac, KEY_LEN) &&
+           !memcmp(a->venc, b->venc, KEY_LEN) && !memcmp(a->vmac, b->vmac, KEY_LEN) &&
+           !memcmp(a->menc, b->menc, KEY_LEN) && !memcmp(a->mmac, b->mmac, KEY_LEN) && !strcmp(a->kc, b->kc);
+}
+
+static int net_selftest(void)
+{
+    static uint8_t sym[M_MAX_SYM], jr[4 * SEEN_WINDOW + 64];
+    static char txt[M_TEXT_MAX];
+    static seen_t s, s2;
+    static const uint8_t salt[4] = { 1, 2, 3, 4 };
+    int fail = 0;
+    bool ok;
+    uint8_t psk[KEY_LEN], frame[MAX_FRAME], plain[MAX_RAW], m[M_MAX_BYTES], nonce[NONCE_LEN], e[HOF_MAX];
+    uint8_t pl[ROUTE_HDR_MAX + 256], wide[ROUTE_HDR_MAX], vf[VMAX_FRAME], type = 0;
+    keys_t etx, erx, ntx, nrx, v12, v12b;
+    char kc[6], kc2[6];
+    frame_hdr_t h;
+    mframe_t o;
+    mfec_t r;
+    route_t rt;
+    size_t len, ml, hl, wl, tl, plen = 0, T;
+
+    printf("TRANSAT-NET\n");
+    for (unsigned i = 0; i < KEY_LEN; i++) psk[i] = (uint8_t)i;
+    memcpy(nonce, "\x01\x02\x03\x04\0\0\0\0\0\0\0\0", NONCE_LEN);
+    keys_pair(psk, "eu", "na", &etx, &erx);
+    keys_pair(psk, "na", "eu", &ntx, &nrx);
+    keys_pair(psk, "eu", NULL, &v12, &v12b);
+
+    /* Peer binding (spec section 2) */
+    fail += check_hex("key eu -> na, TRANSAT-BBS/1.1/chiffrement", etx.enc, KEY_LEN,
+                      "4f9db4abe5f1c663a1b89e8c722ac75f92bd44d983212a1ca1cae89b8fd59728");
+    fail += check_hex("key eu -> na, TRANSAT-BBS/1.1/authentification", etx.mac, KEY_LEN,
+                      "299d233376a69ee6d36883ff8b308e4be64a5004b57a8b316198739831bbbd63");
+    fail += check_hex("key na -> eu, TRANSAT-MORSE/1/encryption", ntx.menc, KEY_LEN,
+                      "968d6d98f17b79119b515fcbc0b5ce1b9e4f84d7928b2ef796ceada7f452a99d");
+    fail += check_hex("key na -> eu, TRANSAT-MORSE/1/authentication", ntx.mmac, KEY_LEN,
+                      "cbb3ae86f55e8cdf13f1e994dfcd64355c4e8ba4ceefa12201df36f32e2c1ec3");
+    ok = keys_same(&etx, &nrx) && keys_same(&ntx, &erx) && memcmp(etx.enc, erx.enc, KEY_LEN) != 0 &&
+         memcmp(etx.mac, erx.mac, KEY_LEN) != 0 && memcmp(etx.enc, v12.enc, KEY_LEN) != 0;
+    keys_derive(psk, &ntx);                             /* V1.2 keys, then na -> eu again */
+    ok = ok && keys_same(&v12, &v12b) && keys_same(&v12, &ntx) && !strcmp(v12.kc, M_KC_EXPECT);
+    keys_pair(psk, "na", "eu", &ntx, &nrx);
+    fail += check("sending keys of eu = receiving keys of na; no peer: V1.2", ok);
+    key_check(psk, "eu", "na", kc);
+    key_check(psk, "na", "eu", kc2);
+    fail += check("key check eu, na = " NET_KC_EU_NA " at both stations",
+                  !strcmp(kc, NET_KC_EU_NA) && !strcmp(kc2, NET_KC_EU_NA) && !strcmp(etx.kc, NET_KC_EU_NA) &&
+                  !strcmp(erx.kc, NET_KC_EU_NA));
+    key_check(psk, "r1", "na", kc);
+    key_check(psk, "na", "r1", kc2);
+    ok = !strcmp(kc, NET_KC_NA_R1) && !strcmp(kc2, NET_KC_NA_R1);
+    key_check(psk, "eu2", "eu", kc);                    /* a prefix sorts first */
+    key_check(psk, "eu", "eu2", kc2);
+    fail += check("key check na, r1 = " NET_KC_NA_R1 "; names in byte order", ok && !strcmp(kc, kc2));
+
+    len = frame_encode(&etx, T_MAIL, 2, 0x2a, 0, nonce, (const uint8_t *)"HELLO", 5, frame);
+    ok = len && frame_header_parse(frame, &h) == 0 && frame_verify(&nrx, frame, len) == FR_OK &&
+         frame_open(&nrx, frame, &h, plain) == 0 && h.rawlen == 5 && !memcmp(plain, "HELLO", 5);
+    fail += check("V1.1 frame eu -> na: verified and opened by na", ok);
+    fail += check("V1.1 frame reflected to eu, or at a V1.2 station: HMAC",
+                  frame_verify(&erx, frame, len) == FR_MAC && frame_verify(&v12, frame, len) == FR_MAC);
+    ml = mframe_from_v11(&etx, frame, len, m);
+    ok = ml && mframe_open(&nrx, m, ml, &o, plain) == MR_OK && o.type == T_MAIL && o.r == 0 && o.len == 5 &&
+         !memcmp(plain, "HELLO", 5);
+    fail += check("M-frame eu -> na opened by na; reflected to eu: tag",
+                  ok && mframe_open(&erx, m, ml, &o, plain) == MR_TAG);
+    len = frame_encode(&etx, T_ACK, 0, 0x2a, 0, nonce, NULL, 0, frame);
+    ok = frame_verify(&nrx, frame, len) == FR_OK && frame_verify(&erx, frame, len) == FR_MAC;
+    ml = mframe_from_v11(&etx, frame, len, m);
+    ok = ok && ml == M_ACK_LEN && mframe_open(&nrx, m, ml, &o, plain) == MR_OK && o.type == T_ACK &&
+         mframe_open(&erx, m, ml, &o, plain) == MR_TAG;
+    fail += check("ACK and M-ACK eu -> na: accepted by na, not by eu", ok);
+    len = vframe_encode(&etx, V_DATA, VF_REPORT, 0x42, 7, salt, (const uint8_t *)"vision data", 11, 0, vf);
+    ok = len == VOVERHEAD + 11 && vframe_auth(&nrx, vf, 7, salt) && !vframe_auth(&erx, vf, 7, salt);
+    vframe_open(&nrx, vf, 7, salt, 0, plain);
+    ok = ok && !memcmp(plain, "vision data", 11);
+    len = vframe_encode(&ntx, V_FEED, 0, 0x42, 3, salt, (const uint8_t *)"\x01", 1, 1, vf);
+    ok = ok && len && vframe_auth(&erx, vf, 3, salt) && !vframe_auth(&nrx, vf, 3, salt);
+    fail += check("VISION data eu -> na, feedback na -> eu: no reflection", ok);
+
+    /* Routed messages (spec section 3) */
+    hl = route_put(pl, 7, "eu", "na");
+    memcpy(pl + hl, "HELLO", 5);
+    fail += check_hex("routing header eu -> na, ttl 7, HELLO (spec bytes)", pl, hl + 5, NET_HDR_EXPECT);
+    ok = hl == 6 && route_parse(pl, hl + 5, &rt) == 0 && rt.ttl == 7 && rt.hlen == 6 &&
+         !strcmp(rt.origin, "eu") && !strcmp(rt.dest, "na") && !rt.via[0];
+    wl = route_put(wide, 15, "0123456789abcdef", "*");
+    ok = ok && wl == 19 && route_parse(wide, wl, &rt) == 0 && rt.ttl == 15 && route_all(rt.dest) &&
+         !strcmp(rt.origin, "0123456789abcdef") && route_parse(wide, wl - 1, &rt) != 0;
+    wl = route_put(wide, 0, "A_b-9", "Zz_-0123456789ab");
+    ok = ok && wl == 23 && route_parse(wide, wl, &rt) == 0 && rt.ttl == 0 && !strcmp(rt.origin, "A_b-9") &&
+         !strcmp(rt.dest, "Zz_-0123456789ab");
+    fail += check("routing header: parse, broadcast, 16-byte names, ttl 0..15", ok);
+    ok = route_put(wide, 16, "eu", "na") == 0 && route_put(wide, 7, "", "na") == 0 &&
+         route_put(wide, 7, "eu", "n a") == 0 && route_put(wide, 7, "*", "na") == 0 &&
+         route_put(wide, 7, "eu", "0123456789abcdefg") == 0;
+    {
+        static const struct { uint8_t b[8]; size_t n; } MALFORMED[] = {
+            { { 0x71 }, 1 },                                    /* shorter than 2 bytes */
+            { { 0x71, 0x01, 'e', 'u', 'n' }, 5 },               /* dest cut */
+            { { 0x71, 0x11, 'e', 'u', 'n', 'a' }, 6 },          /* reserved nibble */
+            { { 0x71, 0x01, 'e', ' ', 'n', 'a' }, 6 },          /* byte outside the alphabet */
+            { { 0x71, 0x01, 'e', 'u', 'n', 0x00 }, 6 },
+            { { 0x71, 0x01, 'e', 'u', 'n', 0xE9 }, 6 },
+            { { 0x70, 0x00, '*', 'n' }, 4 },                    /* "*" is not an origin */
+            { { 0x71, 0x01, 'e', 'u', '*', '*' }, 6 },          /* "*" alone only */
+        };
+        for (size_t i = 0; i < sizeof MALFORMED / sizeof MALFORMED[0]; i++)
+            if (route_parse(MALFORMED[i].b, MALFORMED[i].n, &rt) == 0) ok = false;
+    }
+    fail += check("routing header: malformed headers rejected", ok);
+
+    len = frame_encode_flags(&etx, T_MAIL, 2, FLAG_ROUTED, 0x2a, 0, nonce, pl, hl + 5, frame);
+    ok = len && frame[OFF_FLAGS] == FLAG_ROUTED && frame_header_parse(frame, &h) == 0 &&
+         frame_verify(&nrx, frame, len) == FR_OK && frame_open(&nrx, frame, &h, plain) == 0 &&
+         h.rawlen == hl + 5 && !memcmp(plain, pl, hl + 5);
+    ml = mframe_from_v11(&etx, frame, len, m);
+    ok = ok && ml == M_DATA_MIN + hl + 5 && m[0] == 0x19 && mframe_open(&nrx, m, ml, &o, plain) == MR_OK &&
+         o.r == 1 && o.z == 0 && o.len == hl + 5 && !memcmp(plain, pl, hl + 5) &&
+         route_parse(plain, o.len, &rt) == 0 && !strcmp(rt.origin, "eu");
+    fail += check("routed frame: flag 0x02, M-frame bit R, round trips", ok);
+    T = m_frame_symbols(&etx, frame, len, sym);
+    tl = m_wire_text(sym, T, 0, txt, sizeof txt);
+    printf("  routed telegram reference (key 00..1f, eu -> na, mail 2a, salt 01020304, ttl 7, @na HELLO):\n  %s",
+           tl ? txt : "?\n");
+    ok = tl && !strcmp(txt, NET_HELLO_EXPECT) && m_text_open(&nrx, txt, tl, &o, plain, &r) == MR_OK &&
+         o.r == 1 && o.seq == 0x2a && o.len == hl + 5 && !memcmp(plain + hl, "HELLO", 5);
+    fail += check("routed telegram vector: opened by na; by eu: tag",
+                  ok && m_text_open(&erx, txt, tl, &o, plain, &r) == MR_TAG);
+    memset(pl + hl, 'A', 200);
+    len = frame_encode_flags(&etx, T_BULLETIN, 2, FLAG_ROUTED, 7, 0, nonce, pl, hl + 200, frame);
+    ok = len && frame[OFF_FLAGS] == (FLAG_ROUTED | FLAG_LZ77) && frame_header_parse(frame, &h) == 0 &&
+         frame_open(&etx, frame, &h, plain) == 0 && !memcmp(plain, pl, hl + 200);
+    ml = mframe_from_v11(&etx, frame, len, m);
+    ok = ok && m[0] == 0x2b && mframe_open(&nrx, m, ml, &o, plain) == MR_OK && o.r == 1 && o.z == 1 &&
+         o.len == hl + 200;
+    frame[OFF_FLAGS] = 0x04;
+    ok = ok && frame_header_parse(frame, &h) != 0;
+    len = frame_encode_flags(&etx, T_ACK, 0, FLAG_ROUTED, 7, 0, nonce, NULL, 0, frame);
+    ok = ok && len && frame[OFF_FLAGS] == 0;
+    ml = mframe_from_v11(&etx, frame, len, m);
+    m[0] |= 1u;
+    ok = ok && ml == M_ACK_LEN && mframe_open(&nrx, m, ml, &o, plain) == MR_FORMAT;
+    frame[OFF_FLAGS] = FLAG_ROUTED;
+    ok = ok && frame_header_parse(frame, &h) != 0 && mframe_from_v11(&etx, frame, len, m) == 0;
+    fail += check("routed + LZ77: flags 0x03; flag 0x04 and routed ACKs rejected", ok);
+
+    /* Relay office (spec section 4) */
+    {
+        static const fwd_t tab[5] = {
+            { .ids = "na,zz", .dir = "d1" }, { .ids = NULL, .dir = "d2" }, { .ids = "zz", .dir = "d3" },
+            { .ids = NULL, .dir = "d4" }, { .ids = "q", .dir = "d1" },
+        };
+        unsigned sel[FWD_MAX];
+        ok = fwd_select(tab, 5, "na", sel) == 1 && sel[0] == 0;
+        ok = ok && fwd_select(tab, 5, "zz", sel) == 2 && sel[0] == 0 && sel[1] == 2;
+        ok = ok && fwd_select(tab, 5, "xx", sel) == 2 && sel[0] == 1 && sel[1] == 3;
+        ok = ok && fwd_select(tab, 5, "n", sel) == 2 && fwd_select(tab, 5, "z", sel) == 2 && sel[0] == 1;
+        ok = ok && fwd_select(tab, 5, "*", sel) == 4 && sel[3] == 3;      /* d1 is listed twice: taken once */
+        ok = ok && fwd_select(tab, 1, "xx", sel) == 0 && fwd_select(tab, 0, "*", sel) == 0;
+        ok = ok && fwd_ids_valid("na,zz") && !fwd_ids_valid("na,") && !fwd_ids_valid("") &&
+             !fwd_ids_valid("na,*");
+        fail += check("forwarding table: listed entries, else defaults; * = all", ok);
+    }
+    hl = route_put(pl, 6, "eu", "na");
+    memcpy(pl + hl, "HELLO", 5);
+    len = handoff_write(NULL, T_MAIL, pl, hl + 5, e);
+    fail += check_hex("hand-off entry vector: TBH1 00 | type | plaintext | CRC-32", e, len, NET_HOF_EXPECT);
+    ok = len == hl + 15 && handoff_read(NULL, e, len, &type, plain, &plen) == HO_OK && type == T_MAIL &&
+         plen == hl + 5 && !memcmp(plain, pl, plen) && route_parse(plain, plen, &rt) == 0 && rt.ttl == 6;
+    fail += check("hand-off entry: round trip", ok);
+    e[9] ^= 0x20;
+    ok = handoff_read(NULL, e, len, &type, plain, &plen) == HO_CRC;
+    e[9] ^= 0x20;
+    ok = ok && handoff_read(NULL, e, len - 1, &type, plain, &plen) == HO_CRC &&
+         handoff_read(NULL, e, 9, &type, plain, &plen) == HO_FORMAT &&
+         handoff_read(NULL, e, 4, &type, plain, &plen) == HO_FORMAT;
+    e[5] = T_ACK;
+    put_be32(e + len - 4, crc32_ieee(e, len - 4));
+    ok = ok && handoff_read(NULL, e, len, &type, plain, &plen) == HO_FORMAT;
+    e[4] = 1;
+    ok = ok && handoff_read(NULL, e, len, &type, plain, &plen) == HO_SEALED;
+    e[0] = 'X';
+    ok = ok && handoff_read(NULL, e, len, &type, plain, &plen) == HO_FORMAT &&
+         handoff_write(NULL, T_ACK, pl, 4, e) == 0 && handoff_write(NULL, T_MAIL, pl, MAX_RAW + 1, e) == 0;
+    fail += check("hand-off entry: CRC, truncation, type; sealed form refused", ok);
+    {
+        char w[ID_MAX + 1];
+        uint32_t c = 0;
+        ok = hof_name_parse("18c5a3f2b1d4e6f7-eu-0000002a.hof", w, &c) && !strcmp(w, "eu") && c == 0x2a &&
+             hof_name_parse("0000000000000001-a-b_c-ffffffff.hof", w, &c) && !strcmp(w, "a-b_c") &&
+             c == 0xFFFFFFFFu && !hof_name_parse("18c5a3f2b1d4e6f7-eu-0000002a.tmp", w, &c) &&
+             !hof_name_parse("18c5a3f2b1d4e6f7-eu-0000002a.bad", w, &c) &&
+             !hof_name_parse("18c5a3f2b1d4e6f-eu-0000002a.hof", w, &c) &&
+             !hof_name_parse("18c5a3f2b1d4e6f7--0000002a.hof", w, &c) &&
+             !hof_name_parse("18C5A3F2B1D4E6F7-eu-0000002a.hof", w, &c) && !hof_name_parse(".hof", w, &c);
+        fail += check("hand-off entry names: clock-writer-counter.hof", ok);
+    }
+
+    /* Replay protection (spec section 5) */
+    {
+        static const uint32_t PROBE[] = {
+            0xFFFFFFEFu, 0xFFFFFFF0u, 0xFFFFFFFFu, 0, 9, 10, 14, 15, 19, 20, 21, 20u - 4094u, 20u - 4095u,
+            20u - 4096u, 0x80000014u, 0x80000013u, 5000, 0xFFFFF000u,
+        };
+        size_t jl = 0, cl;
+        memset(&s, 0, sizeof s);
+        ok = seen_check(&s, 5) == SEEN_NEW && seen_check(&s, 0xFFFFFFFFu) == SEEN_NEW;
+#define NET_ACCEPT(q) do { uint32_t q_ = (q); if (seen_check(&s, q_) != SEEN_NEW) ok = false; \
+                           seen_mark(&s, q_); put_be32(jr + jl, q_); jl += 4; } while (0)
+        for (uint32_t q = 0xFFFFFFF0u; q != 10u; q++) NET_ACCEPT(q);       /* across the 32-bit wrap */
+        ok = ok && s.newest == 9 && seen_check(&s, 0xFFFFFFF5u) == SEEN_DUP && seen_check(&s, 3) == SEEN_DUP &&
+             seen_check(&s, 9) == SEEN_DUP && seen_check(&s, 10) == SEEN_NEW &&
+             seen_check(&s, 0xFFFFFFEFu) == SEEN_NEW;
+        fail += check("replay window: seqs across the 32-bit wrap, duplicates", ok);
+        NET_ACCEPT(20);                                                     /* 10..19 skipped */
+        ok = seen_check(&s, 15) == SEEN_NEW && seen_check(&s, 20) == SEEN_DUP;
+        NET_ACCEPT(15);
+        ok = ok && s.newest == 20 && seen_check(&s, 15) == SEEN_DUP && seen_check(&s, 14) == SEEN_NEW &&
+             seen_check(&s, 20u - 4095u) == SEEN_NEW && seen_check(&s, 20u - 4096u) == SEEN_REPLAY &&
+             seen_check(&s, 20u - 5000u) == SEEN_REPLAY && seen_check(&s, 20u + 0x80000000u) == SEEN_REPLAY &&
+             seen_check(&s, 20u + 0x7FFFFFFFu) == SEEN_NEW;
+        NET_ACCEPT(20u - 4095u);
+        ok = ok && s.newest == 20 && seen_check(&s, 20u - 4095u) == SEEN_DUP;
+        fail += check("replay window: newest - 4095 inside, newest - 4096 a replay", ok);
+        memcpy(jr + jl, "\xAA\xBB\xCC", 3);                                 /* trailing partial entry */
+        memset(&s2, 0, sizeof s2);
+        ok = seen_apply(&s2, jr, jl + 3) == jl && s2.have && s2.newest == s.newest &&
+             !memcmp(s.bits, s2.bits, sizeof s.bits);
+        for (size_t i = 0; i < sizeof PROBE / sizeof PROBE[0]; i++)
+            if (seen_check(&s, PROBE[i]) != seen_check(&s2, PROBE[i])) ok = false;
+        cl = seen_dump(&s, jr);                                             /* compacted: oldest first */
+        memset(&s2, 0, sizeof s2);
+        ok = ok && cl == jl && get_be32(jr) == 20u - 4095u && get_be32(jr + cl - 4) == 20 &&
+             seen_apply(&s2, jr, cl) == cl && s2.newest == 20 && !memcmp(s.bits, s2.bits, sizeof s.bits);
+        for (size_t i = 0; i < sizeof PROBE / sizeof PROBE[0]; i++)
+            if (seen_check(&s, PROBE[i]) != seen_check(&s2, PROBE[i])) ok = false;
+        fail += check("replay journal: write, reload, compact: same decisions", ok);
+        NET_ACCEPT(20u + 5000u);                                            /* the window slides past everything */
+        ok = seen_check(&s, 20) == SEEN_REPLAY && seen_check(&s, 5020u - 4095u) == SEEN_NEW &&
+             seen_dump(&s, jr) == 4 && get_be32(jr) == 5020;
+        memset(&s2, 0, sizeof s2);
+        ok = ok && seen_check(&s2, 20) == SEEN_NEW && seen_dump(&s2, jr) == 0 && seen_apply(&s2, jr, 3) == 0 &&
+             !s2.have;
+        fail += check("replay window: far jump forgets the past; no state: all new", ok);
+#undef NET_ACCEPT
+    }
+    /* Sender side: the numbering stays within 4000 of the oldest unacknowledged frame */
+    ok = seq_window_ok(5, 5, 1) && seq_window_ok(4005, 5, 1) && !seq_window_ok(4006, 5, 1) &&
+         !seq_window_ok(5u + 0x80000000u, 5, 1) && seq_window_ok(4, 0xFFFFF064u, 1) &&
+         !seq_window_ok(5, 0xFFFFF064u, 1) && seq_window_ok(6, 5, SEQ_AHEAD_MAX) &&
+         !seq_window_ok(7, 5, SEQ_AHEAD_MAX) && !seq_window_ok(5, 5, SEQ_AHEAD_MAX + 1u);
+    {
+        static node_t sn;                               /* a spool of two frames, the oldest before the wrap */
+        static spool_item_t old, recent;
+        old.seq = 0xFFFFFFF0u;
+        recent.seq = 5;
+        recent.next = &old;
+        sn.spool = &recent;
+        sn.next_seq = 0xFFFFFFF0u + SEQ_AHEAD_MAX;
+        ok = ok && spool_window(&sn, 1) && !spool_window(&sn, 2);
+        sn.next_seq++;
+        ok = ok && !spool_window(&sn, 1);
+        sn.spool = NULL;
+        ok = ok && spool_window(&sn, SEQ_AHEAD_MAX);
+    }
+    fail += check("sender: numbering at most 4000 ahead of the oldest unacked", ok);
+    secure_zero(&etx, sizeof etx);
+    secure_zero(&erx, sizeof erx);
+    secure_zero(&ntx, sizeof ntx);
+    secure_zero(&nrx, sizeof nrx);
+    return fail;
+}
+
+/* ====================================================================
+ * 21. TRANSAT-VAULT (docs/TRANSAT-VAULT.md): passphrase, sealed key file,
+ *     vault of a data directory (log records, sealed files, hand-off
+ *     keys), read and export; and the field check of a keyed serial line.
+ *     Everything read from the disk is checked before it is used: sizes
+ *     first, then the tag, and only then is anything decrypted.
+ * ==================================================================== */
+
+/* --- Passphrase (spec section 1): 8 to 255 raw bytes --- */
+
+static void pass_wipe(void)
+{
+    secure_zero(g_pass, sizeof g_pass);
+    g_pass_len = 0;
+}
+
+/* First line of --pass-file, line ending removed */
+static void pass_from_file(void)
+{
+    uint8_t buf[PASS_MAX + 3];
+    struct stat st;
+    size_t got = 0, len = 0;
+    int fd = open(g_pass_file, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) die("--pass-file %s: %s", g_pass_file, strerror(errno));
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) die("--pass-file %s: not a regular file", g_pass_file);
+    if (st.st_mode & 077)
+        fprintf(stderr, "transat_bbs: warning: %s is readable by group or others (chmod 600)\n", g_pass_file);
+    while (got < sizeof buf) {
+        ssize_t r = read(fd, buf + got, sizeof buf - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    while (len < got && buf[len] != '\n') len++;
+    bool whole = len < got || got < sizeof buf;         /* the first line ends inside the buffer */
+    if (len > 0 && buf[len - 1] == '\r') len--;
+    if (whole && len >= PASS_MIN && len <= PASS_MAX) {
+        memcpy(g_pass, buf, len);
+        g_pass_len = len;
+    }
+    secure_zero(buf, sizeof buf);
+    if (!whole || len > PASS_MAX) die("--pass-file %s: the first line is longer than %u bytes", g_pass_file, PASS_MAX);
+    if (len < PASS_MIN)
+        die("--pass-file %s: the passphrase (first line) has %zu byte(s), %u to %u are required", g_pass_file, len,
+            PASS_MIN, PASS_MAX);
+}
+
+static volatile sig_atomic_t g_pass_sig;
+
+static void pass_on_signal(int sig)
+{
+    g_pass_sig = sig;
+}
+
+/* One line typed without echo on the controlling terminal. The terminal is
+ * restored on every path; a signal received meanwhile ends the program once
+ * that is done. Returns the length typed (it may exceed cap), -1: no input. */
+static long pass_prompt(const char *prompt, uint8_t *out, size_t cap)
+{
+    static const int SIGS[4] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT };
+    struct sigaction sa, old[4];
+    struct termios saved, quiet;
+    long len = 0;
+    bool eof = false;
+    int in = open("/dev/tty", O_RDWR | O_NOCTTY), outfd = in;
+    if (in < 0) {
+        in = STDIN_FILENO;
+        outfd = STDERR_FILENO;
+    }
+    bool have_tio = tcgetattr(in, &saved) == 0;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = pass_on_signal;                     /* no SA_RESTART: read() returns */
+    g_pass_sig = 0;
+    for (int i = 0; i < 4; i++) sigaction(SIGS[i], &sa, &old[i]);
+    if (have_tio) {
+        quiet = saved;
+        quiet.c_lflag &= ~(tcflag_t)(ECHO | ECHONL);
+        quiet.c_lflag |= ICANON | ISIG;
+        tcsetattr(in, TCSAFLUSH, &quiet);               /* what was typed ahead was echoed: discarded */
+    }
+    if (write(outfd, prompt, strlen(prompt)) < 0) eof = true;
+    while (!eof && !g_pass_sig) {
+        uint8_t ch;
+        ssize_t r = read(in, &ch, 1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) {
+            eof = true;
+            break;
+        }
+        if (ch == '\n' || ch == '\r') break;
+        if ((size_t)len < cap) out[len] = ch;
+        if (len <= (long)cap) len++;
+    }
+    if (have_tio) tcsetattr(in, TCSADRAIN, &saved);
+    if (write(outfd, "\n", 1) < 0) eof = true;
+    for (int i = 0; i < 4; i++) sigaction(SIGS[i], &old[i], NULL);
+    if (in != STDIN_FILENO) close(in);
+    if (g_pass_sig) {
+        secure_zero(out, cap);
+        pass_wipe();
+        raise(g_pass_sig);                              /* default action: the program ends */
+        die("interrupted");
+    }
+    return eof && len == 0 ? -1 : len;
+}
+
+/* The passphrase, read once: --pass-file, else the terminal (twice when it
+ * protects something new). Never waits on a pipe or a closed stdin. */
+static void pass_get(bool confirm)
+{
+    uint8_t again[PASS_MAX + 1];
+    if (g_pass_len) return;
+    if (g_pass_file) {
+        pass_from_file();
+        return;
+    }
+    if (!isatty(STDIN_FILENO))
+        die("a passphrase is required and standard input is not a terminal: use --pass-file FILE "
+            "(first line = the passphrase)");
+    long l = pass_prompt(confirm ? "New passphrase (8 to 255 bytes): " : "Passphrase: ", g_pass, PASS_MAX);
+    if (l < (long)PASS_MIN || l > (long)PASS_MAX) {
+        pass_wipe();
+        if (l < 0) die("no passphrase typed");
+        die("the passphrase has %s%ld byte(s), %u to %u are required", l > (long)PASS_MAX ? "more than " : "",
+            l > (long)PASS_MAX ? (long)PASS_MAX : l, PASS_MIN, PASS_MAX);
+    }
+    if (confirm) {
+        long l2 = pass_prompt("Passphrase again: ", again, PASS_MAX);
+        bool same = l2 == l && ct_equal(again, g_pass, (size_t)l);
+        secure_zero(again, sizeof again);
+        if (!same) {
+            pass_wipe();
+            die("the two passphrases differ: nothing was written");
+        }
+    }
+    g_pass_len = (size_t)l;
+}
+
+/* sub(label) = SHA-256(label || master) */
+static void vault_sub(const char *label, const uint8_t master[KEY_LEN], uint8_t out[KEY_LEN])
+{
+    sha256_ctx c;
+    sha256_init(&c);
+    sha256_update(&c, label, strlen(label));
+    sha256_update(&c, master, KEY_LEN);
+    sha256_final(&c, out);
+}
+
+/* --- Sealed key file (spec section 2), 100 bytes:
+ *     "TBK1" | iterations (BE32) | salt(16) | nonce(12) | ct(32) | tag(32) --- */
+
+static void skey_seal(const uint8_t psk[KEY_LEN], const uint8_t *pass, size_t plen, uint32_t iter,
+                      const uint8_t salt[VSALT_LEN], const uint8_t nonce[NONCE_LEN], uint8_t f[SKEY_LEN])
+{
+    uint8_t master[KEY_LEN], k[KEY_LEN];
+    memcpy(f, "TBK1", 4);
+    put_be32(f + 4, iter);
+    memcpy(f + 8, salt, VSALT_LEN);
+    memcpy(f + 24, nonce, NONCE_LEN);
+    pbkdf2_sha256(pass, plen, salt, VSALT_LEN, iter, master, KEY_LEN);
+    vault_sub("TRANSAT-KEY/1/encryption", master, k);
+    chacha20_xor(k, 1, nonce, psk, f + 36, KEY_LEN);
+    vault_sub("TRANSAT-KEY/1/authentication", master, k);
+    hmac_sha256(k, KEY_LEN, f, 68, f + 68);
+    secure_zero(master, sizeof master);
+    secure_zero(k, sizeof k);
+}
+
+/* Returns a VE_ code; psk is written only when the tag is right */
+static int skey_open(const uint8_t f[SKEY_LEN], const uint8_t *pass, size_t plen, uint8_t psk[KEY_LEN])
+{
+    uint8_t master[KEY_LEN], k[KEY_LEN], tag[MAC_LEN];
+    uint32_t iter = get_be32(f + 4);
+    if (memcmp(f, "TBK1", 4) != 0) return VE_FORMAT;
+    if (iter < VAULT_ITER_MIN || iter > g_vault_iter_max) return VE_ITER;
+    pbkdf2_sha256(pass, plen, f + 8, VSALT_LEN, iter, master, KEY_LEN);
+    vault_sub("TRANSAT-KEY/1/authentication", master, k);
+    hmac_sha256(k, KEY_LEN, f, 68, tag);
+    bool ok = ct_equal(tag, f + 68, MAC_LEN) != 0;
+    if (ok) {
+        vault_sub("TRANSAT-KEY/1/encryption", master, k);
+        chacha20_xor(k, 1, f + 24, f + 36, psk, KEY_LEN);
+    }
+    secure_zero(master, sizeof master);
+    secure_zero(k, sizeof k);
+    return ok ? VE_OK : VE_PASS;
+}
+
+/* A new key file, never over an existing one (mode 0600, fsync): 32 bytes in
+ * clear, or sealed with the passphrase. opt starts the error messages. */
+static void key_write_new(const char *path, const uint8_t psk[KEY_LEN], bool seal, const char *opt)
+{
+    uint8_t out[SKEY_LEN], salt[VSALT_LEN], nonce[NONCE_LEN];
+    const char *never = opt[0] == '-' ? " (an existing key is never overwritten)" : "";
+    size_t len = KEY_LEN;
+    struct stat st;
+    if (lstat(path, &st) == 0) die("%s %s: %s%s", opt, path, strerror(EEXIST), never);
+    if (seal) {
+        pass_get(true);
+        if (random_bytes(salt, sizeof salt) != 0 || random_bytes(nonce, sizeof nonce) != 0)
+            die("randomness unavailable (/dev/urandom)");
+        skey_seal(psk, g_pass, g_pass_len, g_vault_iter, salt, nonce, out);
+        len = SKEY_LEN;
+    } else {
+        memcpy(out, psk, KEY_LEN);
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        int e = errno;
+        secure_zero(out, sizeof out);
+        die("%s %s: %s%s", opt, path, strerror(e), never);
+    }
+    bool ok = write_all_fd(fd, out, len) == 0 && fsync(fd) == 0;
+    secure_zero(out, sizeof out);
+    if (close(fd) != 0 || !ok) {
+        unlink(path);
+        die("cannot write key %s", path);
+    }
+}
+
+/* --key-seal IN OUT and --key-unseal IN OUT: the other form, in a new file */
+static int tool_key_seal(const node_t *n, const char *in, const char *out, bool seal)
+{
+    uint8_t buf[SKEY_LEN], psk[KEY_LEN];
+    char kc[6];
+    struct stat st;
+    const char *opt = seal ? "--key-seal:" : "--key-unseal:";
+    size_t len = key_file_read(in, buf);
+    if (seal && len != KEY_LEN) die("--key-seal: %s is already a sealed key", in);
+    if (!seal && len != SKEY_LEN) die("--key-unseal: %s is not sealed (it is a clear 32-byte key)", in);
+    if (lstat(out, &st) == 0) die("%s %s: %s (an existing key is never overwritten)", opt, out, strerror(EEXIST));
+    if (seal) memcpy(psk, buf, KEY_LEN);
+    else key_unseal(in, buf, psk);                      /* asks the passphrase */
+    secure_zero(buf, sizeof buf);
+    key_write_new(out, psk, seal, opt);
+    pass_wipe();
+    tool_key_check(n, psk, kc);
+    secure_zero(psk, sizeof psk);
+    if (seal)
+        printf("sealed key written to %s (100 bytes, mode 0600, PBKDF2 %" PRIu32 " iterations), key check %s.\n"
+               "%s is still there in clear: test the sealed key, then destroy the clear file\n"
+               "(deleting it does not erase it from the medium).\n", out, g_vault_iter, kc, in);
+    else
+        printf("32-byte key written in clear to %s (mode 0600), key check %s.\n", out, kc);
+    return 0;
+}
+
+/* --- Vault of a data directory (spec section 3) --- */
+
+/* data_ID/vault.id, 56 bytes: "TBS1" | iterations (BE32) | salt(16) | check(32).
+ * Derives every key of the vault from the passphrase and the first 24
+ * bytes; check = HMAC-SHA256(sub("TRANSAT-VAULT/1/check"), those 24 bytes). */
+static void vault_keys(const uint8_t *pass, size_t plen, const uint8_t id[24], vault_t *v, uint8_t check_out[MAC_LEN])
+{
+    uint8_t master[KEY_LEN], k[KEY_LEN];
+    v->iter = get_be32(id + 4);
+    pbkdf2_sha256(pass, plen, id + 8, VSALT_LEN, v->iter, master, KEY_LEN);
+    vault_sub("TRANSAT-VAULT/1/check", master, k);
+    hmac_sha256(k, KEY_LEN, id, 24, check_out);
+    vault_sub("TRANSAT-VAULT/1/log-encryption", master, v->lenc);
+    vault_sub("TRANSAT-VAULT/1/log-authentication", master, v->lmac);
+    vault_sub("TRANSAT-VAULT/1/file-encryption", master, v->fenc);
+    vault_sub("TRANSAT-VAULT/1/file-authentication", master, v->fmac);
+    vault_sub("TRANSAT-VAULT/1/handoff-encryption", master, v->henc);
+    vault_sub("TRANSAT-VAULT/1/handoff-authentication", master, v->hmac);
+    secure_zero(master, sizeof master);
+    secure_zero(k, sizeof k);
+}
+
+static void vault_id_make(const uint8_t *pass, size_t plen, uint32_t iter, const uint8_t salt[VSALT_LEN],
+                          uint8_t id[VID_LEN], vault_t *v)
+{
+    memset(v, 0, sizeof *v);
+    memcpy(id, "TBS1", 4);
+    put_be32(id + 4, iter);
+    memcpy(id + 8, salt, VSALT_LEN);
+    vault_keys(pass, plen, id, v, id + 24);
+    v->open = true;
+}
+
+/* Returns a VE_ code; the vault is open (keys set) only on VE_OK */
+static int vault_id_open(const uint8_t *id, size_t len, const uint8_t *pass, size_t plen, vault_t *v)
+{
+    uint8_t chk[MAC_LEN];
+    memset(v, 0, sizeof *v);
+    if (len != VID_LEN || memcmp(id, "TBS1", 4) != 0) return VE_FORMAT;
+    uint32_t iter = get_be32(id + 4);
+    if (iter < VAULT_ITER_MIN || iter > g_vault_iter_max) return VE_ITER;
+    vault_keys(pass, plen, id, v, chk);
+    if (!ct_equal(chk, id + 24, MAC_LEN)) {
+        secure_zero(v, sizeof *v);
+        return VE_PASS;
+    }
+    v->open = true;
+    return VE_OK;
+}
+
+static void dir_sync(const char *dir)
+{
+    int dfd = open(dir, O_RDONLY);
+    if (dfd >= 0) {
+        fsync(dfd);
+        close(dfd);
+    }
+}
+
+/* Opens the vault of directory dir with the passphrase. Without a vault.id:
+ * -2, or with create the file is made, once and atomically (a sibling
+ * process may be doing the same: the first link wins, the other one reads
+ * it). Returns a VE_ code, -1 on a file error (errno), -2: not a vault. */
+static int vault_dir_open(const char *dir, const uint8_t *pass, size_t plen, bool create, vault_t *v)
+{
+    char path[FWD_DIR_MAX + 32], tmp[FWD_DIR_MAX + 64];
+    uint8_t id[VID_LEN + 1], salt[VSALT_LEN];
+    struct stat st;
+    memset(v, 0, sizeof *v);
+    snprintf(path, sizeof path, "%s/vault.id", dir);
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+        if (fd >= 0) {
+            size_t len = 0;
+            bool whole = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+            while (whole && len < sizeof id) {
+                ssize_t r = read(fd, id + len, sizeof id - len);
+                if (r < 0 && errno == EINTR) continue;
+                if (r < 0) whole = false;
+                if (r <= 0) break;
+                len += (size_t)r;
+            }
+            close(fd);
+            return whole ? vault_id_open(id, len, pass, plen, v) : VE_FORMAT;
+        }
+        if (errno != ENOENT) return -1;
+        if (!create) return -2;
+        if (random_bytes(salt, sizeof salt) != 0) {
+            errno = EIO;
+            return -1;
+        }
+        vault_id_make(pass, plen, g_vault_iter, salt, id, v);
+        snprintf(tmp, sizeof tmp, "%s/vault.id.%ld.tmp", dir, (long)getpid());
+        unlink(tmp);
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        bool ok = fd >= 0 && write_all_fd(fd, id, VID_LEN) == 0 && fsync(fd) == 0;
+        if (fd >= 0 && close(fd) != 0) ok = false;
+        int e = errno;
+        if (ok) {
+            bool placed = link(tmp, path) == 0;         /* fails if a sibling made it meanwhile */
+            e = errno;
+            if (!placed && e != EEXIST && lstat(path, &st) != 0) {     /* file system without hard links */
+                placed = rename(tmp, path) == 0;
+                e = errno;
+                if (!placed) unlink(tmp);
+            } else {
+                unlink(tmp);
+            }
+            if (placed) {
+                dir_sync(dir);
+                v->created = true;
+                return VE_OK;
+            }
+        } else if (fd >= 0) {
+            unlink(tmp);
+        }
+        secure_zero(v, sizeof *v);
+        if (!ok || (e != EEXIST && lstat(path, &st) != 0)) {
+            errno = e;
+            return -1;
+        }
+    }
+    errno = EEXIST;
+    return -1;
+}
+
+/* Ends the program unless the vault opened; what: "vault" or "--forward" */
+static void vault_require(int rc, const char *what, const char *dir)
+{
+    if (rc == VE_OK) return;
+    pass_wipe();
+    if (rc == VE_PASS)
+        die("%s %s: wrong passphrase: %s/vault.id was made with another one, or is damaged%s", what, dir, dir,
+            what[0] == '-' ? " (the processes of one relay office share one passphrase)" : "");
+    if (rc == VE_ITER)
+        die("%s %s: %s/vault.id has an iteration count outside %u..%u", what, dir, dir, VAULT_ITER_MIN,
+            VAULT_ITER_MAX);
+    if (rc == VE_FORMAT) die("%s %s: %s/vault.id is damaged (56 bytes starting with TBS1 are expected)", what, dir, dir);
+    if (rc == -2) die("%s %s: not a vault (no %s/vault.id)", what, dir, dir);
+    die("%s %s: %s/vault.id: %s", what, dir, dir, strerror(errno));
+}
+
+/* Start of a station: a sealed key opens the vault of data_ID, or makes the
+ * directory a vault the first time; a clear key refuses a vault (spec 3.1). */
+static void vault_start(node_t *n, bool sealed)
+{
+    char path[64];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/vault.id", n->dir);
+    if (!sealed) {
+        if (lstat(path, &st) == 0)
+            die("%s is a vault (%s exists) and the key file is in clear: this station does not start. "
+                "Start it with its sealed key file (--key-seal IN OUT makes one)", n->dir, path);
+        return;
+    }
+    vault_require(vault_dir_open(n->dir, g_pass, g_pass_len, true, &n->vault), "vault", n->dir);
+}
+
+/* Relay office (spec section 4): a vault opens the vault of the sibling
+ * directory, or creates it, with its own passphrase and seals its hand-off
+ * entries with those keys; a clear station refuses a directory that is a vault. */
+static void vault_forward(node_t *n, fwd_t *f)
+{
+    char path[FWD_DIR_MAX + 16];
+    struct stat st;
+    vault_t v;
+    f->sealed = false;
+    if (!n->vault.open) {
+        snprintf(path, sizeof path, "%s/vault.id", f->dir);
+        if (lstat(path, &st) == 0)
+            die("--forward %s: this directory is a vault (%s) and this station runs with a clear key: a clear "
+                "station does not forward into a vault. Seal its key with the passphrase of the office "
+                "(--key-seal IN OUT)", f->dir, path);
+        return;
+    }
+    if (!g_pass_len) die("--forward %s: the passphrase is no longer available", f->dir);
+    vault_require(vault_dir_open(f->dir, g_pass, g_pass_len, true, &v), "--forward", f->dir);
+    memcpy(f->henc, v.henc, KEY_LEN);
+    memcpy(f->hmac, v.hmac, KEY_LEN);
+    f->sealed = true;
+    if (v.created)
+        con("[vault] %s/vault.id created with the passphrase of this station: its process must use the same one",
+            f->dir);
+    secure_zero(&v, sizeof v);
+}
+
+/* --- Record file of a log (spec 3.3): "TBV1" | record | record | ...
+ *     record = len (BE16) | nonce(12) | ct(len) | tag(16) --- */
+
+enum { VR_OK = 0, VR_END, VR_TRUNCATED, VR_INVALID };
+
+static const char *const VBOX[] = { "inbox", "sent", "bulletins", "alerts", "registry", "chat", "files", "web" };
+#define VBOX_N (sizeof VBOX / sizeof VBOX[0])
+
+/* tag = first 16 bytes of HMAC-SHA256(lmac, "L" || name || 00 || len || nonce || ct) */
+static void vlog_tag(const vault_t *v, const char *name, const uint8_t *rec, size_t len, uint8_t tag[VLOG_TAG])
+{
+    static const uint8_t zero = 0;
+    uint8_t mac[MAC_LEN];
+    hmac_ctx c;
+    hmac_init(&c, v->lmac, KEY_LEN);
+    hmac_update(&c, "L", 1);
+    hmac_update(&c, name, strlen(name));
+    hmac_update(&c, &zero, 1);
+    hmac_update(&c, rec, 2 + NONCE_LEN + len);
+    hmac_final(&c, mac);
+    memcpy(tag, mac, VLOG_TAG);
+    secure_zero(mac, sizeof mac);
+}
+
+/* One record into out (VLOG_OVERHEAD + len bytes). Returns its size, 0 when the line is too long. */
+static size_t vlog_seal(const vault_t *v, const char *name, const uint8_t nonce[NONCE_LEN], const uint8_t *line,
+                        size_t len, uint8_t *out)
+{
+    if (len > VLOG_MAX) return 0;
+    put_be16(out, (uint16_t)len);
+    memcpy(out + 2, nonce, NONCE_LEN);
+    chacha20_xor(v->lenc, 1, nonce, line, out + 2 + NONCE_LEN, len);
+    vlog_tag(v, name, out, len, out + 2 + NONCE_LEN + len);
+    return VLOG_OVERHEAD + len;
+}
+
+/* The record at rec, of which avail bytes exist; line holds VLOG_MAX bytes.
+ * Returns a VR_ code; on VR_OK *len is the line length and *used the record size. */
+static int vlog_open(const vault_t *v, const char *name, const uint8_t *rec, size_t avail, uint8_t *line,
+                     size_t *len, size_t *used)
+{
+    uint8_t tag[VLOG_TAG];
+    if (avail == 0) return VR_END;
+    if (avail < 2) return VR_TRUNCATED;
+    size_t l = get_be16(rec);
+    if (l > VLOG_MAX) return VR_INVALID;
+    if (avail < VLOG_OVERHEAD + l) return VR_TRUNCATED;
+    vlog_tag(v, name, rec, l, tag);
+    if (!ct_equal(tag, rec + 2 + NONCE_LEN + l, VLOG_TAG)) return VR_INVALID;
+    chacha20_xor(v->lenc, 1, rec + 2, rec + 2 + NONCE_LEN, line, l);
+    *len = l;
+    *used = VLOG_OVERHEAD + l;
+    return VR_OK;
+}
+
+/* log_line in a vault: the record is appended with a single write, then fsynced */
+static void vault_log_append(const node_t *n, const char *name, const char *line, size_t len)
+{
+    static uint8_t rec[4 + VLOG_OVERHEAD + VLOG_MAX];
+    char path[96];
+    uint8_t nonce[NONCE_LEN];
+    struct stat st;
+    size_t head = 0;
+    if (len > VLOG_MAX) len = VLOG_MAX;
+    if (random_bytes(nonce, sizeof nonce) != 0) die("randomness unavailable (/dev/urandom)");
+    snprintf(path, sizeof path, "%s/%s.tbv", n->dir, name);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    bool ok = fd >= 0 && fstat(fd, &st) == 0;
+    if (ok && st.st_size < 4) {                         /* new file: the mark comes first */
+        if (st.st_size > 0 && ftruncate(fd, 0) != 0) ok = false;
+        memcpy(rec, "TBV1", 4);
+        head = 4;
+    }
+    if (ok) {
+        size_t rl = vlog_seal(&n->vault, name, nonce, (const uint8_t *)line, len, rec + head);
+        ok = write_all_fd(fd, rec, head + rl) == 0 && fsync(fd) == 0;
+    }
+    if (fd >= 0 && close(fd) != 0) ok = false;
+    if (!ok) con("[error] log %s: %s", path, strerror(errno));
+}
+
+/* Next entry of a log: a record of a record file (v set), or a text line of
+ * a clear log (v = NULL). line holds VLOG_MAX + 1 bytes and is terminated.
+ * Returns a VR_ code. */
+static int vlog_next(FILE *f, const vault_t *v, const char *name, uint8_t *line, size_t *len)
+{
+    static uint8_t rec[VLOG_OVERHEAD + VLOG_MAX];
+    size_t used = 0;
+    if (!v) {
+        size_t k = 0;
+        int c;
+        while ((c = getc(f)) != EOF && c != '\n')
+            if (k < VLOG_MAX) line[k++] = (uint8_t)c;
+        if (c == EOF && k == 0) return VR_END;
+        line[k] = '\0';
+        *len = k;
+        return VR_OK;
+    }
+    size_t got = fread(rec, 1, 2 + NONCE_LEN, f);
+    if (got == 2 + NONCE_LEN && get_be16(rec) <= VLOG_MAX)
+        got += fread(rec + got, 1, (size_t)get_be16(rec) + VLOG_TAG, f);
+    int rc = vlog_open(v, name, rec, got, line, len, &used);
+    if (rc == VR_OK) line[*len] = '\0';
+    return rc;
+}
+
+/* Start of a vault station. A reader stops at the first truncated or
+ * invalid record, so a record cut by a power loss would hide every later
+ * one: the valid records stay, the rest of the file moves to NAME.tbv.bad. */
+static void vault_log_check(const node_t *n, const char *name)
+{
+    static uint8_t line[VLOG_MAX + 1];
+    char path[96], bad[104];
+    uint8_t mark[4], buf[4096];
+    struct stat st;
+    unsigned long total = 0;
+    long long moved = 0;
+    size_t len = 0;
+    off_t good = 0;
+    int state = VR_INVALID;
+    snprintf(path, sizeof path, "%s/%s.tbv", n->dir, name);
+    snprintf(bad, sizeof bad, "%s.bad", path);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return;
+    FILE *f = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 ? fdopen(fd, "rb") : NULL;
+    if (!f) {
+        close(fd);
+        return;
+    }
+    if (fread(mark, 1, 4, f) == 4 && memcmp(mark, "TBV1", 4) == 0) {
+        good = 4;
+        while ((state = vlog_next(f, &n->vault, name, line, &len)) == VR_OK) {
+            total++;
+            good += (off_t)(VLOG_OVERHEAD + len);
+        }
+    }
+    fclose(f);
+    secure_zero(line, sizeof line);
+    if (state == VR_END) return;
+    int src = open(path, O_RDWR | O_NOFOLLOW), dst = open(bad, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    bool ok = src >= 0 && dst >= 0;
+    while (ok) {
+        ssize_t r = pread(src, buf, sizeof buf, good + (off_t)moved);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 || (r > 0 && write_all_fd(dst, buf, (size_t)r) != 0)) ok = false;
+        if (r <= 0) break;
+        moved += r;
+    }
+    ok = ok && fsync(dst) == 0 && ftruncate(src, good) == 0 && fsync(src) == 0;
+    int e = errno;
+    if (src >= 0) close(src);
+    if (dst >= 0) close(dst);
+    if (ok)
+        con("[vault] %s: %lu valid record(s), then a %s record: the last %lld byte(s) are moved to %s so that new "
+            "records stay readable", path, total, state == VR_TRUNCATED ? "truncated" : "damaged", moved, bad);
+    else
+        con("[error] vault %s: %s record after %lu valid one(s), and the file cannot be repaired (%s): 'read' "
+            "will stop there", path, state == VR_TRUNCATED ? "truncated" : "damaged", total, strerror(e));
+}
+
+/* The line shown at start (after the menu), then the checks of the record files */
+static void vault_banner(const node_t *n)
+{
+    char name[24], path[64], clear[160] = "";
+    struct stat st;
+    if (!n->vault.open) {
+        con("[vault] none: the key file is in clear and %s is stored in clear. Seal the key (--key-seal IN OUT, "
+            "or --gen-key F --seal) and the station encrypts what it stores", n->dir);
+        return;
+    }
+    con("[vault] %s %s: logs, received files, images and relay hand-offs are encrypted and authenticated "
+        "(PBKDF2-HMAC-SHA256, %" PRIu32 " iterations)", n->dir, n->vault.created ? "is now a vault" : "open",
+        n->vault.iter);
+    for (size_t i = 0; i < VBOX_N; i++) {
+        snprintf(name, sizeof name, "%s.log", VBOX[i]);
+        vault_log_check(n, name);
+        snprintf(path, sizeof path, "%s/%s", n->dir, name);
+        if (lstat(path, &st) == 0) {
+            size_t cl = strlen(clear);
+            snprintf(clear + cl, sizeof clear - cl, "%s%s", cl ? ", " : "", name);
+        }
+    }
+    if (clear[0])
+        con("[vault] %s still holds clear logs written before it became a vault (%s): they stay in clear and "
+            "'read' does not show them", n->dir, clear);
+}
+
+static void vault_status(const node_t *n)
+{
+    char v[96];
+    if (n->vault.open)
+        snprintf(v, sizeof v, "open: logs, files, images, hand-offs encrypted | PBKDF2 %" PRIu32, n->vault.iter);
+    else
+        snprintf(v, sizeof v, "none: clear key file, data stored in clear (--key-seal)");
+    box_row("vault", n->vault.open ? A_OK : "", v);
+}
+
+/* --- Sealed file (spec 3.4): "TBF1" | nonce(12) | ciphertext | tag(32) --- */
+
+static void vfile_header(const uint8_t nonce[NONCE_LEN], uint8_t hdr[VFILE_HDR])
+{
+    memcpy(hdr, "TBF1", 4);
+    memcpy(hdr + 4, nonce, NONCE_LEN);
+}
+
+/* XOR with the keystream of the file key: the byte at plaintext position p
+ * uses byte p of the stream, block counter 1 + p / 64. Any offset, any
+ * order; in and out may be the same buffer. */
+static void vfile_xor(const vault_t *v, const uint8_t nonce[NONCE_LEN], uint64_t pos, const uint8_t *in,
+                      uint8_t *out, size_t len)
+{
+    uint8_t ks[64];
+    size_t done = 0;
+    while (done < len) {
+        uint64_t p = pos + done;
+        size_t skip = (size_t)(p % 64u), take = 64 - skip;
+        if (take > len - done) take = len - done;
+        chacha20_block(v->fenc, (uint32_t)(1u + p / 64u), nonce, ks);
+        for (size_t i = 0; i < take; i++) out[done + i] = (uint8_t)(in[done + i] ^ ks[skip + i]);
+        done += take;
+    }
+    secure_zero(ks, sizeof ks);
+}
+
+/* tag = HMAC-SHA256(fmac, "F" || bytes 0..15 || ciphertext): starts it, the ciphertext follows */
+static void vfile_mac_init(const vault_t *v, hmac_ctx *c, const uint8_t hdr[VFILE_HDR])
+{
+    hmac_init(c, v->fmac, KEY_LEN);
+    hmac_update(c, "F", 1);
+    hmac_update(c, hdr, VFILE_HDR);
+}
+
+/* A whole sealed file in memory; out holds len + VFILE_OVERHEAD bytes. Returns that size. */
+static size_t vfile_seal_nonce(const vault_t *v, const uint8_t nonce[NONCE_LEN], const uint8_t *plain, size_t len,
+                               uint8_t *out)
+{
+    hmac_ctx c;
+    vfile_header(nonce, out);
+    vfile_xor(v, nonce, 0, plain, out + VFILE_HDR, len);
+    vfile_mac_init(v, &c, out);
+    hmac_update(&c, out + VFILE_HDR, len);
+    hmac_final(&c, out + VFILE_HDR + len);
+    return len + VFILE_OVERHEAD;
+}
+
+static size_t vfile_seal(const vault_t *v, const uint8_t *plain, size_t len, uint8_t *out)
+{
+    uint8_t nonce[NONCE_LEN];
+    if (random_bytes(nonce, sizeof nonce) != 0) die("randomness unavailable (/dev/urandom)");
+    return vfile_seal_nonce(v, nonce, plain, len, out);
+}
+
+/* A whole sealed file of len bytes at d: the tag is checked, then the
+ * content is decrypted in place (d + VFILE_HDR, *plen bytes). false: not a
+ * complete sealed file of this vault (a partial file has no tag). */
+static bool vfile_open(const vault_t *v, uint8_t *d, size_t len, size_t *plen)
+{
+    uint8_t tag[MAC_LEN];
+    hmac_ctx c;
+    if (len < VFILE_OVERHEAD || memcmp(d, "TBF1", 4) != 0) return false;
+    size_t cl = len - VFILE_OVERHEAD;
+    vfile_mac_init(v, &c, d);
+    hmac_update(&c, d + VFILE_HDR, cl);
+    hmac_final(&c, tag);
+    if (!ct_equal(tag, d + VFILE_HDR + cl, MAC_LEN)) return false;
+    vfile_xor(v, d + 4, 0, d + VFILE_HDR, d + VFILE_HDR, cl);
+    *plen = cl;
+    return true;
+}
+
+/* --- Sealed hand-off entry (TRANSAT-NET 4.2, TRANSAT-VAULT 4):
+ *     "TBH1" 01 | nonce(12) | ChaCha20(henc, 1, nonce, type || plaintext) | tag(32),
+ *     tag = HMAC-SHA256(hmac, all preceding bytes) --- */
+
+static size_t hof_seal(const uint8_t henc[KEY_LEN], const uint8_t hmac[KEY_LEN], const uint8_t nonce[NONCE_LEN],
+                       uint8_t type, const uint8_t *plain, size_t plen, uint8_t *out)
+{
+    uint8_t body[1 + MAX_RAW];
+    if (plen > MAX_RAW) return 0;
+    memcpy(out, "TBH1\x01", 5);
+    memcpy(out + 5, nonce, NONCE_LEN);
+    body[0] = type;
+    memcpy(body + 1, plain, plen);
+    chacha20_xor(henc, 1, nonce, body, out + 5 + NONCE_LEN, 1 + plen);
+    secure_zero(body, sizeof body);
+    hmac_sha256(hmac, KEY_LEN, out, 5 + NONCE_LEN + 1 + plen, out + 5 + NONCE_LEN + 1 + plen);
+    return plen + HOF_SEALED_MIN;
+}
+
+/* Returns an HO_ code; plain holds MAX_RAW bytes and is written only when the tag is right */
+static int hof_open(const vault_t *v, const uint8_t *e, size_t len, uint8_t *type, uint8_t *plain, size_t *plen)
+{
+    uint8_t body[1 + MAX_RAW], tag[MAC_LEN];
+    int rc = HO_OK;
+    if (len < HOF_SEALED_MIN || len > MAX_RAW + HOF_SEALED_MIN || memcmp(e, "TBH1\x01", 5) != 0) return HO_FORMAT;
+    size_t bl = len - (HOF_SEALED_MIN - 1u);            /* type || plaintext */
+    hmac_sha256(v->hmac, KEY_LEN, e, len - MAC_LEN, tag);
+    if (!ct_equal(tag, e + len - MAC_LEN, MAC_LEN)) return HO_TAG;
+    chacha20_xor(v->henc, 1, e + 5, e + 5 + NONCE_LEN, body, bl);
+    if (!type_data(body[0])) {
+        rc = HO_FORMAT;
+    } else {
+        *type = body[0];
+        *plen = bl - 1;
+        memcpy(plain, body + 1, bl - 1);
+    }
+    secure_zero(body, sizeof body);
+    return rc;
+}
+
+/* --- Reading (spec 3.5): console "read" and "export", --vault-read, --vault-export --- */
+
+/* A remark: a console line "[tag] ...", or stderr for the offline tools */
+static void vnote(bool tool, const char *tag, const char *fmt, ...) PRINTF_LIKE(3, 4);
+static void vnote(bool tool, const char *tag, const char *fmt, ...)
+{
+    char msg[640];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    if (tool) fprintf(stderr, "transat_bbs: %s\n", msg);
+    else con("[%s] %s", tag, msg);
+}
+
+/* The last count entries of a log: the records of data_ID/BOX.log.tbv in a
+ * vault, the lines of data_ID/BOX.log on a clear station. tool: the entries
+ * alone on stdout. Returns 0, or 1 when the log cannot be read to its end. */
+static int log_show(const node_t *n, const char *box, unsigned long count, bool tool)
+{
+    static uint8_t line[VLOG_MAX + 1];
+    static char disp[VLOG_MAX + 1];
+    const vault_t *v = n->vault.open ? &n->vault : NULL;
+    char name[24], path[96];
+    uint8_t mark[4];
+    struct stat st;
+    unsigned long total = 0;
+    size_t len = 0, b = 0;
+    long start = 0;
+    int state = VR_OK;
+    while (b < VBOX_N && strcmp(box, VBOX[b]) != 0) b++;
+    if (b == VBOX_N || count == 0) {
+        vnote(tool, "read", "unknown log or count: read [BOX] [N], BOX = inbox, sent, bulletins, alerts, registry, "
+              "chat, files or web, N = 1 or more");
+        return 1;
+    }
+    snprintf(name, sizeof name, "%s.log", VBOX[b]);
+    snprintf(path, sizeof path, "%s/%s%s", n->dir, name, v ? ".tbv" : "");
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0 && errno == ENOENT) {
+        vnote(tool, "read", "%s: no entry yet (%s does not exist)", VBOX[b], path);
+        return 0;
+    }
+    FILE *f = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "rb") : NULL;
+    if (!f) {
+        vnote(tool, "read", "%s: %s", path, fd >= 0 ? "not a regular file" : strerror(errno));
+        if (fd >= 0) close(fd);
+        return 1;
+    }
+    if (v) {
+        size_t got = fread(mark, 1, 4, f);
+        if (got == 0) {
+            state = VR_END;
+        } else if (got < 4 || memcmp(mark, "TBV1", 4) != 0) {
+            vnote(tool, "read", "%s is not a record file (it does not start with TBV1)", path);
+            fclose(f);
+            return 1;
+        }
+        start = 4;
+    }
+    while (state == VR_OK && (state = vlog_next(f, v, name, line, &len)) == VR_OK) total++;
+    unsigned long skip = total > count ? total - count : 0;
+    if (!tool)
+        con("[read] %s: %s%lu of %lu entr%s (%s)", VBOX[b], skip ? "last " : "", total - skip, total,
+            total == 1 ? "y" : "ies", path);
+    if (total > 0 && fseek(f, start, SEEK_SET) == 0) {
+        if (!tool) prompt_hide();
+        for (unsigned long i = 0; i < total && vlog_next(f, v, name, line, &len) == VR_OK; i++) {
+            if (i < skip) continue;
+            sanitize_display(line, len, disp, sizeof disp);
+            printf("%s%s\n", tool ? "" : "  ", disp);
+        }
+        if (!tool) prompt_draw();
+        fflush(stdout);
+    }
+    fclose(f);
+    secure_zero(line, sizeof line);
+    secure_zero(disp, sizeof disp);
+    if (state == VR_TRUNCATED)
+        vnote(tool, "read", "%s: truncated record after entry %lu: the end of the file is cut, the reader stops "
+              "there", path, total);
+    else if (state == VR_INVALID)
+        vnote(tool, "read", "%s: invalid record after entry %lu (bad length or authentication failed): the reader "
+              "stops there", path, total);
+    return state == VR_END ? 0 : 1;
+}
+
+/* "read [BOX] [N]": inbox and the last 10 entries by default */
+static void cmd_read(const node_t *n, const char *arg)
+{
+    char box[16] = "inbox";
+    unsigned long count = 10;
+    size_t wl = strcspn(arg, " ");
+    bool ok = true;
+    if (wl > 0 && strspn(arg, "0123456789") != wl) {    /* a box name first */
+        ok = wl < sizeof box;
+        if (ok) {
+            memcpy(box, arg, wl);
+            box[wl] = '\0';
+        }
+        arg += wl;
+        while (*arg == ' ') arg++;
+        wl = strcspn(arg, " ");
+    }
+    if (wl > 0) {
+        ok = ok && wl <= 6 && strspn(arg, "0123456789") == wl && arg[wl] == '\0';
+        count = ok ? strtoul(arg, NULL, 10) : 0;
+    }
+    log_show(n, ok ? box : "?", count, false);
+}
+
+static bool ends_with(const char *s, const char *suffix)
+{
+    size_t sl = strlen(s), xl = strlen(suffix);
+    return sl > xl && strcmp(s + sl - xl, suffix) == 0;
+}
+
+/* Where the received file or image NAME is: data_ID/files first, then
+ * data_ID/vision ("files/NAME" or "vision/NAME" names one of them). In a
+ * vault NAME.tbv, or NAME itself when it ends with .tbv or .part. */
+static bool export_find(const node_t *n, const char *name, char *path, size_t cap)
+{
+    static const char *const SUB[2] = { "files", "vision" };
+    struct stat st;
+    const char *base = name;
+    int only = -1;
+    if (!strncmp(name, "files/", 6)) {
+        only = 0;
+        base = name + 6;
+    } else if (!strncmp(name, "vision/", 7)) {
+        only = 1;
+        base = name + 7;
+    }
+    size_t bl = strlen(base);
+    if (bl < 1 || bl > 100 || base[0] == '.' || strchr(base, '/') || strchr(base, '\\')) return false;
+    bool as_is = !n->vault.open || ends_with(base, ".tbv") || ends_with(base, ".part");
+    for (int pass = n->vault.open ? 0 : 1; pass < 2; pass++) {
+        if (pass == 1 && !as_is) break;
+        for (int s = 0; s < 2; s++) {
+            if (only >= 0 && s != only) continue;
+            snprintf(path, cap, "%s/%s/%s%s", n->dir, SUB[s], base, pass == 0 ? ".tbv" : "");
+            if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) return true;
+        }
+    }
+    return false;
+}
+
+/* A whole regular file of at most max bytes; NULL: see errno. flags: O_NOFOLLOW, or 0 */
+static uint8_t *file_read_flags(const char *path, int flags, size_t max, size_t *len)
+{
+    struct stat st;
+    size_t got = 0;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | flags);
+    if (fd < 0) return NULL;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > max) {
+        close(fd);
+        errno = EFBIG;
+        return NULL;
+    }
+    size_t want = (size_t)st.st_size;
+    uint8_t *d = malloc(want + 1);
+    while (d && got < want) {
+        ssize_t r = read(fd, d + got, want - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (!d || got != want) {
+        free(d);
+        errno = EIO;
+        return NULL;
+    }
+    *len = got;
+    return d;
+}
+
+/* A file of a data directory: never through a link */
+static uint8_t *file_read_all(const char *path, size_t max, size_t *len)
+{
+    return file_read_flags(path, O_NOFOLLOW, max, len);
+}
+
+/* A file the operator names (a page to publish, a script): a link is followed */
+static uint8_t *file_read_user(const char *path, size_t max, size_t *len)
+{
+    return file_read_flags(path, 0, max, len);
+}
+
+/* "export NAME PATH" and --vault-export: a received file or image written
+ * in clear to the new file PATH (mode 0600). In a vault nothing is written
+ * unless the tag of the sealed file is right. Returns 0 or 1. */
+static int file_export(const node_t *n, const char *name, const char *dest, bool tool)
+{
+    char path[200];
+    size_t len = 0, plen = 0;
+    if (!export_find(n, name, path, sizeof path)) {
+        vnote(tool, "export", "%.100s: no such received file in %s/files or %s/vision", name, n->dir, n->dir);
+        return 1;
+    }
+    uint8_t *d = file_read_all(path, FILE_MAX + VFILE_OVERHEAD, &len);
+    if (!d) {
+        vnote(tool, "export", "%s: %s", path, strerror(errno));
+        return 1;
+    }
+    const uint8_t *plain = d;
+    plen = len;
+    if (n->vault.open) {
+        if (!vfile_open(&n->vault, d, len, &plen)) {
+            vnote(tool, "export", "%s: not a complete sealed file of this vault (authentication failed): an "
+                  "unfinished transfer, or a damaged file", path);
+            free(d);
+            return 1;
+        }
+        plain = d + VFILE_HDR;
+    }
+    int fd = open(dest, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    bool ok = fd >= 0 && write_all_fd(fd, plain, plen) == 0 && fsync(fd) == 0;
+    int e = errno;
+    if (fd >= 0 && close(fd) != 0 && ok) {
+        ok = false;
+        e = errno;
+    }
+    if (!ok && fd >= 0) unlink(dest);
+    secure_zero(d, len);
+    free(d);
+    if (!ok) {
+        vnote(tool, "export", "%.200s: %s%s", dest, strerror(e),
+              e == EEXIST ? " (an existing file is never overwritten)" : "");
+        return 1;
+    }
+    vnote(tool, "export", "%s: %zu B written in clear to %.200s (mode 0600)", path, plen, dest);
+    return 0;
+}
+
+static void cmd_export(const node_t *n, const char *arg)
+{
+    char name[128];
+    size_t wl = strcspn(arg, " ");
+    const char *dest = arg + wl;
+    while (*dest == ' ') dest++;
+    if (wl == 0 || wl >= sizeof name || !*dest) {
+        con("[console] usage: export <name> <path>   (a received file or image, written in clear to the new "
+            "file <path>)");
+        return;
+    }
+    memcpy(name, arg, wl);
+    name[wl] = '\0';
+    file_export(n, name, dest, false);
+}
+
+/* --vault-read BOX [N] and --vault-export NAME PATH, with --node ID and
+ * --key-file F: no line, the directory is only read. A clear key reads a
+ * clear directory the same way. */
+static int tool_vault(node_t *n, const char *key_file, const char *box, const char *count, const char *name,
+                      const char *path)
+{
+    keys_t tx, rx;
+    struct stat st;
+    int rc = 0;
+    snprintf(n->dir, sizeof n->dir, "data_%.16s", n->id);
+    if (stat(n->dir, &st) != 0 || !S_ISDIR(st.st_mode)) die("%s: no such data directory here", n->dir);
+    bool sealed = load_keys(key_file, n->id, n->peer, &tx, &rx);       /* a sealed key checks the passphrase */
+    secure_zero(&tx, sizeof tx);
+    secure_zero(&rx, sizeof rx);
+    int vr = sealed ? vault_dir_open(n->dir, g_pass, g_pass_len, false, &n->vault) : -2;
+    if (!sealed) {
+        char vid[64];
+        snprintf(vid, sizeof vid, "%s/vault.id", n->dir);
+        if (lstat(vid, &st) == 0)
+            die("%s is a vault and %s is a clear key: use the sealed key file of this station", n->dir, key_file);
+    } else if (vr != -2) {
+        vault_require(vr, "vault", n->dir);
+    }
+    pass_wipe();
+    if (!n->vault.open) fprintf(stderr, "transat_bbs: %s is not a vault: its files are in clear\n", n->dir);
+    if (box) {
+        unsigned long cnt = count ? strtoul(count, NULL, 10) : 10;
+        rc = log_show(n, box, count && strlen(count) > 6 ? 999999 : cnt, true);
+    }
+    if (name && file_export(n, name, path, true) != 0) rc = 1;
+    secure_zero(&n->vault, sizeof n->vault);
+    return rc;
+}
+
+/* --- Field check of a keyed serial line: --line-test --serial DEV --keying rts|dtr
+ *     [--sense cts|dsr|dcd] [--sense-invert] [--morse WPM] [--expect-loop] --- */
+
+#define LT_ELEMENTS 20u             /* dits and dahs keyed, alternately */
+
+static int line_test_end(node_t *n, const char *why)
+{
+    m_key(n, false);
+    key_release();
+    if (n->link_fd >= 0) close(n->link_fd);
+    n->link_fd = -1;
+    if (why) printf("verdict: FAILED, %s\n", why);
+    return 1;
+}
+
+/* Opens the port as a node does, keys LT_ELEMENTS elements at the Morse
+ * speed and reads the sensed line after each edge. Exit status 0 when the
+ * port and its modem lines work (--expect-loop: and the sensed line
+ * followed every edge). The key is always released, also on Ctrl-C. */
+static int tool_line_test(node_t *n, bool expect_loop)
+{
+    static const char *const LN[] = { "?", "CTS", "DSR", "DCD", "RTS", "DTR" };
+    struct sigaction sa;
+    unsigned wpm = n->wpm ? n->wpm : 20, edges = 0, followed = 0;
+    double dit = morse_dit(wpm), late_sum = 0, late_max = 0, delay_sum = 0, delay_max = 0;
+    const char *key = LN[n->key_line_name], *sns = LN[n->sense_line_name];
+    bool io = true, seen_down = false;
+
+    if (baud_to_speed(n->baud) == B0) die("--baud %u: unsupported serial speed", n->baud);
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = on_signal;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    atexit(key_release);
+    n->morse = false;                                   /* the port alone, no Morse line */
+    n->link_fd = -1;
+    printf("line test: %s, key %s, sense %s%s, %u WPM (one dit = %.1f ms)\n", n->serial_dev, key, sns,
+           n->sense_invert ? " inverted" : "", wpm, dit * 1000.0);
+    fflush(stdout);
+    serial_open(n);
+    if (!n->link_up) return line_test_end(n, "the port cannot be opened as a serial line (no retry here)");
+    g_key_fd = n->link_fd;
+    g_key_bit = n->key_line;
+    if (m_key(n, false) != 0) {
+        printf("modem lines: %s cannot be driven (%s)\n", key, strerror(errno));
+        return line_test_end(n, "this port has no usable modem control lines");
+    }
+    int idle = m_sense(n);
+    if (idle < 0) {
+        printf("modem lines: %s cannot be read (%s)\n", sns, strerror(errno));
+        return line_test_end(n, "this port has no usable modem status lines");
+    }
+    printf("modem lines: the ioctls work (%s is driven, %s is read)\n", key, sns);
+    printf("idle level: %s is %s while the key is up%s\n", sns, idle ? "active" : "inactive",
+           idle ? " (expected inactive: other --sense line, --sense-invert, or the other station is keying)" : "");
+    fflush(stdout);
+    key_calibrate();
+    double edge = now_mono(), gap = 0.2;                /* the line settles first */
+    for (unsigned e = 0; e < 2u * LT_ELEMENTS && io && !g_quit; e++) {
+        bool down = e % 2u == 0;
+        double target = edge + gap;
+        m_wait_precise(target);
+        if (g_quit) break;
+        if (m_key(n, down) != 0) {
+            io = false;
+            break;
+        }
+        edge = now_mono();
+        double late = edge - target, until = edge + dit / 2.0;
+        bool ok = false;
+        while (!ok) {                                   /* does the sensed line follow, within half a dit? */
+            int s = m_sense(n);
+            if (s < 0) io = false;
+            ok = s == (int)down && (down || seen_down);
+            if (ok || s < 0 || g_quit || now_mono() >= until) break;
+            sched_yield();
+        }
+        double delay = now_mono() - edge;
+        if (down) seen_down = ok;
+        edges++;
+        late_sum += late;
+        if (late > late_max) late_max = late;
+        if (ok) {
+            followed++;
+            delay_sum += delay;
+            if (delay > delay_max) delay_max = delay;
+        }
+        gap = down ? ((e / 2u) % 2u ? 3.0 : 1.0) * dit : dit;          /* dit, dah, dit, dah...; gaps of one dit */
+    }
+    m_key(n, false);
+    key_release();
+    if (!io) {
+        printf("modem lines: an ioctl failed during the test (%s)\n", strerror(errno));
+        return line_test_end(n, "the modem lines stopped answering");
+    }
+    close(n->link_fd);
+    n->link_fd = -1;
+    if (g_quit || edges == 0) {
+        printf("line test: interrupted after %u edge(s), key released\n", edges);
+        return 1;
+    }
+    printf("timing: %u edges, lateness mean %.2f ms, worst %.2f ms\n", edges, late_sum * 1000.0 / edges,
+           late_max * 1000.0);
+    if (followed == edges)
+        printf("loop: %s followed the key on every edge (%u of %u), delay mean %.2f ms, worst %.2f ms: "
+               "loopback plug or closed loop\n", sns, followed, edges, delay_sum * 1000.0 / followed,
+               delay_max * 1000.0);
+    else if (followed == 0)
+        printf("loop: %s never followed the key (0 of %u edges): no loopback plug, open line; normal when the "
+               "other station is silent\n", sns, edges);
+    else
+        printf("loop: %s followed the key on %u of %u edges only: poor contact, or the line carries other "
+               "traffic\n", sns, followed, edges);
+    /* the highest speed whose dit (1.2 s / WPM) is at least 4 times the worst lateness */
+    unsigned top = late_max * 4.0 * 200.0 <= 1.2 ? 200u : (unsigned)(1.2 / (late_max * 4.0));
+    if (expect_loop && followed != edges) {
+        printf("verdict: FAILED, --expect-loop: the sensed line did not follow every edge (the port and its modem "
+               "lines work, timing good for %u WPM)\n", top);
+        return 1;
+    }
+    if (top < 5)
+        printf("verdict: port and modem lines work, but the timing is too coarse for a keyed line (worst lateness "
+               "%.1f ms, a dit at 5 WPM is 240 ms)\n", late_max * 1000.0);
+    else
+        printf("verdict: port and modem lines work; keying is usable up to %u WPM (one dit = %.1f ms, at least 4 "
+               "times the worst lateness)%s\n", top, 1200.0 / top,
+               wpm > top ? "; the speed tested is too fast for this machine" : "");
+    return 0;
+}
+
+/* --- Self-tests --- */
+
+/* Vectors of docs/TRANSAT-VAULT.md: passphrase "correct horse battery", 1000 iterations */
+#define VAULT_PASS       "correct horse battery"
+#define VAULT_MASTER_HEX "6e410031143d026d129dd0b0fa867bd2bc11d22b50db8aabcf93eb8c22c4667a"
+#define VAULT_KEY_HEX    "54424b31000003e8a0a1a2a3a4a5a6a7a8a9aaabacadaeafc0c1c2c3c4c5c6c7" \
+                         "c8c9cacb28952a0285f4495fb13716f520dee5fa4a4d42625313f99fb5db8f48" \
+                         "d013382277c328d2d0f0f000313d051b0b1389fab345914b891064a081153ea2" \
+                         "7442ffc2"
+#define VAULT_ID_HEX     "54425331000003e8505152535455565758595a5b5c5d5e5f65a99d83f109fe02" \
+                         "6320741cf6ffdedafdb11dcbebfe53d035c12159ded751ca"
+#define VAULT_LINE       "2026-12-28 12:00:00 seq=0000002a sent=2026-12-28 12:00:00 HELLO"
+#define VAULT_REC_HEX    "003f101112131415161718191a1b0967c5d5e4698edd790f20dca8dc2588d836" \
+                         "43289093e77554f1ba4e95c414e0fc275ef9763127cef4f3e339829051e6b6f3" \
+                         "bca0b7e979afd21981ab9cffa919c1de1707d766a14e4cf5380d2a643b"
+/* Reference bytes of this implementation, checked against OpenSSL: the vault
+ * of the vault.id vector, nonce 10..1b; a file holding "TransatBBS", and the
+ * hand-off of a mail from eu to na, ttl 6, "HELLO" */
+#define VAULT_FILE_HEX   "54424631101112131415161718191a1b5958a10700e35dea8be3cd17aff71f13" \
+                         "579911c7c762772d372cd3289335d072eb8a14963d502901a982"
+#define VAULT_HOF_HEX    "5442483101101112131415161718191a1b3f07f59ec0503463334e2fcbe453ee" \
+                         "a6339dcb8724d6b9b794e91131fb5d5081b9ae790067d5f9dd0d305735"
+#define VT_FILE          3000u
+
+static int vault_selftest(void)
+{
+    static node_t nd;
+    static vault_t v, v2;
+    static uint8_t big[VT_FILE], sealed[VT_FILE + VFILE_OVERHEAD], piece[VT_FILE + VFILE_OVERHEAD];
+    static uint8_t line[VLOG_MAX + 1], rec[VLOG_OVERHEAD + VLOG_MAX + 1], e[HOF_MAX], plain[MAX_RAW];
+    const uint8_t *pass = (const uint8_t *)VAULT_PASS;
+    uint8_t out[64], psk[KEY_LEN], back[KEY_LEN], salt[VSALT_LEN], nonce[NONCE_LEN], f[SKEY_LEN], g[SKEY_LEN];
+    uint8_t id[VID_LEN], id2[VID_LEN], pl[ROUTE_HDR_MAX + 8], type = 0;
+    size_t pn = strlen(VAULT_PASS), len, plen = 0, used = 0, hl;
+    uint32_t rng = 0x5eed1234u;
+    fwd_t to;
+    int fail = 0;
+    bool ok;
+
+    printf("TRANSAT-VAULT\n");
+
+    /* Key derivation (spec section 1) */
+    pbkdf2_sha256((const uint8_t *)"passwd", 6, (const uint8_t *)"salt", 4, 1, out, 64);
+    fail += check_hex("PBKDF2-HMAC-SHA256 RFC 7914: passwd, salt, 1", out, 64,
+                      "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
+                      "49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783");
+    pbkdf2_sha256((const uint8_t *)"Password", 8, (const uint8_t *)"NaCl", 4, 80000, out, 64);
+    fail += check_hex("PBKDF2-HMAC-SHA256 RFC 7914: Password, NaCl, 80000", out, 64,
+                      "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56"
+                      "a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d");
+    {
+        uint8_t lp[100], sl[68], u[32], t[32];          /* the plain HMAC chain, 100-byte passphrase */
+        for (size_t i = 0; i < sizeof lp; i++) lp[i] = (uint8_t)test_rng(&rng);
+        for (size_t i = 0; i < 64; i++) sl[i] = (uint8_t)test_rng(&rng);
+        put_be32(sl + 64, 2);                           /* second block of the output */
+        hmac_sha256(lp, sizeof lp, sl, 68, u);
+        memcpy(t, u, 32);
+        for (int k = 1; k < 5; k++) {
+            hmac_sha256(lp, sizeof lp, u, 32, u);
+            for (int j = 0; j < 32; j++) t[j] ^= u[j];
+        }
+        pbkdf2_sha256(lp, sizeof lp, sl, 64, 5, out, 64);
+        fail += check("PBKDF2: long passphrase, 64-byte salt = plain HMAC chain", !memcmp(out + 32, t, 32));
+    }
+
+    /* Sealed key file (spec section 2) */
+    for (unsigned i = 0; i < KEY_LEN; i++) psk[i] = (uint8_t)i;
+    for (unsigned i = 0; i < VSALT_LEN; i++) salt[i] = (uint8_t)(0xa0 + i);
+    for (unsigned i = 0; i < NONCE_LEN; i++) nonce[i] = (uint8_t)(0xc0 + i);
+    pbkdf2_sha256(pass, pn, salt, VSALT_LEN, 1000, out, KEY_LEN);
+    fail += check_hex("sealed key: master (spec vector)", out, KEY_LEN, VAULT_MASTER_HEX);
+    skey_seal(psk, pass, pn, 1000, salt, nonce, f);
+    fail += check_hex("sealed key: 100 file bytes (spec vector)", f, SKEY_LEN, VAULT_KEY_HEX);
+    ok = hex2bin(VAULT_KEY_HEX, g, SKEY_LEN) == SKEY_LEN && skey_open(g, pass, pn, back) == VE_OK &&
+         !memcmp(back, psk, KEY_LEN);
+    fail += check("sealed key: the spec file opens, key 00..1f recovered", ok);
+    memset(back, 0xEE, sizeof back);
+    ok = skey_open(g, (const uint8_t *)"correct horse batterz", pn, back) == VE_PASS &&
+         skey_open(g, pass, pn - 1, back) == VE_PASS && back[0] == 0xEE && back[31] == 0xEE;
+    fail += check("sealed key: wrong passphrase rejected, nothing revealed", ok);
+    ok = true;
+    for (size_t i = 8; i < SKEY_LEN; i++) {             /* each byte of salt, nonce, ciphertext and tag */
+        g[i] ^= (uint8_t)(1u << (i % 8));
+        if (skey_open(g, pass, pn, back) != VE_PASS) ok = false;
+        g[i] ^= (uint8_t)(1u << (i % 8));
+    }
+    put_be32(g + 4, 1001);
+    ok = ok && skey_open(g, pass, pn, back) == VE_PASS;
+    put_be32(g + 4, VAULT_ITER_MIN - 1);
+    ok = ok && skey_open(g, pass, pn, back) == VE_ITER;
+    put_be32(g + 4, VAULT_ITER_MAX + 1);
+    ok = ok && skey_open(g, pass, pn, back) == VE_ITER;
+    put_be32(g + 4, 1000);
+    g[3] = '2';
+    ok = ok && skey_open(g, pass, pn, back) == VE_FORMAT && back[0] == 0xEE;
+    fail += check("sealed key: damaged salt, nonce, key, tag, count, mark rejected", ok);
+
+    /* Vault identity and keys (spec 3.1) */
+    for (unsigned i = 0; i < VSALT_LEN; i++) salt[i] = (uint8_t)(0x50 + i);
+    vault_id_make(pass, pn, 1000, salt, id, &v);
+    fail += check_hex("vault.id: 56 file bytes (spec vector)", id, VID_LEN, VAULT_ID_HEX);
+    ok = vault_id_open(id, VID_LEN, pass, pn, &v2) == VE_OK && v2.open && v2.iter == 1000 &&
+         !memcmp(v.lenc, v2.lenc, KEY_LEN) && !memcmp(v.lmac, v2.lmac, KEY_LEN) &&
+         !memcmp(v.fenc, v2.fenc, KEY_LEN) && !memcmp(v.fmac, v2.fmac, KEY_LEN) &&
+         !memcmp(v.henc, v2.henc, KEY_LEN) && !memcmp(v.hmac, v2.hmac, KEY_LEN) &&
+         memcmp(v.lenc, v.lmac, KEY_LEN) != 0 && memcmp(v.lenc, v.fenc, KEY_LEN) != 0 &&
+         memcmp(v.fenc, v.henc, KEY_LEN) != 0 && memcmp(v.fmac, v.hmac, KEY_LEN) != 0;
+    fail += check("vault.id: opens with the passphrase, six distinct sub-keys", ok);
+    ok = vault_id_open(id, VID_LEN, (const uint8_t *)"another passphrase", 18, &v2) == VE_PASS && !v2.open &&
+         vault_id_open(id, VID_LEN - 1, pass, pn, &v2) == VE_FORMAT && vault_id_open(id, 0, pass, pn, &v2) == VE_FORMAT;
+    memcpy(id2, id, VID_LEN);
+    id2[12] ^= 0x04;                                    /* salt */
+    ok = ok && vault_id_open(id2, VID_LEN, pass, pn, &v2) == VE_PASS;
+    id2[12] ^= 0x04;
+    id2[40] ^= 0x80;                                    /* check */
+    ok = ok && vault_id_open(id2, VID_LEN, pass, pn, &v2) == VE_PASS;
+    id2[40] ^= 0x80;
+    put_be32(id2 + 4, VAULT_ITER_MAX + 1);
+    ok = ok && vault_id_open(id2, VID_LEN, pass, pn, &v2) == VE_ITER;
+    put_be32(id2 + 4, 1000);
+    id2[0] = 't';
+    ok = ok && vault_id_open(id2, VID_LEN, pass, pn, &v2) == VE_FORMAT && !v2.open;
+    fail += check("vault.id: wrong passphrase, damage, size, count, mark rejected", ok);
+    vault_id_make((const uint8_t *)"another passphrase", 18, 1000, salt, id2, &v2);     /* another vault */
+
+    /* Record file of a log (spec 3.3) */
+    for (unsigned i = 0; i < NONCE_LEN; i++) nonce[i] = (uint8_t)(0x10 + i);
+    len = vlog_seal(&v, "inbox.log", nonce, (const uint8_t *)VAULT_LINE, strlen(VAULT_LINE), rec);
+    fail += check_hex("log record: bytes (spec vector, inbox.log)", rec, len, VAULT_REC_HEX);
+    ok = len == VLOG_OVERHEAD + 63 && vlog_open(&v, "inbox.log", rec, len, line, &plen, &used) == VR_OK &&
+         plen == 63 && used == len && !memcmp(line, VAULT_LINE, 63);
+    ok = ok && vlog_open(&v, "sent.log", rec, len, line, &plen, &used) == VR_INVALID &&
+         vlog_open(&v2, "inbox.log", rec, len, line, &plen, &used) == VR_INVALID;
+    fail += check("log record: round trip; other log name, other vault: tag", ok);
+    ok = vlog_open(&v, "inbox.log", rec, len - 1, line, &plen, &used) == VR_TRUNCATED &&
+         vlog_open(&v, "inbox.log", rec, 13, line, &plen, &used) == VR_TRUNCATED &&
+         vlog_open(&v, "inbox.log", rec, 1, line, &plen, &used) == VR_TRUNCATED &&
+         vlog_open(&v, "inbox.log", rec, 0, line, &plen, &used) == VR_END;
+    for (size_t i = 0; i < len; i++) {                  /* any flipped bit: length, nonce, text or tag */
+        rec[i] ^= (uint8_t)(1u << (i % 8));
+        if (vlog_open(&v, "inbox.log", rec, sizeof rec, line, &plen, &used) == VR_OK) ok = false;
+        rec[i] ^= (uint8_t)(1u << (i % 8));
+    }
+    put_be16(rec, VLOG_MAX + 1);
+    ok = ok && vlog_open(&v, "inbox.log", rec, sizeof rec, line, &plen, &used) == VR_INVALID;
+    fail += check("log record: truncated, damaged, oversized rejected", ok);
+    for (size_t i = 0; i < VLOG_MAX; i++) line[i] = (uint8_t)('a' + i % 23);
+    len = vlog_seal(&v, "chat.log", nonce, line, VLOG_MAX, rec);
+    memset(line, 0, sizeof line);
+    ok = len == VLOG_OVERHEAD + VLOG_MAX && vlog_open(&v, "chat.log", rec, len, line, &plen, &used) == VR_OK &&
+         plen == VLOG_MAX && line[0] == 'a' && line[VLOG_MAX - 1] == (uint8_t)('a' + (VLOG_MAX - 1) % 23) &&
+         vlog_seal(&v, "chat.log", nonce, line, VLOG_MAX + 1, rec) == 0;
+    len = vlog_seal(&v, "chat.log", nonce, line, 0, rec);
+    ok = ok && len == VLOG_OVERHEAD && vlog_open(&v, "chat.log", rec, len, line, &plen, &used) == VR_OK && plen == 0;
+    fail += check("log record: empty line, 8192-byte line; longer refused", ok);
+
+    /* Sealed file (spec 3.4) */
+    len = vfile_seal_nonce(&v, nonce, (const uint8_t *)"TransatBBS", 10, piece);
+    fail += check_hex("sealed file: reference bytes (nonce 10..1b)", piece, len, VAULT_FILE_HEX);
+    for (size_t i = 0; i < VT_FILE; i++) big[i] = (uint8_t)test_rng(&rng);
+    len = vfile_seal_nonce(&v, nonce, big, VT_FILE, sealed);
+    ok = len == VT_FILE + VFILE_OVERHEAD && !memcmp(sealed, "TBF1", 4) && !memcmp(sealed + 4, nonce, NONCE_LEN);
+    chacha20_xor(v.fenc, 1, nonce, big, piece, VT_FILE);                /* one stream, block counter from 1 */
+    ok = ok && !memcmp(piece, sealed + VFILE_HDR, VT_FILE);
+    memset(piece, 0, sizeof piece);
+    vfile_header(nonce, piece);
+    for (size_t b = (VT_FILE + FILE_BLOCK - 1) / FILE_BLOCK; b-- > 0;) {    /* file blocks, last one first */
+        size_t off = b * FILE_BLOCK, bl = VT_FILE - off < FILE_BLOCK ? VT_FILE - off : FILE_BLOCK;
+        vfile_xor(&v, nonce, off, big + off, piece + VFILE_HDR + off, bl);
+    }
+    ok = ok && !memcmp(piece, sealed, VFILE_HDR + VT_FILE);
+    memset(piece + VFILE_HDR, 0, VT_FILE);
+    for (size_t off = 0, step = 1; off < VT_FILE; off += step, step = step * 3 + 1) {  /* odd offsets and sizes */
+        size_t bl = VT_FILE - off < step ? VT_FILE - off : step;
+        vfile_xor(&v, nonce, off, big + off, piece + VFILE_HDR + off, bl);
+    }
+    ok = ok && !memcmp(piece, sealed, VFILE_HDR + VT_FILE);
+    fail += check("sealed file: blocks written at any offset, in any order", ok);
+    memcpy(piece, sealed, len);
+    ok = vfile_open(&v, piece, len, &plen) && plen == VT_FILE && !memcmp(piece + VFILE_HDR, big, VT_FILE);
+    len = vfile_seal_nonce(&v, nonce, big, 0, piece);
+    ok = ok && len == VFILE_OVERHEAD && vfile_open(&v, piece, len, &plen) && plen == 0;
+    fail += check("sealed file: tag checked, content recovered; empty file", ok);
+    len = VT_FILE + VFILE_OVERHEAD;
+    ok = true;
+    {
+        const size_t at[] = { 0, 5, VFILE_HDR, 1000, len - MAC_LEN - 1, len - MAC_LEN, len - 1 };
+        for (size_t i = 0; i < sizeof at / sizeof at[0]; i++) {         /* mark, nonce, content, tag */
+            memcpy(piece, sealed, len);
+            piece[at[i]] ^= 0x20;
+            if (vfile_open(&v, piece, len, &plen)) ok = false;
+        }
+    }
+    memcpy(piece, sealed, len);
+    ok = ok && !vfile_open(&v, piece, len - 1, &plen) && !vfile_open(&v, piece, len - MAC_LEN, &plen) &&
+         !vfile_open(&v, piece, VFILE_OVERHEAD - 1, &plen) && !vfile_open(&v, piece, 0, &plen) &&
+         !vfile_open(&v2, piece, len, &plen) && !memcmp(piece, sealed, len);
+    fail += check("sealed file: damage, cut, no tag (.part), other vault rejected", ok);
+
+    /* Relay hand-off (spec section 4, TRANSAT-NET 4.2) */
+    memset(&nd, 0, sizeof nd);
+    memset(&to, 0, sizeof to);
+    nd.vault = v;
+    to.sealed = true;
+    memcpy(to.henc, v.henc, KEY_LEN);
+    memcpy(to.hmac, v.hmac, KEY_LEN);
+    hl = route_put(pl, 6, "eu", "na");
+    memcpy(pl + hl, "HELLO", 5);
+    len = hof_seal(v.henc, v.hmac, nonce, T_MAIL, pl, hl + 5, e);
+    fail += check_hex("sealed hand-off: reference bytes (eu to na, HELLO)", e, len, VAULT_HOF_HEX);
+    len = handoff_write(&to, T_MAIL, pl, hl + 5, e);
+    ok = len == hl + 5 + HOF_SEALED_MIN && !memcmp(e, "TBH1\x01", 5) &&
+         handoff_read(&nd, e, len, &type, plain, &plen) == HO_OK && type == T_MAIL && plen == hl + 5 &&
+         !memcmp(plain, pl, plen);
+    for (size_t i = 0; i + 5 <= len; i++)
+        if (!memcmp(e + i, "HELLO", 5)) ok = false;
+    hmac_sha256(v.hmac, KEY_LEN, e, len - MAC_LEN, out);                /* the tag, with the target's key */
+    chacha20_xor(v.henc, 1, e + 5, e + 5 + NONCE_LEN, back, 1);
+    ok = ok && !memcmp(out, e + len - MAC_LEN, MAC_LEN) && back[0] == T_MAIL;
+    fail += check("sealed hand-off: keys of the target vault, round trip", ok);
+    ok = handoff_read(NULL, e, len, &type, plain, &plen) == HO_SEALED;  /* a clear station */
+    nd.vault = v2;
+    ok = ok && handoff_read(&nd, e, len, &type, plain, &plen) == HO_TAG;        /* another passphrase */
+    nd.vault = v;
+    e[len / 2] ^= 0x01;
+    ok = ok && handoff_read(&nd, e, len, &type, plain, &plen) == HO_TAG;
+    e[len / 2] ^= 0x01;
+    ok = ok && handoff_read(&nd, e, len - 1, &type, plain, &plen) == HO_TAG &&
+         handoff_read(&nd, e, HOF_SEALED_MIN - 1, &type, plain, &plen) == HO_FORMAT;
+    len = hof_seal(v.henc, v.hmac, nonce, T_ACK, pl, hl + 5, e);        /* a type that is never handed over */
+    ok = ok && handoff_read(&nd, e, len, &type, plain, &plen) == HO_FORMAT;
+    len = handoff_write(NULL, T_MAIL, pl, hl + 5, e);                   /* clear entry in the outbox of a vault */
+    ok = ok && handoff_read(&nd, e, len, &type, plain, &plen) == HO_CLEAR &&
+         handoff_read(NULL, e, len, &type, plain, &plen) == HO_OK;
+    memset(plain, 'x', MAX_RAW);
+    len = hof_seal(v.henc, v.hmac, nonce, T_FILE_BLOCK, plain, MAX_RAW, e);
+    ok = ok && len == MAX_RAW + HOF_SEALED_MIN && len <= HOF_MAX &&
+         handoff_read(&nd, e, len, &type, plain, &plen) == HO_OK && plen == MAX_RAW && type == T_FILE_BLOCK;
+    fail += check("sealed hand-off: damage, other passphrase, clear entry refused", ok);
+
+    secure_zero(&nd.vault, sizeof nd.vault);
+    secure_zero(&v, sizeof v);
+    secure_zero(&v2, sizeof v2);
+    secure_zero(&to, sizeof to);
+    secure_zero(psk, sizeof psk);
+    secure_zero(back, sizeof back);
+    return fail;
+}
+
+/* ====================================================================
+ * 22. TRANSAT-WEB (docs/TRANSAT-WEB.md): light pages over the slow link
+ *     and the local web gateway.
+ *     A page is 1 to 4096 bytes of text in a line-based markup. It is
+ *     asked for with a web-get frame (type 10) and travels as web-page
+ *     frames (type 11): parts of 512 bytes, each with the CRC-16 of the
+ *     whole page. Published pages: data_ID/www/NAME.gmi. Received pages:
+ *     data_ID/web/STATION/NAME.gmi (sealed files in a vault).
+ *     --web PORT: a small HTTP/1.1 server on 127.0.0.1, inside the poll
+ *     loop of the station, for a browser on the same machine.
+ * ==================================================================== */
+
+#define WEB_PATH_MAX 104u           /* "data_ID/web/STATION/NAME.gmi.tbv" and room */
+#define WEB_LIST_MAX 200u           /* pages listed by the console and by the gateway */
+#define WEB_OUT_MAX  (512u * 1024u) /* largest response of the gateway */
+#define WEB_LINE_MAX 1400u          /* bytes of a log entry shown by the gateway */
+#define WEB_MSGS     20u            /* received messages shown by the gateway */
+#define WEB_SENT     5u             /* sent entries shown by the gateway */
+#define WEB_TAIL     (256u * 1024u) /* a clear log is read from this far before its end */
+
+/* --- Pages (spec section 1): names, markup --- */
+
+static bool page_name_valid(const char *s, size_t len)
+{
+    if (len < 1 || len > WEB_NAME_MAX) return false;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
+    }
+    return true;
+}
+
+/* Bytes of the well-formed UTF-8 sequence at s (1 to 4), 0 when there is none */
+static size_t utf8_seq(const uint8_t *s, size_t left)
+{
+    uint8_t c = s[0];
+    if (c < 0x80) return 1;
+    size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+    if (c < 0xC2 || c > 0xF4 || left < need) return 0;
+    for (size_t i = 1; i < need; i++)
+        if ((s[i] & 0xC0) != 0x80) return 0;
+    if ((c == 0xE0 && s[1] < 0xA0) || (c == 0xED && s[1] > 0x9F)) return 0;     /* overlong, surrogate */
+    if ((c == 0xF0 && s[1] < 0x90) || (c == 0xF4 && s[1] > 0x8F)) return 0;     /* overlong, above U+10FFFF */
+    return need;
+}
+
+/* A page is 1 to 4096 bytes of UTF-8 text. Returns NULL, or why the text is refused. */
+static const char *page_text_check(const uint8_t *t, size_t len)
+{
+    if (len < 1) return "the page is empty";
+    if (len > WEB_PAGE_MAX) return "the page is longer than 4096 bytes";
+    for (size_t i = 0; i < len;) {
+        size_t k = t[i] ? utf8_seq(t + i, len - i) : 0;
+        if (!k) return "the page is not UTF-8 text";
+        i += k;
+    }
+    return NULL;
+}
+
+enum { GL_TEXT = 0, GL_BLANK, GL_H1, GL_H2, GL_H3, GL_ITEM, GL_QUOTE, GL_LINK, GL_PRE_ON, GL_PRE_OFF, GL_PRE };
+
+typedef struct {                    /* one line of the markup (spec 1.1) */
+    int            kind;
+    const uint8_t *text;            /* heading, item, quotation, paragraph, preformatted line, label of a link */
+    size_t         len;
+    const uint8_t *target;          /* GL_LINK */
+    size_t         tlen;
+} gline_t;
+
+typedef struct {
+    const uint8_t *p;
+    size_t         left;
+    bool           pre;             /* inside a preformatted block */
+} gparse_t;
+
+static bool gmi_blank(uint8_t c) { return c == ' ' || c == '\t'; }
+
+/* Next line of a page; false at the end. A line ends with LF or CR LF. */
+static bool gmi_next(gparse_t *g, gline_t *l)
+{
+    if (g->left == 0) return false;
+    const uint8_t *s = g->p, *nl = memchr(s, '\n', g->left);
+    size_t len = nl ? (size_t)(nl - s) : g->left, skip = 0;
+    g->p += len + (nl ? 1u : 0u);
+    g->left -= len + (nl ? 1u : 0u);
+    if (len > 0 && s[len - 1] == '\r') len--;
+    memset(l, 0, sizeof *l);
+    l->text = s;
+    if (len >= 3 && !memcmp(s, "```", 3)) {
+        l->kind = g->pre ? GL_PRE_OFF : GL_PRE_ON;
+        g->pre = !g->pre;
+        return true;
+    }
+    l->len = len;
+    if (g->pre) {
+        l->kind = GL_PRE;
+        return true;
+    }
+    if (len == 0) {
+        l->kind = GL_BLANK;
+        return true;
+    }
+    if (len >= 4 && !memcmp(s, "### ", 4)) {
+        l->kind = GL_H3;
+        skip = 4;
+    } else if (len >= 3 && !memcmp(s, "## ", 3)) {
+        l->kind = GL_H2;
+        skip = 3;
+    } else if (len >= 2 && !memcmp(s, "# ", 2)) {
+        l->kind = GL_H1;
+        skip = 2;
+    } else if (len >= 2 && !memcmp(s, "* ", 2)) {
+        l->kind = GL_ITEM;
+        skip = 2;
+    } else if (len >= 2 && !memcmp(s, "> ", 2)) {
+        l->kind = GL_QUOTE;
+        skip = 2;
+    } else if (len >= 2 && !memcmp(s, "=>", 2)) {       /* "=> TARGET LABEL", the label is optional */
+        size_t i = 2;
+        while (i < len && gmi_blank(s[i])) i++;
+        size_t t0 = i;
+        while (i < len && !gmi_blank(s[i])) i++;
+        if (i > t0) {
+            l->kind = GL_LINK;
+            l->target = s + t0;
+            l->tlen = i - t0;
+            while (i < len && gmi_blank(s[i])) i++;
+            skip = i;
+        }
+    }
+    l->text = s + skip;
+    l->len = len - skip;
+    return true;
+}
+
+enum { GT_OTHER = 0, GT_PAGE, GT_REMOTE };
+
+/* Target of a link: NAME (a page of the same station), @STATION/NAME (a
+ * page of another station), anything else (shown as text, never fetched) */
+static int gmi_target(const uint8_t *t, size_t tl, char station[ID_MAX + 1], char name[WEB_NAME_MAX + 1])
+{
+    const char *s = (const char *)t;
+    station[0] = name[0] = '\0';
+    if (page_name_valid(s, tl)) {
+        memcpy(name, s, tl);
+        name[tl] = '\0';
+        return GT_PAGE;
+    }
+    const char *slash = tl >= 4 && s[0] == '@' ? memchr(s + 1, '/', tl - 1) : NULL;
+    if (!slash) return GT_OTHER;
+    size_t sl = (size_t)(slash - s) - 1, nl = tl - sl - 2;
+    if (!id_valid(s + 1, sl) || !page_name_valid(slash + 1, nl)) return GT_OTHER;
+    memcpy(station, s + 1, sl);
+    station[sl] = '\0';
+    memcpy(name, slash + 1, nl);
+    name[nl] = '\0';
+    return GT_REMOTE;
+}
+
+typedef struct {                    /* bounded text, always terminated; what does not fit is dropped */
+    char  *p;
+    size_t len, cap;
+} sbuf_t;
+
+static void sb_put(sbuf_t *b, const char *s, size_t n)
+{
+    size_t room = b->cap - 1 - b->len;
+    if (n > room) n = room;
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = '\0';
+}
+
+static void sb_str(sbuf_t *b, const char *s) { sb_put(b, s, strlen(s)); }
+
+/* Text for the console: a tab becomes a space, other control characters '?' */
+static void sb_clean(sbuf_t *b, const uint8_t *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i] == '\t' ? ' ' : (s[i] < 0x20 || s[i] == 0x7F) ? '?' : (char)s[i];
+        sb_put(b, &c, 1);
+    }
+}
+
+/* A page as console lines behind a margin of two spaces: headings of level
+ * 1 and 2 underlined, "*" items, ">" quotations, preformatted lines behind
+ * "|", links as "label -> target". out (cap >= 1) is terminated; returns its length. */
+static size_t gmi_console(const uint8_t *text, size_t len, char *out, size_t cap)
+{
+    gparse_t g = { text, len, false };
+    gline_t l;
+    sbuf_t b = { out, 0, cap };
+    out[0] = '\0';
+    while (gmi_next(&g, &l)) {
+        switch (l.kind) {
+        case GL_PRE_ON: case GL_PRE_OFF: continue;
+        case GL_BLANK: sb_str(&b, "\n");     continue;
+        case GL_ITEM:  sb_str(&b, "    * "); break;
+        case GL_QUOTE: sb_str(&b, "    > "); break;
+        case GL_PRE:   sb_str(&b, "  | ");   break;
+        default:       sb_str(&b, "  ");     break;
+        }
+        if (l.kind == GL_LINK) {
+            sb_clean(&b, l.text, l.len);
+            sb_str(&b, l.len ? " -> " : "-> ");
+            sb_clean(&b, l.target, l.tlen);
+        } else {
+            sb_clean(&b, l.text, l.len);
+        }
+        sb_str(&b, "\n");
+        if (l.kind == GL_H1 || l.kind == GL_H2) {       /* as wide as the heading, in characters */
+            sb_str(&b, "  ");
+            for (size_t i = 0; i < l.len; i++)
+                if ((l.text[i] & 0xC0) != 0x80) sb_str(&b, l.kind == GL_H1 ? "=" : "-");
+            sb_str(&b, "\n");
+        }
+    }
+    return b.len;
+}
+
+/* --- Page files: data_ID/www/NAME.gmi (published, always in clear) and
+ *     data_ID/web/STATION/NAME.gmi (received; NAME.gmi.tbv, a sealed file, in a vault) --- */
+
+typedef struct {
+    char     station[ID_MAX + 1];   /* "" = a published page */
+    char     name[WEB_NAME_MAX + 1];
+    uint32_t size;
+} pent_t;
+
+/* station NULL: a published page */
+static void page_path(const node_t *n, const char *station, const char *name, char out[WEB_PATH_MAX])
+{
+    if (!station) snprintf(out, WEB_PATH_MAX, "%s/www/%.24s.gmi", n->dir, name);
+    else snprintf(out, WEB_PATH_MAX, "%s/web/%.16s/%.24s.gmi%s", n->dir, station, name, n->vault.open ? ".tbv" : "");
+}
+
+static bool page_exists(const node_t *n, const char *station, const char *name)
+{
+    char path[WEB_PATH_MAX];
+    struct stat st;
+    page_path(n, station, name, path);
+    return lstat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+/* The text of a page into text (WEB_PAGE_MAX bytes). Returns its size; 0:
+ * no such page, or an empty or oversized file, or a sealed file that does
+ * not open. */
+static size_t page_load(const node_t *n, const char *station, const char *name, uint8_t *text)
+{
+    char path[WEB_PATH_MAX];
+    size_t len = 0, plen = 0;
+    bool sealed = station && n->vault.open;
+    page_path(n, station, name, path);
+    uint8_t *d = file_read_all(path, WEB_PAGE_MAX + (sealed ? VFILE_OVERHEAD : 0u), &len);
+    if (!d) return 0;
+    const uint8_t *src = d;
+    plen = len;
+    if (sealed) {
+        if (!vfile_open(&n->vault, d, len, &plen)) plen = 0;
+        src = d + VFILE_HDR;
+    }
+    if (plen > WEB_PAGE_MAX) plen = 0;
+    if (plen) memcpy(text, src, plen);
+    secure_zero(d, len);
+    free(d);
+    return plen;
+}
+
+/* A whole file written atomically, mode 0600: tmp, fsync, rename, then the
+ * directory. Returns 0, or -1 (errno). */
+static int file_put_atomic(const char *dir, const char *tmp, const char *path, const uint8_t *d, size_t len)
+{
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    bool ok = write_all_fd(fd, d, len) == 0 && fsync(fd) == 0;
+    if (close(fd) != 0) ok = false;
+    if (!ok || rename(tmp, path) != 0) {
+        int e = errno;
+        unlink(tmp);
+        errno = e;
+        return -1;
+    }
+    int dfd = open(dir, O_RDONLY);
+    if (dfd >= 0) {
+        fsync(dfd);
+        close(dfd);
+    }
+    return 0;
+}
+
+/* The pages of one directory: NAME.gmi, or NAME.gmi.tbv when sealed. The
+ * first cap entries go to out; *count and *bytes grow. */
+static void page_dir_list(const char *dpath, const char *station, bool sealed, pent_t *out, size_t cap,
+                          size_t *count, uint64_t *bytes)
+{
+    const char *ext = sealed ? ".gmi.tbv" : ".gmi";
+    size_t el = strlen(ext);
+    char path[WEB_PATH_MAX + 40], name[WEB_NAME_MAX + 1];
+    struct stat st;
+    DIR *d = opendir(dpath);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *nm = de->d_name;
+        size_t l = strlen(nm);
+        if (l <= el || strcmp(nm + l - el, ext) != 0 || !page_name_valid(nm, l - el)) continue;
+        memcpy(name, nm, l - el);
+        name[l - el] = '\0';
+        snprintf(path, sizeof path, "%.60s/%s%s", dpath, name, ext);
+        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        uint64_t sz = (uint64_t)st.st_size;
+        if (sealed) sz = sz > VFILE_OVERHEAD ? sz - VFILE_OVERHEAD : 0;
+        *bytes += sz;
+        if (*count < cap) {
+            pent_t *e = &out[*count];
+            snprintf(e->station, sizeof e->station, "%.16s", station);
+            memcpy(e->name, name, sizeof e->name);
+            e->size = sz > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)sz;
+        }
+        (*count)++;
+    }
+    closedir(d);
+}
+
+static int pent_cmp(const void *a, const void *b)
+{
+    const pent_t *x = a, *y = b;
+    int c = strcmp(x->station, y->station);
+    return c ? c : strcmp(x->name, y->name);
+}
+
+/* The published pages, or the received ones of every station. Up to cap
+ * entries are stored in out, sorted; returns how many pages there are and
+ * adds their sizes to *bytes. */
+static size_t page_list(const node_t *n, bool received, pent_t *out, size_t cap, uint64_t *bytes)
+{
+    char dpath[40], sub[64];
+    size_t count = 0;
+    *bytes = 0;
+    if (!received) {
+        snprintf(dpath, sizeof dpath, "%s/www", n->dir);
+        page_dir_list(dpath, "", false, out, cap, &count, bytes);
+    } else {
+        snprintf(dpath, sizeof dpath, "%s/web", n->dir);
+        DIR *d = opendir(dpath);
+        struct dirent *de;
+        while (d && (de = readdir(d)) != NULL) {
+            size_t l = strlen(de->d_name);
+            if (!id_valid(de->d_name, l)) continue;
+            snprintf(sub, sizeof sub, "%s/%.16s", dpath, de->d_name);
+            page_dir_list(sub, de->d_name, n->vault.open, out, cap, &count, bytes);
+        }
+        if (d) closedir(d);
+    }
+    if (out && count > 1) qsort(out, count < cap ? count : cap, sizeof *out, pent_cmp);
+    return count;
+}
+
+/* "page publish" and bbs.page_publish: data_ID/www/NAME.gmi, replaced atomically. Returns 0, or -1 with *why. */
+static int page_publish(node_t *n, const char *name, const uint8_t *text, size_t len, const char **why)
+{
+    char dir[40], path[WEB_PATH_MAX], tmp[WEB_PATH_MAX + 8];
+    *why = page_name_valid(name, strlen(name)) ? page_text_check(text, len) : "invalid page name: [a-z0-9_-]{1,24}";
+    if (*why) return -1;
+    snprintf(dir, sizeof dir, "%s/www", n->dir);
+    mkdir(dir, 0700);
+    page_path(n, NULL, name, path);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (file_put_atomic(dir, tmp, path, text, len) != 0) {
+        *why = strerror(errno);
+        return -1;
+    }
+    return 0;
+}
+
+enum { PS_OK = 0, PS_FULL, PS_ERROR };
+
+/* A received page, durably, in place of an older copy. The received pages
+ * of a station hold at most WEB_CACHE_MAX bytes in total (spec section 1). */
+static int page_store(node_t *n, const char *station, const char *name, const uint8_t *text, size_t len,
+                      char path[WEB_PATH_MAX])
+{
+    static uint8_t sealed[WEB_PAGE_MAX + VFILE_OVERHEAD];
+    char dir[64], tmp[WEB_PATH_MAX + 8];
+    struct stat st;
+    uint64_t total = 0, old = 0;
+    const uint8_t *d = text;
+    size_t dl = len;
+    page_path(n, station, name, path);
+    page_list(n, true, NULL, 0, &total);
+    if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+        old = (uint64_t)st.st_size;
+        if (n->vault.open) old = old > VFILE_OVERHEAD ? old - VFILE_OVERHEAD : 0;
+    }
+    if (total - (old < total ? old : total) + len > WEB_CACHE_MAX) return PS_FULL;
+    snprintf(dir, sizeof dir, "%s/web", n->dir);
+    mkdir(dir, 0700);
+    snprintf(dir, sizeof dir, "%s/web/%.16s", n->dir, station);
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) return PS_ERROR;
+    if (n->vault.open) {
+        dl = vfile_seal(&n->vault, text, len, sealed);
+        d = sealed;
+    }
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    return file_put_atomic(dir, tmp, path, d, dl) == 0 ? PS_OK : PS_ERROR;
+}
+
+/* --- web-page plaintext (spec section 2):
+ *     status | part | parts | CRC-16 of the whole page (BE) | nlen | NAME | DATA --- */
+
+typedef struct {
+    uint8_t        status, part, parts;
+    uint16_t       crc;
+    char           name[WEB_NAME_MAX + 1];
+    const uint8_t *data;
+    size_t         dlen;
+} wpart_t;
+
+/* Builds a part into out (WEB_PART_LEN bytes). Returns its length, 0 when a field is invalid. */
+static size_t wpart_put(uint8_t *out, unsigned status, unsigned part, unsigned parts, uint16_t crc,
+                        const char *name, const uint8_t *data, size_t dlen)
+{
+    size_t nl = strlen(name);
+    if (!page_name_valid(name, nl) || status > 2 || parts < 1 || parts > WEB_PARTS_MAX || part >= parts) return 0;
+    if (status ? dlen != 0 : dlen < 1 || dlen > WEB_PART || (part + 1 < parts && dlen != WEB_PART)) return 0;
+    out[0] = (uint8_t)status;
+    out[1] = (uint8_t)part;
+    out[2] = (uint8_t)parts;
+    put_be16(out + 3, crc);
+    out[5] = (uint8_t)nl;
+    memcpy(out + 6, name, nl);
+    if (dlen) memcpy(out + 6 + nl, data, dlen);
+    return 6 + nl + dlen;
+}
+
+/* Returns 0, or -1 when the plaintext is malformed (spec section 2) */
+static int wpart_parse(const uint8_t *p, size_t len, wpart_t *w)
+{
+    memset(w, 0, sizeof *w);
+    if (len < 6) return -1;
+    size_t nl = p[5];
+    if (len < 6 + nl || !page_name_valid((const char *)p + 6, nl)) return -1;
+    w->status = p[0];
+    w->part = p[1];
+    w->parts = p[2];
+    w->crc = get_be16(p + 3);
+    w->dlen = len - 6 - nl;
+    w->data = p + 6 + nl;
+    if (w->status > 2 || w->parts < 1 || w->parts > WEB_PARTS_MAX || w->part >= w->parts) return -1;
+    if (w->status ? w->dlen != 0
+                  : w->dlen < 1 || w->dlen > WEB_PART || (w->part + 1u < w->parts && w->dlen != WEB_PART)) return -1;
+    memcpy(w->name, p + 6, nl);
+    return 0;
+}
+
+/* --tg-encode web-get NAME | web-page NAME TEXT...: the plaintext into out
+ * (WEB_PART_LEN bytes); the page text is one part, status 0. Returns its length, 0 when invalid. */
+static size_t tg_web_body(uint8_t type, const char *text, uint8_t *out)
+{
+    char name[WEB_NAME_MAX + 1];
+    size_t nl = strcspn(text, " ");
+    if (!page_name_valid(text, nl)) return 0;
+    memcpy(name, text, nl);
+    name[nl] = '\0';
+    const char *body = text + nl;
+    while (*body == ' ') body++;
+    size_t bl = strlen(body);
+    if (type == T_WEB_GET) {
+        if (bl) return 0;
+        memcpy(out, name, nl);
+        return nl;
+    }
+    return wpart_put(out, 0, 0, 1, crc16_ccitt((const uint8_t *)body, bl), name, (const uint8_t *)body, bl);
+}
+
+/* --- Assembler (spec section 4): up to 4 pages at a time, each identified
+ *     by its source station and its name; memory only --- */
+
+enum { WA_MORE = 0, WA_DONE, WA_CRC, WA_STATUS };
+
+static void wasm_drop(wasm_t *a)
+{
+    secure_zero(a, sizeof *a);
+}
+
+/* One well-formed part from station. WA_DONE: the page is whole and its
+ * CRC-16 is right, it is in page (WEB_PAGE_MAX bytes) with *plen bytes.
+ * WA_CRC: every part came and the CRC is wrong. WA_STATUS: a part with
+ * status 1 or 2, the assembly of that page is discarded. dropped (42 bytes)
+ * names the assembly that made room for a fifth page, else it is "". */
+static int wasm_feed(wasm_t *tab, unsigned long *clock, const char *station, const wpart_t *w, uint8_t *page,
+                     size_t *plen, char *dropped)
+{
+    wasm_t *a = NULL;
+    *plen = 0;
+    dropped[0] = '\0';
+    for (unsigned i = 0; i < WEB_ASM_MAX; i++)
+        if (tab[i].used && !strcmp(tab[i].station, station) && !strcmp(tab[i].name, w->name)) a = &tab[i];
+    if (w->status != 0) {
+        if (a) wasm_drop(a);
+        return WA_STATUS;
+    }
+    if (a && (a->crc != w->crc || a->parts != w->parts)) wasm_drop(a);      /* another version: start again */
+    if (!a) {
+        a = &tab[0];
+        for (unsigned i = 0; i < WEB_ASM_MAX; i++) {
+            if (!tab[i].used) {
+                a = &tab[i];
+                break;
+            }
+            if (tab[i].stamp < a->stamp) a = &tab[i];
+        }
+        if (a->used) snprintf(dropped, ID_MAX + WEB_NAME_MAX + 2, "%s/%s", a->station, a->name);
+        wasm_drop(a);
+    }
+    if (!a->used) {
+        a->used = true;
+        snprintf(a->station, sizeof a->station, "%.16s", station);
+        memcpy(a->name, w->name, sizeof a->name);
+        a->crc = w->crc;
+        a->parts = w->parts;
+    }
+    a->stamp = ++*clock;
+    memcpy(a->data + (size_t)w->part * WEB_PART, w->data, w->dlen);
+    a->got |= (uint8_t)(1u << w->part);
+    if (w->part + 1u == w->parts) a->last_len = (uint16_t)w->dlen;
+    if (a->got != (uint8_t)((1u << a->parts) - 1u)) return WA_MORE;
+    size_t total = (size_t)(a->parts - 1u) * WEB_PART + a->last_len;
+    int rc = crc16_ccitt(a->data, total) == a->crc ? WA_DONE : WA_CRC;
+    if (rc == WA_DONE) {
+        memcpy(page, a->data, total);
+        *plen = total;
+    }
+    wasm_drop(a);
+    return rc;
+}
+
+/* --- Asking, answering, pushing (spec section 3) --- */
+
+/* The name a station has here when its pages are not routed: --peer, or "peer" */
+static const char *page_line_station(const node_t *n)
+{
+    return n->peer[0] ? n->peer : "peer";
+}
+
+/* Queues a web-get for the page name of station (NULL: not routed, the
+ * station at the other end of the line answers). Returns the item, or NULL
+ * with *why. */
+static spool_item_t *page_ask(node_t *n, const char *station, const char *name, const char **why)
+{
+    uint8_t pl[ROUTE_HDR_MAX + WEB_NAME_MAX];
+    char to[32] = "";
+    size_t nl = strlen(name), hl = 0;
+    *why = NULL;
+    if (!page_name_valid(name, nl)) *why = "invalid page name: [a-z0-9_-]{1,24}";
+    else if (station && route_all(station)) *why = "a page is asked from one station: * is refused";
+    else if (station && !strcmp(station, n->id)) *why = "the station asked is this station";
+    else if (station && !(hl = route_put(pl, n->ttl, n->id, station))) *why = "invalid station name";
+    if (*why) return NULL;
+    memcpy(pl + hl, name, nl);
+    spool_item_t *it = spool_add(n, T_WEB_GET, station ? FLAG_ROUTED : 0, pl, hl + nl);
+    if (!it) {
+        *why = "spool full, or the frame could not be stored";
+        return NULL;
+    }
+    if (station) snprintf(to, sizeof to, " to=%s", station);
+    con("[page] %s/%s asked: web-get seq=%08" PRIx32 " p%u queued%s%s, frame %u B", station ? station :
+        page_line_station(n), name, it->seq, it->prio, station ? " for " : "", station ? station : "", it->len);
+    log_line(n, "sent.log", "web-get seq=%08" PRIx32 "%s %s", it->seq, to, name);
+    if (n->morse || n->mode == MODE_PAPER) morse_queued(n, it);
+    return it;
+}
+
+/* True while a web-page frame of this station for the page name and the
+ * station dest (NULL: the other end of the line) is still in the spool.
+ * The spool holds ciphertext: the frames are opened with the sending keys. */
+static bool page_in_spool(const node_t *n, const char *name, const char *dest)
+{
+    uint8_t plain[MAX_RAW];
+    bool found = false;
+    for (const spool_item_t *it = n->spool; it && !found; it = it->next) {
+        frame_hdr_t h;
+        route_t rt;
+        wpart_t w;
+        size_t hl = 0;
+        if (it->type != T_WEB_PAGE || frame_header_parse(it->frame, &h) != 0) continue;
+        if (((h.flags & FLAG_ROUTED) != 0) != (dest != NULL) || frame_open(&n->ktx, it->frame, &h, plain) != 0) continue;
+        if (dest) {
+            if (route_parse(plain, h.rawlen, &rt) != 0 || strcmp(rt.dest, dest) != 0 || strcmp(rt.origin, n->id) != 0)
+                continue;
+            hl = rt.hlen;
+        }
+        found = wpart_parse(plain + hl, h.rawlen - hl, &w) == 0 && !strcmp(w.name, name);
+    }
+    secure_zero(plain, sizeof plain);
+    return found;
+}
+
+/* Queues a page as web-page frames: its parts (status 0), or one frame
+ * without data (status 1 or 2). dest NULL: not routed. office: an answer to
+ * a request a sibling process handed over goes back through the relay
+ * office when the forwarding table has an entry for dest. All or nothing in
+ * the spool. Returns the number of frames, 0 when nothing could be queued. */
+static unsigned page_queue(node_t *n, const char *dest, bool office, unsigned status, const char *name,
+                           const uint8_t *text, size_t len)
+{
+    uint8_t pl[ROUTE_HDR_MAX + WEB_PART_LEN];
+    unsigned parts = status ? 1u : (unsigned)((len + WEB_PART - 1u) / WEB_PART), sel[FWD_MAX], ns = 0, done = 0;
+    uint16_t crc = status ? 0 : crc16_ccitt(text, len);
+    size_t hl = dest ? route_put(pl, n->ttl, n->id, dest) : 0, letters = 0;
+    bool est = n->morse || n->mode == MODE_PAPER;
+    double air = 0;
+    if ((dest && !hl) || parts < 1 || parts > WEB_PARTS_MAX) return 0;
+    if (office && dest) ns = fwd_select(n->fwd, n->nfwd, dest, sel);
+    if (!ns && (!spool_room(n, parts, (size_t)parts * (FRAME_OVERHEAD + hl + 6u + WEB_NAME_MAX) + len) ||
+                !spool_window(n, parts)))
+        return 0;
+    for (unsigned i = 0; i < parts; i++) {
+        size_t off = (size_t)i * WEB_PART, dl = status ? 0 : len - off < WEB_PART ? len - off : WEB_PART;
+        size_t bl = wpart_put(pl + hl, status, i, parts, crc, name, status ? NULL : text + off, dl);
+        bool ok = bl != 0;
+        for (unsigned k = 0; k < ns && ok; k++)
+            ok = handoff_store(n, &n->fwd[sel[k]], T_WEB_PAGE, pl, hl + bl) == 0;
+        if (ok && !ns) {
+            spool_item_t *it = spool_add(n, T_WEB_PAGE, dest ? FLAG_ROUTED : 0, pl, hl + bl);
+            ok = it != NULL;
+            if (ok && est) air += morse_item_air(n, it, &letters);
+        }
+        if (!ok) break;
+        done++;
+    }
+    secure_zero(pl, sizeof pl);
+    if (done != parts) return 0;
+    if (est && !ns)
+        con("[morse] page %s: %u frame(s), %zu letters, about %.0f s at %u WPM", name, parts, letters, air, n->wpm);
+    return parts;
+}
+
+/* A web-get was delivered here: the page, or status 1 (no such page) or 2
+ * (invalid name), goes back to the origin of a routed request, not routed
+ * otherwise. p is the body of the frame: NAME. */
+static void web_get_in(node_t *n, uint32_t seq, const uint8_t *p, size_t len, const route_t *rt)
+{
+    static uint8_t text[WEB_PAGE_MAX];
+    char name[WEB_NAME_MAX + 1];
+    const char *dest = rt ? rt->origin : NULL, *from = rt ? rt->origin : page_line_station(n);
+    bool valid = page_name_valid((const char *)p, len), office = rt && rt->via[0];
+    size_t tl = 0, nl = len < WEB_NAME_MAX ? len : WEB_NAME_MAX;
+    unsigned q;
+    if (rt && route_all(rt->dest)) {
+        con("[page] seq=%08" PRIx32 " web-get from %s to every station: ignored (a page is asked from one station)",
+            seq, from);
+        return;
+    }
+    for (size_t i = 0; i < nl; i++) name[i] = page_name_valid((const char *)p + i, 1) ? (char)p[i] : '_';
+    if (nl == 0) name[nl++] = '_';                      /* the answer names a page: what cannot be a name is "_" */
+    name[nl] = '\0';
+    if (page_in_spool(n, name, dest)) {
+        con("[page] %s asked by %s again: ignored, parts of the earlier answer are still in the spool", name, from);
+        return;
+    }
+    if (!valid) {
+        n->st.w_dropped++;
+        q = page_queue(n, dest, office, 2, name, NULL, 0);
+        con("[page] seq=%08" PRIx32 " web-get from %s: invalid page name%s", seq, from,
+            q ? ", refusal queued (status 2)" : ", and no room in the spool: no answer");
+        return;
+    }
+    bool scripted = script_on_page_request(n, name, rt || n->peer[0] ? from : NULL, text, &tl);
+    if (!scripted) tl = page_load(n, NULL, name, text);
+    q = page_queue(n, dest, office, tl ? 0 : 1, name, text, tl);
+    if (!q)
+        con("[page] %s asked by %s: the answer cannot be queued (spool full): no answer, the operator asks again",
+            name, from);
+    else if (!tl)
+        con("[page] %s asked by %s: no such page here, answer queued (status 1)", name, from);
+    else
+        con("[page] %s asked by %s: %zu B%s, %u part(s) queued (p3)%s", name, from, tl,
+            scripted ? " from the script" : "", q, office ? " through the relay office" : "");
+    if (q && tl) n->st.w_served++;
+    secure_zero(text, sizeof text);
+}
+
+/* A web-page part was delivered here (spec section 4). The source station
+ * is the origin of a routed page, else the --peer name, or "peer". */
+static void web_page_in(node_t *n, uint32_t seq, const uint8_t *p, size_t len, const route_t *rt)
+{
+    static uint8_t page[WEB_PAGE_MAX];
+    const char *station = rt ? rt->origin : page_line_station(n);
+    char path[WEB_PATH_MAX], dropped[ID_MAX + WEB_NAME_MAX + 2];
+    wpart_t w;
+    size_t plen = 0;
+    if (wpart_parse(p, len, &w) != 0) {
+        n->st.rx_malformed++;
+        con("[page] seq=%08" PRIx32 ": malformed web-page from %s, dropped", seq, station);
+        return;
+    }
+    int rc = wasm_feed(n->wasm, &n->wasm_clock, station, &w, page, &plen, dropped);
+    if (dropped[0])
+        con("[page] %s: unfinished page dropped, four other pages are being received (ask again)", dropped);
+    if (rc == WA_STATUS) {
+        con("[page] %s/%s: %s", station, w.name, w.status == 1 ? "no such page at that station (status 1)" :
+            "refused by that station, invalid name (status 2)");
+    } else if (rc == WA_MORE) {
+        con("[page] %s/%s: part %u of %u received", station, w.name, w.part + 1u, w.parts);
+    } else if (rc == WA_CRC) {
+        n->st.w_dropped++;
+        con("[page] %s/%s: CRC-16 mismatch once the %u part(s) are together, page dropped (ask again)", station,
+            w.name, w.parts);
+    } else {
+        int ps = page_store(n, station, w.name, page, plen, path);
+        if (ps == PS_FULL) {
+            n->st.w_dropped++;
+            con("[page] %s/%s (%zu B) refused: the received pages would exceed %u B in %s/web (page remove "
+                "STATION/NAME makes room)", station, w.name, plen, WEB_CACHE_MAX, n->dir);
+        } else if (ps != PS_OK) {
+            n->st.w_dropped++;
+            con("[error] page %s: %s", path, strerror(errno));
+        } else {
+            n->st.w_pages++;
+            log_line(n, "web.log", "%s/%s %zu B crc=%04x", station, w.name, plen, w.crc);
+            con("[page] %s/%s received: %zu B, %u part(s), CRC ok -> %s (page show %s/%s)", station, w.name, plen,
+                w.parts, path, station, w.name);
+            script_on_page(n, station, w.name, page, plen);
+        }
+    }
+    secure_zero(page, sizeof page);
+}
+
+/* --- Console: page | page publish NAME FILE | page get [@STATION] [NAME] |
+ *     page send [@DEST] NAME | page show [STATION/]NAME | page remove [STATION/]NAME --- */
+
+static void page_cmd_list(const node_t *n)
+{
+    static pent_t list[WEB_LIST_MAX];
+    char ref[ID_MAX + WEB_NAME_MAX + 2];
+    for (int received = 0; received < 2; received++) {
+        uint64_t bytes = 0;
+        size_t count = page_list(n, received != 0, list, WEB_LIST_MAX, &bytes);
+        size_t shown = count < WEB_LIST_MAX ? count : WEB_LIST_MAX;
+        if (received)
+            con("[page] received, in %s/web: %zu page(s), %llu B of %u B", n->dir, count, (unsigned long long)bytes,
+                WEB_CACHE_MAX);
+        else
+            con("[page] published, in %s/www: %zu page(s), %llu B", n->dir, count, (unsigned long long)bytes);
+        prompt_hide();
+        for (size_t i = 0; i < shown; i++) {
+            snprintf(ref, sizeof ref, "%.16s%s%.24s", list[i].station, received ? "/" : "", list[i].name);
+            printf("  %-41s %5" PRIu32 " B\n", ref, list[i].size);
+        }
+        if (count > shown) printf("  ... and %zu more\n", count - shown);
+        prompt_draw();
+        fflush(stdout);
+    }
+}
+
+/* "[STATION/]NAME" -> station ("" = none given) and name; false when malformed */
+static bool page_ref_parse(const char *arg, char station[ID_MAX + 1], char name[WEB_NAME_MAX + 1])
+{
+    const char *slash = strchr(arg, '/'), *nm = slash ? slash + 1 : arg;
+    size_t sl = slash ? (size_t)(slash - arg) : 0, nl = strlen(nm);
+    station[0] = '\0';
+    if ((slash && !id_valid(arg, sl)) || !page_name_valid(nm, nl)) return false;
+    memcpy(station, arg, sl);
+    station[sl] = '\0';
+    memcpy(name, nm, nl + 1);
+    return true;
+}
+
+/* A page named without its station: the published one (*station = NULL),
+ * else the received one when a single station sent a page of that name
+ * (*station = buf). Returns false when there is none, or several. */
+static bool page_resolve(const node_t *n, const char *name, char buf[ID_MAX + 1], const char **station)
+{
+    static pent_t list[WEB_LIST_MAX];
+    uint64_t bytes = 0;
+    unsigned hits = 0;
+    *station = NULL;
+    if (page_exists(n, NULL, name)) return true;
+    size_t count = page_list(n, true, list, WEB_LIST_MAX, &bytes);
+    for (size_t i = 0; i < count && i < WEB_LIST_MAX; i++) {
+        if (strcmp(list[i].name, name) != 0) continue;
+        memcpy(buf, list[i].station, ID_MAX + 1);
+        hits++;
+    }
+    *station = buf;
+    return hits == 1;
+}
+
+static void page_cmd_publish(node_t *n, const char *arg)
+{
+    char name[WEB_NAME_MAX + 1];
+    const char *why = NULL, *file = arg + strcspn(arg, " ");
+    size_t nl = (size_t)(file - arg), len = 0;
+    while (*file == ' ') file++;
+    if (!nl || !*file) {
+        con("[console] usage: page publish <name> <file>   (name [a-z0-9_-]{1,24}, a text file of 1 to 4096 bytes)");
+        return;
+    }
+    if (!page_name_valid(arg, nl)) {
+        con("[page] invalid page name: [a-z0-9_-]{1,24}");
+        return;
+    }
+    memcpy(name, arg, nl);
+    name[nl] = '\0';
+    uint8_t *d = file_read_user(file, WEB_PAGE_MAX, &len);
+    if (!d) {
+        con("[page] %s: %s", file, errno == EFBIG ? "not a regular file of at most 4096 bytes" : strerror(errno));
+        return;
+    }
+    if (page_publish(n, name, d, len, &why) != 0) con("[page] %s: %s", file, why);
+    else con("[page] %s published: %zu B, %zu part(s) -> %s/www/%s.gmi", name, len, (len + WEB_PART - 1u) / WEB_PART,
+             n->dir, name);
+    free(d);
+}
+
+static void page_cmd_get(node_t *n, const char *arg)
+{
+    char db[ID_MAX + 1];
+    const char *station = NULL, *why = NULL;
+    if (arg[0] == '@') {
+        size_t l = strcspn(arg + 1, " ");
+        if (l == 1 && arg[1] == '*') {
+            con("[page] a page is asked from one station: @* is refused");
+            return;
+        }
+        if (!(l == 1 && arg[1] == '-')) {
+            if (!id_valid(arg + 1, l)) {
+                con("[console] invalid station: @ID ([A-Za-z0-9_-]{1,16}), or nothing for the other end of the line");
+                return;
+            }
+            memcpy(db, arg + 1, l);
+            db[l] = '\0';
+            station = db;
+        }
+        arg += 1 + l;
+        while (*arg == ' ') arg++;
+    }
+    if (!page_ask(n, station, *arg ? arg : "index", &why)) con("[page] %s", why);
+}
+
+static void page_cmd_send(node_t *n, const char *arg)
+{
+    static uint8_t text[WEB_PAGE_MAX];
+    char db[ID_MAX + 1], to[32] = "";
+    const char *err, *dest = route_dest(n, &arg, db, &err);
+    if (err) {
+        con("[console] %s", err);
+        return;
+    }
+    if (!page_name_valid(arg, strlen(arg))) {
+        con("[console] usage: page send [@DEST] <name>   (a published page; @* sends it to every station)");
+        return;
+    }
+    size_t len = page_load(n, NULL, arg, text);
+    if (!len) {
+        con("[page] %s: no such published page in %s/www (page publish %s FILE)", arg, n->dir, arg);
+        return;
+    }
+    unsigned q = page_queue(n, dest, false, 0, arg, text, len);
+    if (!q) {
+        con("[page] %s: cannot be queued (spool full, or an old frame is not acknowledged yet)", arg);
+    } else {
+        if (dest) snprintf(to, sizeof to, " to=%s", dest);
+        n->st.w_served++;
+        con("[page] %s: %zu B, %u part(s) queued (p3)%s%s", arg, len, q, dest ? " for " : "", dest ? dest : "");
+        log_line(n, "sent.log", "page %s %zu B crc=%04x%s", arg, len, crc16_ccitt(text, len), to);
+    }
+    secure_zero(text, sizeof text);
+}
+
+static void page_cmd_show(const node_t *n, const char *arg)
+{
+    static uint8_t text[WEB_PAGE_MAX];
+    static char out[3 * WEB_PAGE_MAX + 8 * WEB_PAGE_MAX];
+    char sb[ID_MAX + 1], name[WEB_NAME_MAX + 1], path[WEB_PATH_MAX];
+    const char *station = sb;
+    if (!page_ref_parse(arg, sb, name)) {
+        con("[console] usage: page show [<station>/]<name>   (page lists the pages)");
+        return;
+    }
+    if (!sb[0] && !page_resolve(n, name, sb, &station)) {
+        con("[page] %s: not published here, and received from no station or from several (page show STATION/NAME)",
+            name);
+        return;
+    }
+    size_t len = page_load(n, station, name, text);
+    page_path(n, station, name, path);
+    if (!len) {
+        con("[page] %s%s%s: no such page (%s)", station ? station : "", station ? "/" : "", name, path);
+        return;
+    }
+    gmi_console(text, len, out, sizeof out);
+    con("[page] %s%s%s: %zu B (%s)", station ? station : "", station ? "/" : "", name, len, path);
+    prompt_hide();
+    fputs(out, stdout);
+    prompt_draw();
+    fflush(stdout);
+    secure_zero(text, sizeof text);
+    secure_zero(out, sizeof out);
+}
+
+static void page_cmd_remove(const node_t *n, const char *arg)
+{
+    char sb[ID_MAX + 1], name[WEB_NAME_MAX + 1], path[WEB_PATH_MAX];
+    if (!page_ref_parse(arg, sb, name)) {
+        con("[console] usage: page remove [<station>/]<name>   (a published page, or a received one)");
+        return;
+    }
+    page_path(n, sb[0] ? sb : NULL, name, path);
+    if (unlink(path) != 0) con("[page] %s: %s", path, strerror(errno));
+    else con("[page] %s%s%s removed (%s)", sb, sb[0] ? "/" : "", name, path);
+}
+
+static void cmd_page(node_t *n, const char *arg)
+{
+    static const char *const SUB[] = { "list", "publish", "get", "send", "show", "remove" };
+    size_t wl = strcspn(arg, " "), k = 0;
+    const char *rest = arg + wl;
+    while (*rest == ' ') rest++;
+    while (wl && k < sizeof SUB / sizeof SUB[0] && (strlen(SUB[k]) != wl || memcmp(arg, SUB[k], wl) != 0)) k++;
+    switch (k) {
+    case 0: page_cmd_list(n);          break;
+    case 1: page_cmd_publish(n, rest); break;
+    case 2: page_cmd_get(n, rest);     break;
+    case 3: page_cmd_send(n, rest);    break;
+    case 4: page_cmd_show(n, rest);    break;
+    case 5: page_cmd_remove(n, rest);  break;
+    default:
+        con("[console] usage: page | page publish NAME FILE | page get [@STATION] [NAME] | page send [@DEST] NAME | "
+            "page show [STATION/]NAME | page remove [STATION/]NAME");
+        break;
+    }
+}
+
+/* --- Local web gateway (spec section 5): --web PORT, HTTP/1.1 on 127.0.0.1 only.
+ *     No JavaScript, no outside resource; every dynamic text is HTML-escaped. --- */
+
+typedef struct {                    /* growing text: a response of the gateway */
+    char  *p;
+    size_t len, cap;
+    bool   bad;                     /* out of memory, or larger than WEB_OUT_MAX */
+} wbuf_t;
+
+static void wb_put(wbuf_t *b, const char *s, size_t n)
+{
+    if (b->bad || n == 0) return;
+    if (n > WEB_OUT_MAX - b->len) {
+        b->bad = true;
+        return;
+    }
+    if (b->len + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap : 4096;
+        while (cap < b->len + n + 1) cap *= 2;
+        char *q = realloc(b->p, cap);
+        if (!q) {
+            b->bad = true;
+            return;
+        }
+        b->p = q;
+        b->cap = cap;
+    }
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = '\0';
+}
+
+static void wb_str(wbuf_t *b, const char *s) { wb_put(b, s, strlen(s)); }
+
+static void wb_fmt(wbuf_t *b, const char *fmt, ...) PRINTF_LIKE(2, 3);
+static void wb_fmt(wbuf_t *b, const char *fmt, ...)
+{
+    char tmp[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    wb_str(b, tmp);
+}
+
+static void wb_free(wbuf_t *b)
+{
+    if (b->p) secure_zero(b->p, b->len);
+    free(b->p);
+    memset(b, 0, sizeof *b);
+}
+
+/* Text into HTML: & < > " ' escaped, control characters and bytes that are
+ * not UTF-8 replaced with '?' (a tab stays) */
+static void wb_esc(wbuf_t *b, const uint8_t *s, size_t n)
+{
+    for (size_t i = 0; i < n;) {
+        size_t k = utf8_seq(s + i, n - i);
+        uint8_t c = s[i];
+        if (k > 1) {
+            wb_put(b, (const char *)s + i, k);
+            i += k;
+            continue;
+        }
+        i++;
+        if (k == 0 || c == 0x7F || (c < 0x20 && c != '\t')) wb_put(b, "?", 1);
+        else if (c == '&') wb_str(b, "&amp;");
+        else if (c == '<') wb_str(b, "&lt;");
+        else if (c == '>') wb_str(b, "&gt;");
+        else if (c == '"') wb_str(b, "&quot;");
+        else if (c == '\'') wb_str(b, "&#39;");
+        else wb_put(b, (const char *)&c, 1);
+    }
+}
+
+static void wb_esc_str(wbuf_t *b, const char *s) { wb_esc(b, (const uint8_t *)s, strlen(s)); }
+
+/* --- HTTP requests --- */
+
+typedef struct {
+    bool           post;            /* false: GET */
+    char           path[64];        /* target without its query; "" when it is longer */
+    const uint8_t *body;
+    size_t         blen;
+} hreq_t;
+
+#define HP_MORE 0                   /* the request is not complete yet */
+#define HP_OK   1                   /* any other value is the HTTP status of the refusal */
+
+static const char *http_reason(int status)
+{
+    switch (status) {
+    case 200: return "OK";
+    case 303: return "See Other";
+    case 400: return "Bad Request";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 408: return "Request Timeout";
+    case 411: return "Length Required";
+    case 413: return "Content Too Large";
+    case 415: return "Unsupported Media Type";
+    case 431: return "Request Header Fields Too Large";
+    case 501: return "Not Implemented";
+    case 503: return "Service Unavailable";
+    case 505: return "HTTP Version Not Supported";
+    default:  return "Internal Server Error";
+    }
+}
+
+/* Case-insensitive comparison of n bytes with a word */
+static bool http_word(const uint8_t *s, size_t n, const char *word)
+{
+    if (strlen(word) != n) return false;
+    for (size_t i = 0; i < n; i++)
+        if (tolower(s[i]) != tolower((unsigned char)word[i])) return false;
+    return true;
+}
+
+/* Parses the len bytes received so far. HP_MORE: wait for the rest. HP_OK:
+ * r is filled (it points into b). Else the status of the refusal: the
+ * request line and the headers are checked strictly, Host must name this
+ * gateway (DNS rebinding), a POST carries a form of known length. */
+static int http_parse(const uint8_t *b, size_t len, unsigned port, hreq_t *r)
+{
+    char want[32];
+    size_t hl = 0, cl = 0, pos;
+    unsigned hosts = 0, cls = 0;
+    bool host_ok = false, form = false, coded = false;
+    memset(r, 0, sizeof *r);
+    for (size_t i = 0; i + 1 < len && !hl; i++) {       /* empty line: end of the head */
+        if (b[i] != '\n') continue;
+        if (b[i + 1] == '\n') hl = i + 2;
+        else if (b[i + 1] == '\r' && i + 2 < len && b[i + 2] == '\n') hl = i + 3;
+    }
+    if (!hl) return len >= WEB_REQ_MAX ? 431 : HP_MORE;
+
+    const uint8_t *e = memchr(b, '\n', hl);             /* request line: METHOD SP target SP HTTP/1.x */
+    size_t ll = (size_t)(e - b);
+    pos = ll + 1;
+    if (ll && b[ll - 1] == '\r') ll--;
+    const uint8_t *sp1 = memchr(b, ' ', ll);
+    const uint8_t *sp2 = sp1 ? memchr(sp1 + 1, ' ', ll - (size_t)(sp1 + 1 - b)) : NULL;
+    if (!sp1 || !sp2 || sp1 == b || sp2 == sp1 + 1) return 400;
+    size_t ml = (size_t)(sp1 - b), tl = (size_t)(sp2 - sp1) - 1, vl = ll - (size_t)(sp2 + 1 - b);
+    const uint8_t *t = sp1 + 1, *ver = sp2 + 1;
+    for (size_t i = 0; i < ml; i++)
+        if (b[i] < 'A' || b[i] > 'Z') return 400;
+    if (vl < 5 || memcmp(ver, "HTTP/", 5) != 0) return 400;
+    if (vl != 8 || memcmp(ver, "HTTP/1.", 7) != 0 || (ver[7] != '0' && ver[7] != '1')) return 505;
+    if (t[0] != '/') return 400;
+    for (size_t i = 0; i < tl; i++)
+        if (t[i] <= 0x20 || t[i] >= 0x7F) return 400;
+    const uint8_t *q = memchr(t, '?', tl);
+    size_t pl = q ? (size_t)(q - t) : tl;
+    if (pl < sizeof r->path) memcpy(r->path, t, pl);
+    bool is_get = ml == 3 && !memcmp(b, "GET", 3);
+    r->post = ml == 4 && !memcmp(b, "POST", 4);
+
+    while (pos < hl) {                                  /* headers: Name: value */
+        const uint8_t *h = b + pos, *le = memchr(h, '\n', hl - pos);
+        size_t n = (size_t)(le - h);
+        pos += n + 1;
+        if (n && h[n - 1] == '\r') n--;
+        if (n == 0) break;
+        const uint8_t *colon = memchr(h, ':', n);
+        if (!colon || colon == h) return 400;
+        size_t nl = (size_t)(colon - h), vn = n - nl - 1;
+        const uint8_t *v = colon + 1;
+        for (size_t i = 0; i < nl; i++)
+            if (h[i] <= 0x20 || h[i] >= 0x7F) return 400;       /* no folded line, no space before the colon */
+        while (vn && gmi_blank(*v)) { v++; vn--; }
+        while (vn && gmi_blank(v[vn - 1])) vn--;
+        if (http_word(h, nl, "host")) {
+            hosts++;
+            snprintf(want, sizeof want, "127.0.0.1:%u", port);
+            host_ok = http_word(v, vn, want);
+            snprintf(want, sizeof want, "localhost:%u", port);
+            if (http_word(v, vn, want)) host_ok = true;
+        } else if (http_word(h, nl, "content-length")) {
+            cls++;
+            if (vn < 1) return 400;
+            for (size_t i = 0; i < vn; i++)
+                if (v[i] < '0' || v[i] > '9') return 400;
+            if (vn > 6) return 413;
+            cl = 0;
+            for (size_t i = 0; i < vn; i++) cl = cl * 10 + (size_t)(v[i] - '0');
+        } else if (http_word(h, nl, "transfer-encoding")) {
+            coded = true;
+        } else if (http_word(h, nl, "content-type")) {
+            form = vn >= 33 && http_word(v, 33, "application/x-www-form-urlencoded") &&
+                   (vn == 33 || v[33] == ';' || gmi_blank(v[33]));
+        }
+    }
+    if (hosts != 1 || cls > 1) return 400;
+    if (!host_ok) return 403;
+    if (!is_get && !r->post) return 405;
+    if (coded) return 501;
+    if (is_get) return cl ? 400 : HP_OK;
+    if (!cls) return 411;
+    if (cl > WEB_REQ_MAX || hl + cl > WEB_REQ_MAX) return 413;
+    if (!form) return 415;
+    if (len < hl + cl) return HP_MORE;
+    r->body = b + hl;
+    r->blen = cl;
+    return HP_OK;
+}
+
+static int hex_digit(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* The field key of a form (application/x-www-form-urlencoded), decoded
+ * into out (cap bytes, terminated): '+' is a space, %HH a byte. Returns its
+ * length; -1 when the field is absent; -2 when it is malformed: a bad
+ * escape, a NUL byte, too long for out, or given twice. */
+static long form_field(const uint8_t *body, size_t blen, const char *key, char *out, size_t cap)
+{
+    size_t kl = strlen(key), pos = 0;
+    long found = -1;
+    out[0] = '\0';
+    while (pos < blen) {
+        const uint8_t *pair = body + pos, *amp = memchr(pair, '&', blen - pos);
+        size_t pl = amp ? (size_t)(amp - pair) : blen - pos, o = 0;
+        pos += pl + 1;
+        if (pl <= kl || memcmp(pair, key, kl) != 0 || pair[kl] != '=') continue;
+        if (found != -1) return -2;
+        for (size_t i = kl + 1; i < pl; i++) {
+            int c = pair[i];
+            if (c == '+') {
+                c = ' ';
+            } else if (c == '%') {
+                int hi = pl - i > 2 ? hex_digit(pair[i + 1]) : -1, lo = pl - i > 2 ? hex_digit(pair[i + 2]) : -1;
+                if (hi < 0 || lo < 0) return -2;
+                c = hi << 4 | lo;
+                i += 2;
+            }
+            if (c == 0 || o + 1 >= cap) return -2;
+            out[o++] = (char)c;
+        }
+        out[o] = '\0';
+        found = (long)o;
+    }
+    return found;
+}
+
+/* --- Responses --- */
+
+static const char WEB_HEADERS[] =
+    "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'\r\n"
+    "X-Content-Type-Options: nosniff\r\n"
+    "X-Frame-Options: DENY\r\n"
+    "Referrer-Policy: no-referrer\r\n"
+    "Cache-Control: no-store\r\n"
+    "Connection: close\r\n"
+    "\r\n";
+
+static const char WEB_HEAD[] =
+    "<!doctype html><html lang=en><meta charset=utf-8>"
+    "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
+    "<style>body{font:16px/1.4 system-ui,sans-serif;max-width:46em;margin:0 auto;padding:.6em;color:#111;"
+    "background:#fafafa}h1{font-size:1.3em;margin:.2em 0}h2{font-size:1.05em;margin:1em 0 .3em;"
+    "border-bottom:1px solid #999}h3{font-size:1em}th,td{padding:0 .8em 0 0;text-align:left;vertical-align:top}"
+    "ul{margin:.2em 0;padding-left:1.2em}li,p{overflow-wrap:anywhere}p{margin:.4em 0}"
+    "input,select,button{font:inherit;margin:.15em 0;max-width:100%;box-sizing:border-box}"
+    "input[name=m]{width:100%}pre{overflow:auto;background:#eee;padding:.4em}"
+    "blockquote{margin:.4em 0;padding-left:.6em;border-left:3px solid #999}"
+    ".a{color:#b00}.d{color:#555;font-size:.85em}form.i{display:inline}</style>\n";
+
+/* Status line, headers, then the body (NULL: none) */
+static void http_reply(wbuf_t *out, int status, const char *extra, const wbuf_t *body)
+{
+    wb_fmt(out, "HTTP/1.1 %d %s\r\n", status, http_reason(status));
+    if (body) wb_str(out, "Content-Type: text/html; charset=utf-8\r\n");
+    wb_fmt(out, "Content-Length: %zu\r\n", body ? body->len : (size_t)0);
+    if (extra) wb_str(out, extra);
+    wb_str(out, WEB_HEADERS);
+    if (body) wb_put(out, body->p, body->len);
+    if (body && body->bad) out->bad = true;
+}
+
+static void web_error(wbuf_t *out, int status, const char *why)
+{
+    wbuf_t b = { NULL, 0, 0, false };
+    wb_fmt(&b, "<!doctype html><title>%d %s</title><p><b>%d %s</b>: ", status, http_reason(status), status,
+           http_reason(status));
+    wb_esc_str(&b, why);
+    wb_str(&b, ".<p><a href=\"/\">Station page</a>\n");
+    http_reply(out, status, status == 405 ? "Allow: GET, POST\r\n" : NULL, &b);
+    wb_free(&b);
+}
+
+static void web_redirect(wbuf_t *out)
+{
+    http_reply(out, 303, "Location: /\r\n", NULL);
+}
+
+/* The hidden session token of a form: every POST must bring it back */
+static void web_token_field(const node_t *n, wbuf_t *b)
+{
+    wb_fmt(b, "<input type=hidden name=k value=%s>", n->web_token);
+}
+
+static bool web_token_ok(const node_t *n, const hreq_t *r)
+{
+    char k[WEB_TOKEN_LEN + 2];
+    long kl = form_field(r->body, r->blen, "k", k, sizeof k);
+    return kl == (long)WEB_TOKEN_LEN && ct_equal((const uint8_t *)k, (const uint8_t *)n->web_token, WEB_TOKEN_LEN);
+}
+
+/* --- The pages of the gateway --- */
+
+typedef struct {                    /* one entry of a log, for the station page */
+    uint8_t box;
+    char    ts[20];
+    size_t  len;
+    char    text[WEB_LINE_MAX];     /* the entry after its time */
+} wmsg_t;
+
+/* The last cap (at most 255) entries of the logs boxes[0..nb-1] together,
+ * read through the vault when there is one. Every entry starts with its
+ * time, "YYYY-MM-DD HH:MM:SS ", which orders them across the logs: entry i,
+ * oldest first, is out[ord[i]]. Returns how many there are. */
+static size_t web_log_tail(const node_t *n, const char *const *boxes, size_t nb, wmsg_t *out, uint8_t *ord,
+                           size_t cap)
+{
+    static uint8_t line[VLOG_MAX + 1];
+    const vault_t *v = n->vault.open ? &n->vault : NULL;
+    size_t k = 0;
+    for (size_t b = 0; b < nb; b++) {
+        char name[24], path[96];
+        uint8_t mark[4];
+        struct stat st;
+        size_t len = 0;
+        snprintf(name, sizeof name, "%.16s.log", boxes[b]);
+        snprintf(path, sizeof path, "%s/%s%s", n->dir, name, v ? ".tbv" : "");
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+        FILE *f = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "rb") : NULL;
+        if (!f) {
+            if (fd >= 0) close(fd);
+            continue;
+        }
+        bool ok = true;
+        if (v)
+            ok = fread(mark, 1, 4, f) == 4 && !memcmp(mark, "TBV1", 4);
+        else if (st.st_size > (off_t)WEB_TAIL)          /* a long text log: its end, from the next whole line */
+            ok = fseek(f, (long)(st.st_size - (off_t)WEB_TAIL), SEEK_SET) == 0 &&
+                 vlog_next(f, NULL, name, line, &len) == VR_OK;
+        while (ok && vlog_next(f, v, name, line, &len) == VR_OK) {
+            if (len < 20 || line[19] != ' ') continue;
+            size_t at = k;                              /* after the entries that are not newer */
+            uint8_t slot;
+            while (at > 0 && memcmp(line, out[ord[at - 1]].ts, 19) < 0) at--;
+            if (k == cap) {
+                if (at == 0) continue;                  /* older than everything kept */
+                slot = ord[0];
+                memmove(ord, ord + 1, at - 1);
+                at--;
+            } else {
+                slot = (uint8_t)k;
+                memmove(ord + at + 1, ord + at, k - at);
+                k++;
+            }
+            ord[at] = slot;
+            wmsg_t *m = &out[slot];
+            m->box = (uint8_t)b;
+            memcpy(m->ts, line, 19);
+            m->ts[19] = '\0';
+            m->len = len - 20 < WEB_LINE_MAX ? len - 20 : WEB_LINE_MAX;
+            memcpy(m->text, line + 20, m->len);
+        }
+        fclose(f);
+    }
+    secure_zero(line, sizeof line);
+    return k;
+}
+
+/* "key=value" at t (wl bytes): its value, NULL when the word has another key */
+static const char *log_word(const char *t, size_t wl, const char *key, size_t *vl)
+{
+    size_t kl = strlen(key);
+    if (wl < kl || memcmp(t, key, kl) != 0) return NULL;
+    *vl = wl - kl;
+    return t + kl;
+}
+
+/* A received message: "seq=... [from=ID to=ID [via=ID]] sent=DATE TIME text" (show_text) */
+static void web_msg_item(wbuf_t *b, const char *label, const wmsg_t *m)
+{
+    const char *t = m->text, *end = m->text + m->len, *from = NULL, *to = NULL, *v;
+    size_t fl = 0, ol = 0, vl = 0;
+    while (t < end) {
+        const char *sp = memchr(t, ' ', (size_t)(end - t));
+        size_t wl = sp ? (size_t)(sp - t) : (size_t)(end - t);
+        const char *next = sp ? sp + 1 : end;
+        if ((v = log_word(t, wl, "from=", &vl)) != NULL) {
+            from = v;
+            fl = vl;
+        } else if ((v = log_word(t, wl, "to=", &vl)) != NULL) {
+            to = v;
+            ol = vl;
+        } else if (log_word(t, wl, "sent=", &vl) || log_word(t, wl, "received=", &vl)) {
+            sp = next < end ? memchr(next, ' ', (size_t)(end - next)) : NULL;      /* the time of day follows */
+            t = sp ? sp + 1 : end;
+            break;
+        } else if (!log_word(t, wl, "seq=", &vl) && !log_word(t, wl, "via=", &vl)) {
+            break;
+        }
+        t = next;
+    }
+    wb_fmt(b, "<li%s><b>%s</b> <span class=d>%s", m->box == 2 ? " class=a" : "", label, m->ts);
+    if (from) {
+        wb_str(b, " from ");
+        wb_esc(b, (const uint8_t *)from, fl);
+    }
+    if (to && ol == 1 && to[0] == '*') wb_str(b, " to all");
+    wb_str(b, "</span> ");
+    wb_esc(b, (const uint8_t *)t, (size_t)(end - t));
+    wb_str(b, "\n");
+}
+
+static void web_row(wbuf_t *b, const char *label, const char *value)
+{
+    wb_fmt(b, "<tr><th>%s<td>", label);
+    wb_esc_str(b, value);
+    wb_str(b, "\n");
+}
+
+/* A form with one button that asks for the page name of station ("": the other end of the line) */
+static void web_ask_form(const node_t *n, wbuf_t *b, const char *station, const char *name, const char *show)
+{
+    wb_str(b, "<form class=i method=post action=/get>");
+    web_token_field(n, b);
+    wb_fmt(b, "<input type=hidden name=s value=\"%s\"><input type=hidden name=n value=%s><button>Ask for %s/%s"
+           "</button></form>", station, name, show, name);
+}
+
+/* GET /: status, last received messages, form to send, pages */
+static void web_home(node_t *n, wbuf_t *out)
+{
+    static pent_t list[WEB_LIST_MAX];
+    static wmsg_t msgs[WEB_MSGS];
+    static const char *const RX[] = { "inbox", "bulletins", "alerts", "registry", "chat" };
+    static const char *const LABEL[] = { "mail", "bulletin", "alert", "alive", "chat" };
+    static const char *const TX[] = { "sent" };
+    wbuf_t b = { NULL, 0, 0, false };
+    uint8_t ord[WEB_MSGS];
+    char desc[320], line[400];
+    uint64_t bytes = 0;
+
+    wb_str(&b, WEB_HEAD);
+    wb_str(&b, "<title>TransatBBS ");
+    wb_esc_str(&b, n->id);
+    wb_str(&b, "</title><h1>TransatBBS V1.3 &middot; station ");
+    wb_esc_str(&b, n->id);
+    wb_str(&b, "</h1>\n<table>\n");
+    if (n->peer[0]) snprintf(line, sizeof line, "%s (key check %s)", n->peer, n->ktx.kc);
+    else snprintf(line, sizeof line, "not named (key check %s)", n->ktx.kc);
+    web_row(&b, "Peer", line);
+    mode_desc(n, desc, sizeof desc);
+    web_row(&b, "Mode", desc);
+    if (n->morse || n->mode == MODE_PAPER) morse_line_desc(n, line, sizeof line);
+    else snprintf(line, sizeof line, "%u baud, noise %u/10000", n->baud, n->noise);
+    web_row(&b, "Line", line);
+    web_row(&b, "Link", n->mode == MODE_PAPER ? "no line (paper telegrams)" : n->link_up ? "connected" : "disconnected");
+    snprintf(line, sizeof line, "%zu frame(s) waiting", n->spool_n);
+    web_row(&b, "Spool", line);
+    web_row(&b, "Vault", n->vault.open ? "open: what is stored is encrypted" : "none: stored in clear");
+    wb_str(&b, "</table>\n<h2>Received messages</h2>\n");
+
+    size_t k = web_log_tail(n, RX, sizeof RX / sizeof RX[0], msgs, ord, WEB_MSGS);
+    if (!k) wb_str(&b, "<p class=d>None yet.\n");
+    else wb_str(&b, "<ul>\n");
+    for (size_t i = k; i-- > 0;) web_msg_item(&b, LABEL[msgs[ord[i]].box], &msgs[ord[i]]);     /* newest first */
+    if (k) wb_str(&b, "</ul>\n");
+
+    wb_str(&b, "<h2>Send</h2>\n<form method=post action=/send>");
+    web_token_field(n, &b);
+    wb_str(&b, "\n<select name=t><option>mail<option>bulletin<option>alert<option>alive<option>chat</select>\n"
+           "<input name=to size=12 maxlength=16 placeholder=\"to (optional)\">\n"
+           "<input name=m maxlength=1024 required placeholder=Message>\n<button>Send</button></form>\n");
+    k = web_log_tail(n, TX, 1, msgs, ord, WEB_SENT);
+    if (k) wb_str(&b, "<ul class=d>\n");
+    for (size_t i = k; i-- > 0;) {
+        const wmsg_t *m = &msgs[ord[i]];
+        wb_fmt(&b, "<li>%s ", m->ts);
+        wb_esc(&b, (const uint8_t *)m->text, m->len);
+        wb_str(&b, "\n");
+    }
+    if (k) wb_str(&b, "</ul>\n");
+    secure_zero(msgs, sizeof msgs);
+
+    wb_str(&b, "<h2>Pages</h2>\n<p>Published here: ");
+    for (int received = 0; received < 2; received++) {
+        size_t count = page_list(n, received != 0, list, WEB_LIST_MAX, &bytes);
+        if (received) wb_str(&b, "\n<p>Received: ");
+        if (!count) wb_str(&b, "none");
+        for (size_t i = 0; i < count && i < WEB_LIST_MAX; i++) {
+            const char *st = received ? list[i].station : "-";
+            wb_fmt(&b, "%s<a href=\"/page/%s/%s\">%s%s%s</a> <span class=d>%" PRIu32 " B</span>", i ? ", " : "", st,
+                   list[i].name, received ? st : "", received ? "/" : "", list[i].name, list[i].size);
+        }
+        if (count > WEB_LIST_MAX) wb_fmt(&b, " and %zu more", count - WEB_LIST_MAX);
+    }
+    wb_str(&b, "\n<form method=post action=/get>");
+    web_token_field(n, &b);
+    wb_str(&b, "\n<input name=s size=12 maxlength=16 placeholder=\"station (optional)\">\n"
+           "<input name=n size=14 maxlength=24 value=index required>\n<button>Ask for the page</button></form>\n"
+           "<p class=d>Served to this machine only. Reload the page to refresh it.\n");
+    http_reply(out, 200, NULL, &b);
+    wb_free(&b);
+}
+
+/* A link of a page: to a page that is here, a form that asks for a page
+ * that is not, plain text for anything else (never fetched). station: the
+ * station of the page shown, NULL for a published page. */
+static void web_link(const node_t *n, wbuf_t *b, const char *station, const gline_t *l)
+{
+    char st[ID_MAX + 1], nm[WEB_NAME_MAX + 1];
+    int kind = gmi_target(l->target, l->tlen, st, nm);
+    const char *ps = kind == GT_PAGE ? station : !strcmp(st, n->id) ? NULL : st;    /* NULL: published here */
+    bool here = kind != GT_OTHER && page_exists(n, ps, nm);
+    wb_str(b, kind != GT_OTHER && !here && ps ? "<div>" : "<p>");
+    if (kind == GT_OTHER) {
+        wb_esc(b, l->len ? l->text : l->target, l->len ? l->len : l->tlen);
+        if (l->len) {
+            wb_str(b, " <span class=d>(");
+            wb_esc(b, l->target, l->tlen);
+            wb_str(b, ")</span>");
+        }
+    } else if (here) {
+        wb_fmt(b, "<a href=\"/page/%s/%s\">", ps ? ps : "-", nm);
+        wb_esc(b, l->len ? l->text : l->target, l->len ? l->len : l->tlen);
+        wb_str(b, "</a>");
+    } else if (!ps) {
+        wb_esc(b, l->len ? l->text : l->target, l->len ? l->len : l->tlen);
+        wb_fmt(b, " <span class=d>(%s: not published here)</span>", nm);
+    } else {
+        web_ask_form(n, b, strcmp(ps, page_line_station(n)) ? ps : "", nm, ps);
+        wb_str(b, " ");
+        wb_esc(b, l->text, l->len);
+        wb_str(b, "</div>");
+    }
+    wb_str(b, "\n");
+}
+
+/* The markup of a page as HTML: headings, lists, quotations, preformatted blocks, links */
+static void gmi_html(const node_t *n, wbuf_t *b, const char *station, const uint8_t *text, size_t len)
+{
+    gparse_t g = { text, len, false };
+    gline_t l;
+    bool list = false, quote = false, pre = false;
+    while (gmi_next(&g, &l)) {
+        if (list && l.kind != GL_ITEM) wb_str(b, "</ul>\n");
+        if (quote && l.kind != GL_QUOTE) wb_str(b, "</blockquote>\n");
+        list = list && l.kind == GL_ITEM;
+        quote = quote && l.kind == GL_QUOTE;
+        switch (l.kind) {
+        case GL_H1: case GL_H2: case GL_H3:
+            wb_fmt(b, "<h%d>", l.kind - GL_H1 + 1);
+            wb_esc(b, l.text, l.len);
+            wb_fmt(b, "</h%d>\n", l.kind - GL_H1 + 1);
+            break;
+        case GL_ITEM:
+            wb_str(b, list ? "<li>" : "<ul>\n<li>");
+            wb_esc(b, l.text, l.len);
+            wb_str(b, "\n");
+            list = true;
+            break;
+        case GL_QUOTE:
+            wb_str(b, quote ? "<br>" : "<blockquote>");
+            wb_esc(b, l.text, l.len);
+            wb_str(b, "\n");
+            quote = true;
+            break;
+        case GL_PRE_ON:
+            wb_str(b, "<pre>");
+            pre = true;
+            break;
+        case GL_PRE_OFF:
+            wb_str(b, "</pre>\n");
+            pre = false;
+            break;
+        case GL_PRE:
+            wb_esc(b, l.text, l.len);
+            wb_str(b, "\n");
+            break;
+        case GL_LINK:
+            web_link(n, b, station, &l);
+            break;
+        case GL_TEXT:
+            wb_str(b, "<p>");
+            wb_esc(b, l.text, l.len);
+            wb_str(b, "\n");
+            break;
+        default:
+            break;
+        }
+    }
+    if (list) wb_str(b, "</ul>\n");
+    if (quote) wb_str(b, "</blockquote>\n");
+    if (pre) wb_str(b, "</pre>\n");
+}
+
+/* GET /page/STATION/NAME (a received page) or /page/-/NAME (a published one); ref = "STATION/NAME" */
+static void web_page_view(node_t *n, const char *ref, wbuf_t *out)
+{
+    static uint8_t text[WEB_PAGE_MAX];
+    char sb[ID_MAX + 1], name[WEB_NAME_MAX + 1];
+    wbuf_t b = { NULL, 0, 0, false };
+    bool own = ref[0] == '-' && ref[1] == '/';
+    if (!page_ref_parse(own ? ref + 2 : ref, sb, name) || own != (sb[0] == '\0')) {
+        web_error(out, 404, "no such page here");
+        return;
+    }
+    const char *station = own ? NULL : sb;
+    size_t len = page_load(n, station, name, text);
+    wb_str(&b, WEB_HEAD);
+    wb_fmt(&b, "<title>%s/%s</title><p class=d><a href=\"/\">Station %s</a> &middot; page %s/%s", own ? n->id : sb,
+           name, n->id, own ? n->id : sb, name);
+    if (len) {
+        wb_fmt(&b, " &middot; %zu B\n", len);
+        gmi_html(n, &b, station, text, len);
+    } else {
+        wb_str(&b, "\n<p><b>This page is not here.</b>\n<div>");
+        if (!own && strcmp(sb, n->id) != 0) web_ask_form(n, &b, strcmp(sb, page_line_station(n)) ? sb : "", name, sb);
+        wb_str(&b, "</div>\n");
+    }
+    http_reply(out, len ? 200 : 404, NULL, &b);
+    wb_free(&b);
+    secure_zero(text, sizeof text);
+}
+
+/* POST /send: t = mail|bulletin|alert|alive|chat, to = destination (optional), m = text */
+static void web_post_send(node_t *n, const hreq_t *r, wbuf_t *out)
+{
+    static const uint8_t TYPES[] = { T_MAIL, T_BULLETIN, T_ALERT, T_ALIVE, T_CHAT };
+    char t[12], to[ID_MAX + 2], m[MAX_TEXT + 1];
+    const char *why = NULL, *dest = n->dest[0] ? n->dest : NULL;
+    uint8_t type = 0;
+    long tl = form_field(r->body, r->blen, "t", t, sizeof t), dl = form_field(r->body, r->blen, "to", to, sizeof to);
+    long ml = form_field(r->body, r->blen, "m", m, sizeof m);
+    for (size_t i = 0; i < sizeof TYPES; i++)
+        if (tl > 0 && !strcmp(t, type_name(TYPES[i]))) type = TYPES[i];
+    while (ml > 0 && m[ml - 1] == ' ') m[--ml] = '\0';
+    for (long i = 0; i < ml; i++)
+        if ((uint8_t)m[i] < 0x20 || m[i] == 0x7F) m[i] = ' ';
+    if (!type)
+        why = "field t: mail, bulletin, alert, alive or chat is expected";
+    else if (dl == -2 || (dl > 0 && !route_all(to) && strcmp(to, "-") != 0 && !id_valid(to, (size_t)dl)))
+        why = "field to: a station name, * for every station, or nothing";
+    else if (dl > 0 && !strcmp(to, n->id))
+        why = "field to: the destination is this station";
+    else if (ml < 1)
+        why = ml == -2 ? "field m: malformed, or longer than 1024 bytes" : "field m: the text is missing";
+    if (why) {
+        web_error(out, 400, why);
+    } else {
+        if (dl > 0) dest = strcmp(to, "-") ? to : NULL;
+        if (text_send(n, type, dest, (const uint8_t *)m, (size_t)ml, &why)) web_redirect(out);
+        else web_error(out, 503, why);
+    }
+    secure_zero(m, sizeof m);
+}
+
+/* POST /get: s = station (optional), n = page name */
+static void web_post_get(node_t *n, const hreq_t *r, wbuf_t *out)
+{
+    char s[ID_MAX + 2], name[WEB_NAME_MAX + 2];
+    const char *why = NULL;
+    long sl = form_field(r->body, r->blen, "s", s, sizeof s), nl = form_field(r->body, r->blen, "n", name, sizeof name);
+    if (nl == -1 || nl == 0) {
+        strcpy(name, "index");
+        nl = 5;
+    }
+    if (sl == -2 || (sl > 0 && !id_valid(s, (size_t)sl))) why = "field s: a station name, or nothing";
+    else if (nl < 0 || !page_name_valid(name, (size_t)nl)) why = "field n: a page name, [a-z0-9_-]{1,24}";
+    if (why) web_error(out, 400, why);
+    else if (page_ask(n, sl > 0 ? s : NULL, name, &why)) web_redirect(out);
+    else web_error(out, strncmp(why, "spool", 5) ? 400 : 503, why);
+}
+
+/* A complete, well-formed request -> its response */
+static void web_handle(node_t *n, const hreq_t *r, wbuf_t *out)
+{
+    const char *p = r->path;
+    bool home = !strcmp(p, "/"), page = !strncmp(p, "/page/", 6), sends = !strcmp(p, "/send"), asks = !strcmp(p, "/get");
+    n->st.w_requests++;
+    if (home || page) {
+        if (r->post) web_error(out, 405, "this address is read with GET");
+        else if (home) web_home(n, out);
+        else web_page_view(n, p + 6, out);
+    } else if (sends || asks) {
+        if (!r->post) web_error(out, 405, "this address takes the forms of the station page (POST)");
+        else if (!web_token_ok(n, r))
+            web_error(out, 403, "missing or wrong session token: load the station page again and use its forms");
+        else if (sends) web_post_send(n, r, out);
+        else web_post_get(n, r, out);
+    } else {
+        web_error(out, 404, "no such page here");
+    }
+}
+
+/* --- Connections: inside the poll loop of the station, never blocking it --- */
+
+static bool web_on(const node_t *n) { return n->web_port != 0 && n->web_fd >= 0; }
+
+static void web_conn_close(wconn_t *c)
+{
+    if (c->fd >= 0) close(c->fd);
+    if (c->out) secure_zero(c->out, c->out_len);
+    free(c->out);
+    secure_zero(c, sizeof *c);
+    c->fd = -1;
+    c->pi = -1;
+}
+
+/* The response of a connection: status with a reason (b empty), or what a handler built */
+static void web_conn_reply(wconn_t *c, wbuf_t *b, int status, const char *why)
+{
+    if (status) web_error(b, status, why);
+    secure_zero(c->in, sizeof c->in);
+    c->len = 0;
+    if (b->bad || !b->p) {                              /* out of memory: nothing to say */
+        wb_free(b);
+        web_conn_close(c);
+        return;
+    }
+    c->out = b->p;
+    c->out_len = b->len;
+    c->out_off = 0;
+    c->state = WC_WRITE;
+    c->deadline = now_mono() + WEB_REQ_TIME;
+}
+
+/* Request bytes of a connection. Once the request is complete, or refused,
+ * the response is ready in c->out and nothing more is read. */
+static void web_conn_feed(node_t *n, wconn_t *c, const uint8_t *d, size_t len)
+{
+    wbuf_t b = { NULL, 0, 0, false };
+    hreq_t r;
+    if (c->state != WC_READ) return;
+    size_t room = sizeof c->in - c->len, take = len < room ? len : room;
+    memcpy(c->in + c->len, d, take);
+    c->len += take;
+    int rc = http_parse(c->in, c->len, n->web_port, &r);
+    if (rc == HP_MORE && (take < len || c->len == sizeof c->in)) rc = 413;
+    if (rc == HP_MORE) return;
+    if (rc == HP_OK) web_handle(n, &r, &b);
+    web_conn_reply(c, &b, rc == HP_OK ? 0 : rc,
+                   rc == 403 ? "this gateway answers to Host 127.0.0.1:PORT or localhost:PORT only" :
+                   rc == 413 || rc == 431 ? "a request holds at most 8192 bytes" :
+                   rc == 405 ? "GET and POST only" : "the request is not one this gateway takes");
+}
+
+static void web_conn_write(wconn_t *c)
+{
+    while (c->state == WC_WRITE && c->fd >= 0 && c->out_off < c->out_len) {
+        ssize_t w = write(c->fd, c->out + c->out_off, c->out_len - c->out_off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (w <= 0) {
+            web_conn_close(c);
+            return;
+        }
+        c->out_off += (size_t)w;
+    }
+    if (c->state == WC_WRITE && c->fd >= 0) {           /* all written: half-close, then wait for the client */
+        shutdown(c->fd, SHUT_WR);
+        c->state = WC_DRAIN;
+        c->deadline = now_mono() + 1.0;
+    }
+}
+
+static void web_conn_read(node_t *n, wconn_t *c)
+{
+    uint8_t buf[2048];
+    ssize_t r = read(c->fd, buf, sizeof buf);
+    if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return;
+    if (r <= 0) {                                       /* the client left: a request cut short is forgotten */
+        web_conn_close(c);
+        return;
+    }
+    if (c->state == WC_READ) {
+        web_conn_feed(n, c, buf, (size_t)r);
+        web_conn_write(c);
+    }
+    secure_zero(buf, sizeof buf);
+}
+
+static void web_accept(node_t *n)
+{
+    static const char busy[] = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Length: 0\r\n"
+                               "Connection: close\r\n\r\n";
+    for (int k = 0; k < 8; k++) {
+        int fd = accept(n->web_fd, NULL, NULL);
+        wconn_t *c = NULL;
+        if (fd < 0) return;
+        set_nonblock(fd);
+        for (unsigned i = 0; i < WEB_CONN_MAX && !c; i++)
+            if (n->wc[i].state == WC_FREE) c = &n->wc[i];
+        if (!c) {                                       /* at most 4 connections at a time */
+            ssize_t w = write(fd, busy, sizeof busy - 1);
+            (void)w;
+            close(fd);
+            continue;
+        }
+        memset(c, 0, sizeof *c);
+        c->state = WC_READ;
+        c->fd = fd;
+        c->pi = -1;
+        c->deadline = now_mono() + WEB_REQ_TIME;
+        web_conn_read(n, c);
+    }
+}
+
+/* The gateway sockets of this turn of the poll loop, written at pf (1 + WEB_CONN_MAX entries). Returns how many. */
+static int web_poll_set(node_t *n, struct pollfd *pf)
+{
+    int np = 0;
+    n->web_pi = -1;
+    if (!web_on(n)) return 0;
+    pf[np].fd = n->web_fd;
+    pf[np].events = POLLIN;
+    pf[np].revents = 0;
+    n->web_pi = np++;
+    for (unsigned i = 0; i < WEB_CONN_MAX; i++) {
+        wconn_t *c = &n->wc[i];
+        c->pi = -1;
+        if (c->state == WC_FREE) continue;
+        pf[np].fd = c->fd;
+        pf[np].events = c->state == WC_WRITE ? POLLOUT : POLLIN;
+        pf[np].revents = 0;
+        c->pi = np++;
+    }
+    return np;
+}
+
+/* After poll: what arrived, what can leave, the 5-second limit, new connections */
+static void web_poll_done(node_t *n, const struct pollfd *pf)
+{
+    if (!web_on(n)) return;
+    for (unsigned i = 0; i < WEB_CONN_MAX; i++) {
+        wconn_t *c = &n->wc[i];
+        if (c->state == WC_FREE) continue;
+        short re = c->pi >= 0 ? pf[c->pi].revents : 0;
+        if (re & POLLNVAL) web_conn_close(c);
+        else if (c->state == WC_WRITE && re) web_conn_write(c);
+        else if (re) web_conn_read(n, c);
+        if (c->state == WC_FREE || now_mono() < c->deadline) continue;
+        if (c->state == WC_READ) {                      /* the request did not arrive in time */
+            wbuf_t b = { NULL, 0, 0, false };
+            web_conn_reply(c, &b, 408, "the request did not arrive within 5 seconds");
+            web_conn_write(c);
+        } else {
+            web_conn_close(c);
+        }
+    }
+    if (n->web_pi >= 0 && (pf[n->web_pi].revents & POLLIN)) web_accept(n);
+}
+
+static void web_start(node_t *n)
+{
+    struct sockaddr_in sa;
+    uint8_t rnd[WEB_TOKEN_LEN / 2];
+    int one = 1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) die("socket: %s", strerror(errno));
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)n->web_port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);        /* never 0.0.0.0 */
+    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0)
+        die("--web: bind 127.0.0.1:%u: %s", n->web_port, strerror(errno));
+    if (listen(fd, 8) != 0) die("--web: listen: %s", strerror(errno));
+    set_nonblock(fd);
+    if (random_bytes(rnd, sizeof rnd) != 0) die("randomness unavailable (/dev/urandom)");
+    to_hex(rnd, sizeof rnd, n->web_token);
+    secure_zero(rnd, sizeof rnd);
+    for (unsigned i = 0; i < WEB_CONN_MAX; i++) {
+        n->wc[i].state = WC_FREE;
+        n->wc[i].fd = -1;
+    }
+    n->web_fd = fd;
+    con("[web] station page on http://127.0.0.1:%u/ (this machine only)", n->web_port);
+}
+
+static void web_stop(node_t *n)
+{
+    if (!web_on(n)) return;
+    for (unsigned i = 0; i < WEB_CONN_MAX; i++)
+        if (n->wc[i].state != WC_FREE) web_conn_close(&n->wc[i]);
+    close(n->web_fd);
+    n->web_fd = -1;
+    secure_zero(n->web_token, sizeof n->web_token);
+}
+
+static void web_status(const node_t *n)
+{
+    char v[200];
+    uint64_t pb = 0, rb = 0;
+    size_t np = page_list(n, false, NULL, 0, &pb), nr = page_list(n, true, NULL, 0, &rb);
+    unsigned as = 0;
+    for (unsigned i = 0; i < WEB_ASM_MAX; i++)
+        if (n->wasm[i].used) as++;
+    snprintf(v, sizeof v, "%zu published | %zu received, %llu B of %u | %u being received", np, nr,
+             (unsigned long long)rb, WEB_CACHE_MAX, as);
+    box_row("pages", "", v);
+    if (web_on(n))
+        snprintf(v, sizeof v, "http://127.0.0.1:%u/ (this machine only) | %lu request(s)", n->web_port,
+                 n->st.w_requests);
+    else
+        snprintf(v, sizeof v, "none (--web PORT: the station page for a browser on this machine)");
+    box_row("gateway", "", v);
+}
+
+/* --- Self-tests --- */
+
+/* Vectors of docs/TRANSAT-WEB.md */
+#define WEB_PART_EXPECT "00000164d005696e646578232048690a"
+#define WEB_EXAMPLE     "# Station NA\n" \
+                        "Open 06:00-22:00 UTC, 20 WPM on the west line.\n" \
+                        "* Water: 2 days\n" \
+                        "* Fuel: 40 L\n" \
+                        "=> weather Weather report\n" \
+                        "=> @eu/index Station EU\n" \
+                        "```\n" \
+                        "QRV 3550 kHz\n" \
+                        "```\n"
+#define WEB_EXAMPLE_CON "  Station NA\n" \
+                        "  ==========\n" \
+                        "  Open 06:00-22:00 UTC, 20 WPM on the west line.\n" \
+                        "    * Water: 2 days\n" \
+                        "    * Fuel: 40 L\n" \
+                        "  Weather report -> weather\n" \
+                        "  Station EU -> @eu/index\n" \
+                        "  | QRV 3550 kHz\n"
+/* Reference of this implementation: key 00..1f, eu -> na, web-get seq 2a, salt 01020304, ttl 7, "@na index" */
+#define WEB_TG_EXPECT   "= XNEEE ETHEN TEMTA CJHSN 3ZXD6 7H6JO MY2XK YHJ6B A4XLE DE7J2 MEMUT RP +\n"
+#define WT_HOST         "Host: 127.0.0.1:8080\r\n"
+#define WT_FORM         "Content-Type: application/x-www-form-urlencoded\r\n"
+
+/* One part of the page text (len bytes) into out; returns the length of the plaintext */
+static size_t wt_part(uint8_t *out, const char *name, const uint8_t *text, size_t len, unsigned part)
+{
+    unsigned parts = (unsigned)((len + WEB_PART - 1u) / WEB_PART);
+    size_t off = (size_t)part * WEB_PART;
+    return wpart_put(out, 0, part, parts, crc16_ccitt(text, len), name, text + off,
+                     len - off < WEB_PART ? len - off : WEB_PART);
+}
+
+/* Feeds part number part of a page to the assembler; returns its verdict */
+static int wt_feed(wasm_t *tab, unsigned long *clock, const char *station, const char *name, const uint8_t *text,
+                   size_t len, unsigned part, uint8_t *page, size_t *plen, char *dropped)
+{
+    uint8_t pl[WEB_PART_LEN];
+    wpart_t w;
+    size_t bl = wt_part(pl, name, text, len, part);
+    if (!bl || wpart_parse(pl, bl, &w) != 0) return -1;
+    return wasm_feed(tab, clock, station, &w, page, plen, dropped);
+}
+
+/* The whole request req through a connection without a socket; the response is in c->out */
+static void wt_request(node_t *n, wconn_t *c, const char *req)
+{
+    memset(c, 0, sizeof *c);
+    c->state = WC_READ;
+    c->fd = -1;
+    web_conn_feed(n, c, (const uint8_t *)req, strlen(req));
+}
+
+static bool wt_status(node_t *n, const char *req, const char *status)
+{
+    static wconn_t c;
+    wt_request(n, &c, req);
+    bool ok = c.state == WC_WRITE && c.out && !strncmp(c.out, status, strlen(status));
+    web_conn_close(&c);
+    return ok;
+}
+
+static int web_selftest(void)
+{
+    static node_t nd;
+    static wasm_t tab[WEB_ASM_MAX];
+    static wconn_t c;
+    static uint8_t text[WEB_PAGE_MAX], alt[WEB_PAGE_MAX], page[WEB_PAGE_MAX], sym[M_MAX_SYM], big[WEB_REQ_MAX + 64];
+    static char txt[M_TEXT_MAX], shown[2048];
+    static const uint8_t salt[4] = { 1, 2, 3, 4 };
+    uint8_t pl[ROUTE_HDR_MAX + WEB_PART_LEN], part[WEB_PART_LEN + 8], psk[KEY_LEN], frame[MAX_FRAME], plain[MAX_RAW];
+    uint8_t m[M_MAX_BYTES], nonce[NONCE_LEN], e[HOF_MAX], type = 0;
+    char dropped[ID_MAX + WEB_NAME_MAX + 2], st[ID_MAX + 1], nm[WEB_NAME_MAX + 1], name[80], f[64];
+    keys_t etx, erx, ntx, nrx;
+    unsigned long clock = 0;
+    uint32_t rng = 0x57454221u;
+    size_t len, plen = 0, hl, bl, ml, tl, T;
+    frame_hdr_t h;
+    mframe_t o;
+    mfec_t r;
+    route_t rt;
+    wpart_t w;
+    hreq_t q;
+    int fail = 0;
+    bool ok;
+
+    printf("TRANSAT-WEB\n");
+
+    /* Page parts (spec section 2) */
+    len = wpart_put(part, 0, 0, 1, crc16_ccitt((const uint8_t *)"# Hi\n", 5), "index", (const uint8_t *)"# Hi\n", 5);
+    fail += check_hex("page part: index, \"# Hi\", CRC-16 64d0 (spec vector)", part, len, WEB_PART_EXPECT);
+    ok = wpart_parse(part, len, &w) == 0 && w.status == 0 && w.part == 0 && w.parts == 1 && w.crc == 0x64d0 &&
+         !strcmp(w.name, "index") && w.dlen == 5 && !memcmp(w.data, "# Hi\n", 5);
+    len = wpart_put(part, 1, 0, 1, 0, "weather", NULL, 0);
+    ok = ok && len == 13 && wpart_parse(part, len, &w) == 0 && w.status == 1 && w.dlen == 0 && w.crc == 0 &&
+         !strcmp(w.name, "weather");
+    len = wpart_put(part, 2, 0, 1, 0, "_", NULL, 0);
+    ok = ok && len == 7 && wpart_parse(part, len, &w) == 0 && w.status == 2 && !strcmp(w.name, "_");
+    fail += check("page part: round trip; status 1 and 2 carry no data", ok);
+    for (size_t i = 0; i < WEB_PAGE_MAX; i++) text[i] = (uint8_t)(' ' + test_rng(&rng) % 95u);
+    len = wt_part(part, "a-b_9", text, 2 * WEB_PART, 0);        /* first of two parts: 6 + 5 + 512 bytes */
+    ok = len == 523 && wpart_parse(part, len, &w) == 0 && wpart_parse(part, 5, &w) != 0 &&
+         wpart_parse(part, 10, &w) != 0 && wpart_parse(part, len - 1, &w) != 0 &&     /* a part before the last: 512 */
+         wpart_parse(part, len + 1, &w) != 0 && wpart_parse(part, 11, &w) != 0;       /* no data with status 0 */
+    {
+        static const struct { unsigned at; uint8_t v; } BAD[] = {
+            { 0, 3 }, { 1, 2 }, { 1, 200 }, { 2, 0 }, { 2, 9 }, { 5, 0 }, { 5, 25 }, { 5, 200 }, { 6, 'A' },
+            { 8, '.' }, { 10, '/' }, { 0, 1 }, { 0, 2 },
+        };
+        for (size_t i = 0; i < sizeof BAD / sizeof BAD[0]; i++) {       /* status, part, parts, name, data with a status */
+            uint8_t keep = part[BAD[i].at];
+            part[BAD[i].at] = BAD[i].v;
+            if (wpart_parse(part, len, &w) == 0) ok = false;
+            part[BAD[i].at] = keep;
+        }
+    }
+    ok = ok && wpart_parse(part, len, &w) == 0 && !wpart_put(part, 0, 0, 1, 0, "Index", text, 5) &&
+         !wpart_put(part, 0, 0, 1, 0, "index", text, 0) && !wpart_put(part, 0, 0, 1, 0, "index", text, WEB_PART + 1) &&
+         !wpart_put(part, 0, 0, 2, 0, "index", text, 100) && !wpart_put(part, 0, 8, 9, 0, "index", text, 5) &&
+         !wpart_put(part, 1, 0, 1, 0, "index", text, 1) && !wpart_put(part, 3, 0, 1, 0, "index", NULL, 0) &&
+         wpart_put(part, 0, 7, 8, 0, "index", text, WEB_PART) == 6 + 5 + WEB_PART;
+    fail += check("page part: each malformed case rejected", ok);
+
+    /* Assembler (spec section 4) */
+    {
+        static const size_t SIZE[] = { 1, 512, 513, 4096 };
+        static const unsigned PARTS[] = { 1, 1, 2, 8 };
+        ok = true;
+        for (size_t s = 0; s < 4; s++) {
+            int rc = WA_MORE;
+            for (unsigned p = 0; p < PARTS[s]; p++) {
+                if (rc != WA_MORE) ok = false;
+                rc = wt_feed(tab, &clock, "na", "sizes", text, SIZE[s], p, page, &plen, dropped);
+            }
+            if (rc != WA_DONE || plen != SIZE[s] || memcmp(page, text, plen) != 0 || dropped[0]) ok = false;
+            if (wt_part(part, "sizes", text, SIZE[s], PARTS[s] - 1) != 6 + 5 + SIZE[s] - (PARTS[s] - 1) * WEB_PART ||
+                wt_part(part, "sizes", text, SIZE[s], PARTS[s]) != 0)
+                ok = false;
+        }
+        fail += check("pages of 1, 512, 513 and 4096 bytes: 1, 1, 2 and 8 parts", ok);
+    }
+    ok = true;
+    for (unsigned p = 8; p-- > 0;) {                            /* last part first, each part twice */
+        int rc = wt_feed(tab, &clock, "na", "back", text, WEB_PAGE_MAX, p, page, &plen, dropped);
+        if (rc != (p ? WA_MORE : WA_DONE)) ok = false;
+        if (p && wt_feed(tab, &clock, "na", "back", text, WEB_PAGE_MAX, p, page, &plen, dropped) != WA_MORE) ok = false;
+    }
+    ok = ok && plen == WEB_PAGE_MAX && !memcmp(page, text, WEB_PAGE_MAX);
+    for (unsigned i = 0; i < WEB_ASM_MAX; i++)
+        if (tab[i].used) ok = false;
+    fail += check("assembler: parts in reverse order, duplicates", ok);
+    memcpy(alt, text, WEB_PAGE_MAX);
+    alt[700] ^= 0x01;                                           /* another version of the page: another CRC */
+    ok = wt_feed(tab, &clock, "na", "news", text, 1024, 0, page, &plen, dropped) == WA_MORE &&
+         wt_feed(tab, &clock, "na", "news", alt, 1024, 1, page, &plen, dropped) == WA_MORE &&
+         wt_feed(tab, &clock, "na", "news", alt, 1024, 0, page, &plen, dropped) == WA_DONE && plen == 1024 &&
+         !memcmp(page, alt, 1024);
+    ok = ok && wt_feed(tab, &clock, "na", "news", text, 1024, 0, page, &plen, dropped) == WA_MORE &&
+         wt_feed(tab, &clock, "na", "news", text, 1500, 2, page, &plen, dropped) == WA_MORE &&    /* now 3 parts */
+         wt_feed(tab, &clock, "na", "news", text, 1500, 1, page, &plen, dropped) == WA_MORE &&
+         wt_feed(tab, &clock, "na", "news", text, 1500, 0, page, &plen, dropped) == WA_DONE && plen == 1500;
+    fail += check("assembler: another CRC or part count starts the page again", ok);
+    ok = wt_feed(tab, &clock, "na", "a", text, 1024, 0, page, &plen, dropped) == WA_MORE &&
+         wt_feed(tab, &clock, "na", "b", text, 1024, 0, page, &plen, dropped) == WA_MORE &&
+         wt_feed(tab, &clock, "eu", "a", alt, 1024, 0, page, &plen, dropped) == WA_MORE &&      /* same name, other station */
+         wt_feed(tab, &clock, "na", "d", text, 1024, 0, page, &plen, dropped) == WA_MORE && !dropped[0] &&
+         wt_feed(tab, &clock, "na", "a", text, 1024, 0, page, &plen, dropped) == WA_MORE && !dropped[0] &&
+         wt_feed(tab, &clock, "na", "e", text, 1024, 0, page, &plen, dropped) == WA_MORE && !strcmp(dropped, "na/b") &&
+         wt_feed(tab, &clock, "na", "b", text, 1024, 1, page, &plen, dropped) == WA_MORE && !strcmp(dropped, "eu/a") &&
+         wt_feed(tab, &clock, "na", "a", text, 1024, 1, page, &plen, dropped) == WA_DONE && !dropped[0] &&
+         plen == 1024 && !memcmp(page, text, 1024);
+    fail += check("assembler: a fifth page drops the one fed least recently", ok);
+    memset(tab, 0, sizeof tab);
+    len = wpart_put(part, 0, 0, 2, 0x1234, "bad", text, WEB_PART);      /* a CRC field that is not the CRC */
+    ok = wpart_parse(part, len, &w) == 0 && wasm_feed(tab, &clock, "na", &w, page, &plen, dropped) == WA_MORE;
+    len = wpart_put(part, 0, 1, 2, 0x1234, "bad", text + WEB_PART, 100);
+    ok = ok && wpart_parse(part, len, &w) == 0 && wasm_feed(tab, &clock, "na", &w, page, &plen, dropped) == WA_CRC &&
+         plen == 0 && !tab[0].used;
+    ok = ok && wt_feed(tab, &clock, "na", "gone", text, 1024, 0, page, &plen, dropped) == WA_MORE;
+    len = wpart_put(part, 1, 0, 1, 0, "gone", NULL, 0);
+    ok = ok && wpart_parse(part, len, &w) == 0 && wasm_feed(tab, &clock, "na", &w, page, &plen, dropped) == WA_STATUS &&
+         !tab[0].used && wt_feed(tab, &clock, "na", "gone", text, 1024, 1, page, &plen, dropped) == WA_MORE;
+    fail += check("assembler: CRC failure reported; a status part discards the page", ok);
+    memset(tab, 0, sizeof tab);
+
+    /* Names and markup (spec section 1) */
+    ok = page_name_valid("index", 5) && page_name_valid("a", 1) && page_name_valid("a-b_c9", 6) &&
+         page_name_valid("abcdefghijklmnopqrstuvwx", 24) && !page_name_valid("", 0) &&
+         !page_name_valid("abcdefghijklmnopqrstuvwxy", 25) && !page_name_valid("Index", 5) &&
+         !page_name_valid("a.b", 3) && !page_name_valid("a/b", 3) && !page_name_valid("a b", 3) &&
+         !page_name_valid("\xc3\xa9", 2) && !page_text_check((const uint8_t *)WEB_EXAMPLE, strlen(WEB_EXAMPLE)) &&
+         page_text_check(text, 0) && page_text_check(text, WEB_PAGE_MAX + 1) &&
+         page_text_check((const uint8_t *)"caf\xe9", 4) && page_text_check((const uint8_t *)"a\0b", 3) &&
+         !page_text_check((const uint8_t *)"caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x93\xa1", 14);
+    fail += check("page names [a-z0-9_-]{1,24}; page text: 1 to 4096 bytes of UTF-8", ok);
+    {
+        static const int KIND[] = { GL_H1, GL_TEXT, GL_ITEM, GL_ITEM, GL_LINK, GL_LINK, GL_PRE_ON, GL_PRE, GL_PRE_OFF };
+        static const char *const TEXT[] = { "Station NA", "Open 06:00-22:00 UTC, 20 WPM on the west line.",
+            "Water: 2 days", "Fuel: 40 L", "Weather report", "Station EU", "", "QRV 3550 kHz", "" };
+        gparse_t g = { (const uint8_t *)WEB_EXAMPLE, strlen(WEB_EXAMPLE), false };
+        gline_t l;
+        size_t k = 0;
+        ok = g.left == 160;
+        while (gmi_next(&g, &l)) {
+            if (k >= 9 || l.kind != KIND[k] || l.len != strlen(TEXT[k]) || memcmp(l.text, TEXT[k], l.len) != 0) ok = false;
+            if (k == 4 && (l.tlen != 7 || memcmp(l.target, "weather", 7) != 0)) ok = false;
+            if (k == 5 && (l.tlen != 9 || memcmp(l.target, "@eu/index", 9) != 0)) ok = false;
+            k++;
+        }
+        fail += check("markup: the 160-byte example of the spec, line by line", ok && k == 9);
+    }
+    {
+        static const char *const more = "## Two\r\n### Three\n#No space\n> Quoted\n=>  spaced\t label \n=>\n=> x://y\n"
+                                        "```alt\n# not a heading\n=> not a link";
+        static const int KIND[] = { GL_H2, GL_H3, GL_TEXT, GL_QUOTE, GL_LINK, GL_TEXT, GL_LINK, GL_PRE_ON, GL_PRE, GL_PRE };
+        gparse_t g = { (const uint8_t *)more, strlen(more), false };
+        gline_t l;
+        size_t k = 0;
+        ok = true;
+        while (gmi_next(&g, &l)) {
+            if (k >= 10 || l.kind != KIND[k]) ok = false;
+            if (k == 0 && (l.len != 3 || memcmp(l.text, "Two", 3) != 0)) ok = false;       /* CR LF line end */
+            if (k == 4 && (l.tlen != 6 || memcmp(l.target, "spaced", 6) != 0 || l.len != 6 ||
+                           memcmp(l.text, "label ", 6) != 0)) ok = false;
+            k++;
+        }
+        ok = ok && k == 10 && gmi_target((const uint8_t *)"weather", 7, st, nm) == GT_PAGE && !strcmp(nm, "weather") &&
+             gmi_target((const uint8_t *)"@eu/index", 9, st, nm) == GT_REMOTE && !strcmp(st, "eu") &&
+             !strcmp(nm, "index") && gmi_target((const uint8_t *)"http://example.org/", 19, st, nm) == GT_OTHER &&
+             gmi_target((const uint8_t *)"@eu/", 4, st, nm) == GT_OTHER &&
+             gmi_target((const uint8_t *)"@/index", 7, st, nm) == GT_OTHER &&
+             gmi_target((const uint8_t *)"@eu/Index", 9, st, nm) == GT_OTHER &&
+             gmi_target((const uint8_t *)"Weather", 7, st, nm) == GT_OTHER &&
+             gmi_target((const uint8_t *)"@eu/a/b", 7, st, nm) == GT_OTHER;
+        fail += check("markup: every kind of line, link targets", ok);
+        len = gmi_console((const uint8_t *)WEB_EXAMPLE, strlen(WEB_EXAMPLE), shown, sizeof shown);
+        ok = len == strlen(WEB_EXAMPLE_CON) && !strcmp(shown, WEB_EXAMPLE_CON);
+        len = gmi_console((const uint8_t *)"# \x1b[2J\tx\n", 9, shown, sizeof shown);
+        ok = ok && !strcmp(shown, "  ?[2J x\n  ======\n") && gmi_console(text, WEB_PAGE_MAX, shown, 16) == 15;
+        fail += check("markup: console rendering of the example, control characters", ok);
+    }
+
+    /* Gateway (spec section 5) */
+    {
+        static const char *const in = "<b>\"x\" & 'y'</b> caf\xc3\xa9 \xff\xc3 \xc0\x80 \x01\t.";
+        static const char *const out = "&lt;b&gt;&quot;x&quot; &amp; &#39;y&#39;&lt;/b&gt; caf\xc3\xa9 ?? ?? ?\t.";
+        wbuf_t b = { NULL, 0, 0, false };
+        wb_esc(&b, (const uint8_t *)in, strlen(in));
+        ok = b.p && !b.bad && !strcmp(b.p, out);
+        wb_free(&b);
+        fail += check("HTML escaping: & < > \" ', invalid UTF-8, control characters", ok);
+    }
+    {
+        static const char *const get = "GET /page/na/index?x=1 HTTP/1.1\r\n" WT_HOST "Accept: */*\r\n\r\n";
+        static const char *const lf = "GET / HTTP/1.0\nhost:  LOCALHOST:8080 \n\n";
+        static const char *const post = "POST /send HTTP/1.1\r\n" WT_HOST WT_FORM "Content-Length: 11\r\n\r\nt=mail&m=Hi";
+        ok = http_parse((const uint8_t *)get, strlen(get), 8080, &q) == HP_OK && !q.post &&
+             !strcmp(q.path, "/page/na/index") && http_parse((const uint8_t *)get, strlen(get) - 1, 8080, &q) == HP_MORE &&
+             http_parse((const uint8_t *)get, 0, 8080, &q) == HP_MORE &&
+             http_parse((const uint8_t *)lf, strlen(lf), 8080, &q) == HP_OK && !strcmp(q.path, "/");
+        ok = ok && http_parse((const uint8_t *)post, strlen(post), 8080, &q) == HP_OK && q.post &&
+             !strcmp(q.path, "/send") && q.blen == 11 && !memcmp(q.body, "t=mail&m=Hi", 11) &&
+             http_parse((const uint8_t *)post, strlen(post) - 1, 8080, &q) == HP_MORE;
+        fail += check("HTTP: GET and POST requests parsed, incomplete ones wait", ok);
+    }
+    {
+        static const struct { const char *req; int status; } BAD[] = {
+            { "GET / HTTP/1.1\r\nHost: evil.example:8080\r\n\r\n", 403 },
+            { "GET / HTTP/1.1\r\nHost: 127.0.0.1:8081\r\n\r\n", 403 },
+            { "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 403 },
+            { "GET / HTTP/1.1\r\n\r\n", 400 },
+            { "GET / HTTP/1.1\r\n" WT_HOST WT_HOST "\r\n", 400 },
+            { "GET / HTTP/1.1\r\n" WT_HOST " folded\r\n\r\n", 400 },
+            { "GET / HTTP/1.1\r\n" WT_HOST "No colon\r\n\r\n", 400 },
+            { "GET  / HTTP/1.1\r\n" WT_HOST "\r\n", 400 },
+            { "GET http://127.0.0.1:8080/ HTTP/1.1\r\n" WT_HOST "\r\n", 400 },
+            { "get / HTTP/1.1\r\n" WT_HOST "\r\n", 400 },
+            { "GET /\r\n" WT_HOST "\r\n", 400 },
+            { "\r\n\r\n", 400 },
+            { "GET / HTTP/2.0\r\n" WT_HOST "\r\n", 505 },
+            { "PUT / HTTP/1.1\r\n" WT_HOST "\r\n", 405 },
+            { "HEAD / HTTP/1.1\r\n" WT_HOST "\r\n", 405 },
+            { "GET / HTTP/1.1\r\n" WT_HOST "Content-Length: 3\r\n\r\nabc", 400 },
+            { "POST /send HTTP/1.1\r\n" WT_HOST WT_FORM "\r\n", 411 },
+            { "POST /send HTTP/1.1\r\n" WT_HOST WT_FORM "Content-Length: 9000\r\n\r\n", 413 },
+            { "POST /send HTTP/1.1\r\n" WT_HOST WT_FORM "Content-Length: 99999999\r\n\r\n", 413 },
+            { "POST /send HTTP/1.1\r\n" WT_HOST WT_FORM "Content-Length: -1\r\n\r\n", 400 },
+            { "POST /send HTTP/1.1\r\n" WT_HOST WT_FORM "Content-Length: 1\r\nContent-Length: 1\r\n\r\nx", 400 },
+            { "POST /send HTTP/1.1\r\n" WT_HOST "Content-Type: text/plain\r\nContent-Length: 1\r\n\r\nx", 415 },
+            { "POST /send HTTP/1.1\r\n" WT_HOST WT_FORM "Transfer-Encoding: chunked\r\n\r\n", 501 },
+        };
+        ok = true;
+        for (size_t i = 0; i < sizeof BAD / sizeof BAD[0]; i++)
+            if (http_parse((const uint8_t *)BAD[i].req, strlen(BAD[i].req), 8080, &q) != BAD[i].status) ok = false;
+        fail += check("HTTP: wrong Host 403, no Host 400, other methods 405, bad lengths", ok);
+        memset(big, 'a', sizeof big);
+        memcpy(big, "GET /", 5);
+        ok = http_parse(big, WEB_REQ_MAX - 1, 8080, &q) == HP_MORE && http_parse(big, WEB_REQ_MAX, 8080, &q) == 431;
+        len = (size_t)snprintf((char *)big, sizeof big, "GET /%0100d HTTP/1.1\r\n" WT_HOST "\r\n", 0);
+        ok = ok && http_parse(big, len, 8080, &q) == HP_OK && q.path[0] == '\0';
+        fail += check("HTTP: a head of 8192 bytes without its end is refused (431)", ok);
+    }
+    {
+        static const char *const body = "t=mail&to=&m=Hello+World%21+%3Cb%3E%c3%A9&k=abc&mm=1&z";
+        ok = form_field((const uint8_t *)body, strlen(body), "t", f, sizeof f) == 4 && !strcmp(f, "mail") &&
+             form_field((const uint8_t *)body, strlen(body), "to", f, sizeof f) == 0 && !f[0] &&
+             form_field((const uint8_t *)body, strlen(body), "m", f, sizeof f) == 18 &&
+             !strcmp(f, "Hello World! <b>\xc3\xa9") && form_field((const uint8_t *)body, strlen(body), "k", f, 4) == 3 &&
+             form_field((const uint8_t *)body, strlen(body), "k", f, 3) == -2 &&
+             form_field((const uint8_t *)body, strlen(body), "z", f, sizeof f) == -1 &&
+             form_field((const uint8_t *)body, strlen(body), "x", f, sizeof f) == -1 &&
+             form_field((const uint8_t *)"m=a&m=b", 7, "m", f, sizeof f) == -2 &&
+             form_field((const uint8_t *)"m=%", 3, "m", f, sizeof f) == -2 &&
+             form_field((const uint8_t *)"m=%4", 4, "m", f, sizeof f) == -2 &&
+             form_field((const uint8_t *)"m=%4&n=1", 8, "m", f, sizeof f) == -2 &&
+             form_field((const uint8_t *)"m=%zz", 5, "m", f, sizeof f) == -2 &&
+             form_field((const uint8_t *)"m=a%00b", 7, "m", f, sizeof f) == -2 &&
+             form_field((const uint8_t *)"m=%41%7a", 8, "m", f, sizeof f) == 2 && !strcmp(f, "Az") &&
+             form_field((const uint8_t *)"", 0, "m", f, sizeof f) == -1;
+        fail += check("form fields: percent-decoding, bounds, bad escapes, NUL, twice", ok);
+    }
+    memset(&nd, 0, sizeof nd);
+    strcpy(nd.id, "eu");
+    strcpy(nd.dir, "data_selftest_none");               /* no such directory: an empty station */
+    nd.baud = 1200;
+    nd.mode = MODE_SERVER;
+    nd.web_port = 8080;
+    nd.web_fd = -1;
+    nd.link_fd = -1;
+    strcpy(nd.web_token, "0123456789abcdef0123456789abcdef");
+    for (unsigned i = 0; i < KEY_LEN; i++) psk[i] = (uint8_t)i;
+    keys_pair(psk, "eu", "na", &etx, &erx);
+    keys_pair(psk, "na", "eu", &ntx, &nrx);
+    nd.ktx = etx;
+    wt_request(&nd, &c, "GET / HTTP/1.1\r\n" WT_HOST "\r\n");
+    ok = c.state == WC_WRITE && c.out && !strncmp(c.out, "HTTP/1.1 200 OK\r\n", 17) &&
+         strstr(c.out, "\r\nContent-Type: text/html; charset=utf-8\r\n") &&
+         strstr(c.out, "\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'\r\n") &&
+         strstr(c.out, "\r\nX-Content-Type-Options: nosniff\r\n") && strstr(c.out, "\r\nReferrer-Policy: no-referrer\r\n") &&
+         strstr(c.out, "\r\nCache-Control: no-store\r\n") && strstr(c.out, "\r\nConnection: close\r\n\r\n<!doctype html>") &&
+         strstr(c.out, "name=k value=0123456789abcdef0123456789abcdef>") && !strstr(c.out, "<script") &&
+         !strstr(c.out, "http://") && !strstr(c.out, "https://") && strlen(c.out) == c.out_len;
+    snprintf(name, sizeof name, "gateway: GET / of an empty station, %zu bytes, headers", c.out ? c.out_len : (size_t)0);
+    web_conn_close(&c);
+    fail += check(name, ok);
+    ok = wt_status(&nd, "POST /send HTTP/1.1\r\n" WT_HOST WT_FORM "Content-Length: 11\r\n\r\nt=mail&m=Hi", "HTTP/1.1 403 ") &&
+         wt_status(&nd, "POST /send HTTP/1.1\r\n" WT_HOST WT_FORM "Content-Length: 46\r\n\r\n"
+                   "t=mail&m=Hi&k=0123456789abcdef0123456789abcdeX", "HTTP/1.1 403 ") &&
+         wt_status(&nd, "POST /get HTTP/1.1\r\n" WT_HOST WT_FORM "Content-Length: 7\r\n\r\nn=index", "HTTP/1.1 403 ") &&
+         wt_status(&nd, "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n", "HTTP/1.1 403 ") &&
+         wt_status(&nd, "GET /nothing HTTP/1.1\r\n" WT_HOST "\r\n", "HTTP/1.1 404 ") &&
+         wt_status(&nd, "GET /page/na/index HTTP/1.1\r\n" WT_HOST "\r\n", "HTTP/1.1 404 ") &&
+         wt_status(&nd, "GET /page/-/../x HTTP/1.1\r\n" WT_HOST "\r\n", "HTTP/1.1 404 ") &&
+         wt_status(&nd, "GET /page/..%2f..%2fsecret.key/x HTTP/1.1\r\n" WT_HOST "\r\n", "HTTP/1.1 404 ") &&
+         wt_status(&nd, "GET /send HTTP/1.1\r\n" WT_HOST "\r\n", "HTTP/1.1 405 ") &&
+         wt_status(&nd, "POST / HTTP/1.1\r\n" WT_HOST WT_FORM "Content-Length: 0\r\n\r\n", "HTTP/1.1 405 ") &&
+         wt_status(&nd, "DELETE / HTTP/1.1\r\n" WT_HOST "\r\n", "HTTP/1.1 405 ") &&
+         wt_status(&nd, "\x16\x03\x01\x02\r\n\r\n", "HTTP/1.1 400 ");
+    memset(&c, 0, sizeof c);                            /* a request that arrives in pieces, then too much */
+    c.state = WC_READ;
+    c.fd = -1;
+    web_conn_feed(&nd, &c, (const uint8_t *)"GET /nothing HT", 15);
+    ok = ok && c.state == WC_READ && !c.out;
+    web_conn_feed(&nd, &c, (const uint8_t *)"TP/1.1\r\n" WT_HOST "\r\n", 8 + strlen(WT_HOST) + 2);
+    ok = ok && c.state == WC_WRITE && c.out && !strncmp(c.out, "HTTP/1.1 404 ", 13);
+    web_conn_close(&c);
+    c.state = WC_READ;
+    memset(big, 'a', sizeof big);
+    web_conn_feed(&nd, &c, big, sizeof big);
+    ok = ok && c.state == WC_WRITE && c.out && (!strncmp(c.out, "HTTP/1.1 413 ", 13) || !strncmp(c.out, "HTTP/1.1 431 ", 13));
+    web_conn_close(&c);
+    fail += check("gateway: POST without the token 403, unknown path 404, pieces, 8 KiB", ok);
+
+    /* The two frame types (spec section 2): routed, as M-frames, as hand-off entries */
+    memcpy(nonce, salt, 4);
+    memset(nonce + 4, 0, NONCE_LEN - 4);
+    hl = route_put(pl, 7, "na", "eu");
+    bl = wpart_put(pl + hl, 0, 0, 1, crc16_ccitt((const uint8_t *)WEB_EXAMPLE, 160), "index", (const uint8_t *)WEB_EXAMPLE, 160);
+    len = frame_encode_flags(&ntx, T_WEB_PAGE, type_prio(T_WEB_PAGE), FLAG_ROUTED, 0x2b, 0, nonce, pl, hl + bl, frame);
+    ok = len && frame_header_parse(frame, &h) == 0 && h.type == 11 && h.prio == 3 && frame_verify(&erx, frame, len) == FR_OK;
+    ml = mframe_from_v11(&ntx, frame, len, m);
+    ok = ok && ml && (m[0] & 0xFDu) == 0xBDu && mframe_open(&erx, m, ml, &o, plain) == MR_OK && o.type == T_WEB_PAGE &&
+         o.prio == 3 && o.r == 1 && route_parse(plain, o.len, &rt) == 0 && !strcmp(rt.origin, "na") &&
+         wpart_parse(plain + rt.hlen, o.len - rt.hlen, &w) == 0 && w.dlen == 160 && !memcmp(w.data, WEB_EXAMPLE, 160) &&
+         crc16_ccitt(w.data, w.dlen) == w.crc;
+    m[0] ^= 0x04u;                                              /* priority 2 on a web-page */
+    ok = ok && mframe_open(&erx, m, ml, &o, plain) == MR_FORMAT;
+    m[0] = (uint8_t)(12u << 4 | 3u << 2 | 1u);                  /* type 12 does not exist */
+    ok = ok && mframe_open(&erx, m, ml, &o, plain) == MR_FORMAT;
+    frame[OFF_TYPE] = 12;
+    ok = ok && frame_header_parse(frame, &h) != 0 && handoff_write(NULL, T_WEB_PAGE, pl, hl + bl, e) == hl + bl + 10 &&
+         handoff_read(NULL, e, hl + bl + 10, &type, plain, &plen) == HO_OK && type == T_WEB_PAGE && plen == hl + bl &&
+         handoff_write(NULL, 12, pl, hl + bl, e) == 0 && type_prio(T_WEB_GET) == 2 && type_prio(T_WEB_PAGE) == 3 &&
+         !strcmp(type_name(10), "web-get") && !strcmp(type_name(11), "web-page") && !type_valid(12) && !type_valid(0);
+    hl = route_put(pl, 7, "eu", "na");
+    memcpy(pl + hl, "index", 5);
+    len = frame_encode_flags(&etx, T_WEB_GET, type_prio(T_WEB_GET), FLAG_ROUTED, 0x2a, 0, nonce, pl, hl + 5, frame);
+    ml = mframe_from_v11(&etx, frame, len, m);
+    ok = ok && ml == M_DATA_MIN + hl + 5 && m[0] == 0xA9 && mframe_open(&nrx, m, ml, &o, plain) == MR_OK &&
+         o.type == T_WEB_GET && o.prio == 2 && o.r == 1 && o.seq == 0x2a && route_parse(plain, o.len, &rt) == 0 &&
+         !strcmp(rt.origin, "eu") && !strcmp(rt.dest, "na") && rt.ttl == 7 && o.len == rt.hlen + 5 &&
+         !memcmp(plain + rt.hlen, "index", 5) && handoff_write(NULL, T_WEB_GET, pl, hl + 5, e) == hl + 15;
+    fail += check("web-get 10 (p2), web-page 11 (p3): routed M-frames, hand-off entries", ok);
+    T = m_frame_symbols(&etx, frame, len, sym);
+    tl = m_wire_text(sym, T, 0, txt, sizeof txt);
+    printf("  web-get telegram reference (key 00..1f, eu -> na, web-get 2a, salt 01020304, ttl 7, @na index):\n  %s",
+           tl ? txt : "?\n");
+    ok = tl && !strcmp(txt, WEB_TG_EXPECT) && m_text_open(&nrx, txt, tl, &o, plain, &r) == MR_OK && o.type == T_WEB_GET &&
+         o.seq == 0x2a && m_text_open(&erx, txt, tl, &o, plain, &r) == MR_TAG;
+    fail += check("web-get telegram vector: opened by na; by eu: tag", ok);
+    {
+        uint8_t body[WEB_PART_LEN];
+        ok = tg_web_body(T_WEB_GET, "index", body) == 5 && !memcmp(body, "index", 5) &&
+             !tg_web_body(T_WEB_GET, "index more", body) && !tg_web_body(T_WEB_GET, "Index", body) &&
+             tg_web_body(T_WEB_PAGE, "index # Hi", body) == 15 && wpart_parse(body, 15, &w) == 0 && w.parts == 1 &&
+             w.dlen == 4 && !memcmp(w.data, "# Hi", 4) && w.crc == crc16_ccitt((const uint8_t *)"# Hi", 4) &&
+             !tg_web_body(T_WEB_PAGE, "index", body) && !tg_web_body(T_WEB_PAGE, "", body);
+        fail += check("--tg-encode web-get NAME, web-page NAME TEXT", ok);
+    }
+    secure_zero(&etx, sizeof etx);
+    secure_zero(&erx, sizeof erx);
+    secure_zero(&ntx, sizeof ntx);
+    secure_zero(&nrx, sizeof nrx);
+    secure_zero(&nd.ktx, sizeof nd.ktx);
+    return fail;
+}
+
+/* ====================================================================
+ * 23. TRANSAT-SCRIPT (docs/TRANSAT-SCRIPT.md): one station script in Lua 5.4
+ *     --script FILE. The station calls the event functions the script
+ *     defines (on_message, on_tick, on_page_request...); the script acts
+ *     through the table bbs. Sandbox: base, string, table, math, utf8,
+ *     coroutine and four functions of os; no io, package, debug, dofile,
+ *     loadfile; text chunks only. Every call into the script is protected,
+ *     limited to 10 million VM instructions and to 16 MiB of memory: an
+ *     error or a runaway script is reported and the station keeps running.
+ *     Built only with -DTRANSAT_LUA (see the head of this file).
+ * ==================================================================== */
+
+#if defined(TRANSAT_LUA)
+
+#define SCRIPT_SRC_MAX   (1024u * 1024u)    /* largest script file */
+#define SCRIPT_HOOK_STEP 1000               /* the count hook runs every 1000 VM instructions */
+
+typedef struct {
+    lua_State    *L;                /* NULL: no script loaded */
+    node_t       *node;
+    char          file[256];        /* --script FILE; "" = none */
+    char          chunk[64];        /* "@name.lua": how the error messages name the file */
+    size_t        mem;              /* bytes the script holds */
+    long          steps;            /* VM instructions left for the event call in progress */
+    int           depth;            /* inside a call: events are not nested */
+    char          error[240];       /* last error, "" = none */
+    double        error_at;
+    unsigned long errors, calls, repeats;
+    double        sent[SCRIPT_RATE];    /* bbs.send: when the last 30 messages were queued */
+    unsigned      sent_n, sent_at;
+    jmp_buf       panic;
+    bool          panic_set;
+} script_t;
+
+typedef struct {                    /* arguments and results of one protected call */
+    const char    *fn;              /* event function */
+    const char    *s1, *s2, *s3;
+    const uint8_t *data;
+    size_t         len;
+    uint32_t       a, b;
+    const route_t *rt;
+    bool           flag, result;
+    uint8_t       *out;             /* on_page_request: WEB_PAGE_MAX bytes */
+    size_t         out_len;
+    char           list[160];       /* "script": the event functions defined */
+} sarg_t;
+
+static script_t g_script;
+
+static const char *const SCRIPT_EVENTS[] = {
+    "on_start", "on_stop", "on_tick", "on_link", "on_message", "on_file", "on_ack", "on_page", "on_page_request",
+    "on_command",
+};
+
+/* Memory of the script: nothing is granted beyond SCRIPT_MEM_MAX, Lua then raises "not enough memory" */
+static void *script_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
+{
+    script_t *s = ud;
+    if (!ptr) osize = 0;
+    if (nsize == 0) {
+        free(ptr);
+        s->mem -= osize;
+        return NULL;
+    }
+    if (nsize > osize && s->mem - osize + nsize > SCRIPT_MEM_MAX) return NULL;
+    void *q = realloc(ptr, nsize);
+    if (!q) return nsize <= osize ? ptr : NULL;
+    s->mem = s->mem - osize + nsize;
+    return q;
+}
+
+/* Count hook: the instruction budget of the event call. Once it is spent,
+ * the hook runs at every instruction, so that a pcall in the script cannot
+ * keep the call alive. */
+static void script_hook(lua_State *L, lua_Debug *ar)
+{
+    script_t *s = &g_script;
+    int step = lua_gethookcount(L);
+    (void)ar;
+    s->steps -= step;
+    if (s->steps > 0) {
+        if (step != SCRIPT_HOOK_STEP) lua_sethook(L, script_hook, LUA_MASKCOUNT, SCRIPT_HOOK_STEP);
+        return;
+    }
+    if (step != 1) lua_sethook(L, script_hook, LUA_MASKCOUNT, 1);
+    luaL_where(L, 0);                                   /* where the script was, not where it was called from */
+    lua_pushfstring(L, "instruction limit reached (%d VM instructions per event call)", SCRIPT_STEPS);
+    lua_concat(L, 2);
+    lua_error(L);
+}
+
+/* Message handler without traceback: the error as "file:line: message" */
+static int script_msgh(lua_State *L)
+{
+    if (lua_type(L, 1) == LUA_TSTRING) return 1;
+    if (luaL_callmeta(L, 1, "__tostring") && lua_type(L, -1) == LUA_TSTRING) return 1;
+    lua_pushfstring(L, "(error object is a %s value)", luaL_typename(L, 1));
+    return 1;
+}
+
+/* An error outside every protected call cannot happen (each entry below is
+ * protected). If it does, the state is given up and the station goes on. */
+static int script_panic(lua_State *L)
+{
+    const char *msg = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "error object is not a string";
+    snprintf(g_script.error, sizeof g_script.error, "fatal error outside a protected call: %.160s", msg);
+    if (g_script.panic_set) longjmp(g_script.panic, 1);
+    key_release();
+    con_restore();
+    fprintf(stderr, "transat_bbs: script engine: %s\n", g_script.error);
+    return 0;
+}
+
+/* One or several console lines "[script] ...", control characters replaced */
+static void script_say(const char *s, size_t len)
+{
+    char disp[601];
+    unsigned lines = 0;
+    for (size_t off = 0; (off < len || !lines) && lines < 40; lines++) {
+        const char *nl = memchr(s + off, '\n', len - off);
+        size_t ll = nl ? (size_t)(nl - (s + off)) : len - off;
+        sbuf_t b = { disp, 0, sizeof disp };
+        disp[0] = '\0';
+        sb_clean(&b, (const uint8_t *)s + off, ll);
+        con("[script] %s", disp);
+        off += ll + 1;
+    }
+}
+
+static void script_report(const char *what, int rc, const char *msg)
+{
+    script_t *s = &g_script;
+    char disp[sizeof s->error];
+    double now = now_mono();
+    size_t ml = strlen(msg);
+    sanitize_display((const uint8_t *)msg, ml < sizeof disp - 40 ? ml : sizeof disp - 40, disp, sizeof disp);
+    if (rc == LUA_ERRMEM) strcat(disp, " (the script may use 16 MiB)");
+    s->errors++;
+    if (!strcmp(disp, s->error) && now - s->error_at < 60.0) {      /* the same again: once a minute */
+        s->repeats++;
+        return;
+    }
+    memcpy(s->error, disp, sizeof s->error);
+    s->error_at = now;
+    con("[script] error in %s: %s", what, disp);
+}
+
+/* f(a) in protected mode, with the budget of one event call. Never inlined:
+ * script_run, which holds the setjmp, keeps no variable of its own. */
+static NOINLINE bool script_pcall(const char *what, lua_CFunction f, sarg_t *a)
+{
+    script_t *s = &g_script;
+    lua_State *L = s->L;
+    int base = lua_gettop(L);
+    s->depth++;
+    s->panic_set = true;
+    s->calls++;
+    s->steps = SCRIPT_STEPS;
+    lua_sethook(L, script_hook, LUA_MASKCOUNT, SCRIPT_HOOK_STEP);
+    lua_pushcfunction(L, script_msgh);
+    lua_pushcfunction(L, f);
+    lua_pushlightuserdata(L, a);
+    int rc = lua_pcall(L, 1, 0, base + 1);
+    if (rc != LUA_OK)
+        script_report(what, rc, lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "error object is not a string");
+    lua_settop(L, base);
+    if (rc == LUA_ERRMEM) lua_gc(L, LUA_GCCOLLECT);
+    s->panic_set = false;
+    s->depth--;
+    return rc == LUA_OK;
+}
+
+/* The state is lost after a panic: it is abandoned, never closed */
+static bool script_lost(void)
+{
+    script_t *s = &g_script;
+    s->L = NULL;
+    s->mem = 0;
+    s->depth = 0;
+    s->panic_set = false;
+    s->errors++;
+    con("[script] %s: the script is stopped (script reload starts it again)", s->error);
+    return false;
+}
+
+/* Every entry into the script goes through here. False: no script, a call
+ * in progress (events are not nested), or an error, which was reported. */
+static bool script_run(const char *what, lua_CFunction f, sarg_t *a)
+{
+    if (!g_script.L || g_script.depth) return false;
+    if (setjmp(g_script.panic) != 0) return script_lost();
+    return script_pcall(what, f, a);
+}
+
+/* --- The table bbs (spec section 3) --- */
+
+static int script_fail(lua_State *L, const char *why)
+{
+    lua_pushnil(L);
+    lua_pushstring(L, why);
+    return 2;
+}
+
+/* bbs.send and bbs.page_get: at most SCRIPT_RATE frames per minute */
+static bool script_rate_ok(const script_t *s)
+{
+    return s->sent_n < SCRIPT_RATE || now_mono() - s->sent[s->sent_at] >= 60.0;
+}
+
+static void script_rate_note(script_t *s)
+{
+    s->sent[s->sent_at] = now_mono();
+    s->sent_at = (s->sent_at + 1u) % SCRIPT_RATE;
+    if (s->sent_n < SCRIPT_RATE) s->sent_n++;
+}
+
+/* dest of bbs.send: nil = like a console message without @DEST (--dest, or
+ * not routed), "-" = not routed, "*" or a station name. False: *why. */
+static bool script_dest(const node_t *n, const char *to, const char **dest, const char **why)
+{
+    *dest = n->dest[0] ? n->dest : NULL;
+    if (!to) return true;
+    *dest = !strcmp(to, "-") ? NULL : to;
+    if (!*dest || route_all(to)) return true;
+    if (!id_valid(to, strlen(to))) *why = "invalid destination: a station name, \"*\" or \"-\"";
+    else if (!strcmp(to, n->id)) *why = "the destination is this station";
+    else return true;
+    return false;
+}
+
+/* bbs.send(type, text [, dest]) -> seq | nil, reason */
+static int bbs_send(lua_State *L)
+{
+    static const uint8_t TYPES[] = { T_MAIL, T_BULLETIN, T_ALERT, T_ALIVE, T_CHAT };
+    script_t *s = &g_script;
+    size_t len = 0;
+    const char *tn = luaL_checkstring(L, 1), *text = luaL_checklstring(L, 2, &len), *to = luaL_optstring(L, 3, NULL);
+    const char *why = NULL, *dest = NULL;
+    uint8_t type = 0;
+    for (size_t i = 0; i < sizeof TYPES; i++)
+        if (!strcmp(tn, type_name(TYPES[i]))) type = TYPES[i];
+    if (!type) return script_fail(L, "unknown type: mail, bulletin, alert, alive or chat");
+    if (!script_dest(s->node, to, &dest, &why)) return script_fail(L, why);
+    if (!script_rate_ok(s)) return script_fail(L, "rate limit: 30 messages per minute");
+    spool_item_t *it = text_send(s->node, type, dest, (const uint8_t *)text, len, &why);
+    if (!it) return script_fail(L, why);
+    script_rate_note(s);
+    lua_pushinteger(L, (lua_Integer)it->seq);
+    return 1;
+}
+
+/* bbs.page_get([station,] name) -> seq | nil, reason */
+static int bbs_page_get(lua_State *L)
+{
+    script_t *s = &g_script;
+    bool two = lua_gettop(L) >= 2;
+    const char *station = two ? luaL_optstring(L, 1, NULL) : NULL, *name = luaL_checkstring(L, two ? 2 : 1), *why = NULL;
+    if (station && !id_valid(station, strlen(station))) return script_fail(L, "invalid station name");
+    if (!script_rate_ok(s)) return script_fail(L, "rate limit: 30 messages per minute");
+    spool_item_t *it = page_ask(s->node, station, name, &why);
+    if (!it) return script_fail(L, why);
+    script_rate_note(s);
+    lua_pushinteger(L, (lua_Integer)it->seq);
+    return 1;
+}
+
+/* bbs.page_publish(name, text) -> true | nil, reason */
+static int bbs_page_publish(lua_State *L)
+{
+    size_t len = 0;
+    const char *name = luaL_checkstring(L, 1), *text = luaL_checklstring(L, 2, &len), *why = NULL;
+    if (page_publish(g_script.node, name, (const uint8_t *)text, len, &why) != 0) return script_fail(L, why);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+/* bbs.print(...): console lines; print is the same function */
+static int bbs_print(lua_State *L)
+{
+    luaL_Buffer b;
+    int n = lua_gettop(L);
+    size_t len = 0;
+    luaL_buffinit(L, &b);
+    for (int i = 1; i <= n; i++) {
+        if (i > 1) luaL_addchar(&b, '\t');
+        luaL_tolstring(L, i, NULL);
+        luaL_addvalue(&b);
+    }
+    luaL_pushresult(&b);
+    const char *s = lua_tolstring(L, -1, &len);
+    script_say(s, len);
+    return 0;
+}
+
+/* bbs.status() -> table */
+static int bbs_status(lua_State *L)
+{
+    const node_t *n = g_script.node;
+    lua_createtable(L, 0, 9);
+    lua_pushstring(L, n->id);
+    lua_setfield(L, -2, "node");
+    if (n->peer[0]) {
+        lua_pushstring(L, n->peer);
+        lua_setfield(L, -2, "peer");
+    }
+    lua_pushboolean(L, n->link_up);
+    lua_setfield(L, -2, "link");
+    lua_pushinteger(L, (lua_Integer)n->spool_n);
+    lua_setfield(L, -2, "spool");
+    lua_pushstring(L, n->mode == MODE_PAPER ? "paper" : n->morse ? "morse" : "binary");
+    lua_setfield(L, -2, "line");
+    lua_pushinteger(L, (lua_Integer)n->baud);
+    lua_setfield(L, -2, "baud");
+    lua_pushinteger(L, (lua_Integer)n->wpm);
+    lua_setfield(L, -2, "wpm");
+    lua_pushboolean(L, n->vault.open);
+    lua_setfield(L, -2, "vault");
+    lua_pushliteral(L, "1.3");
+    lua_setfield(L, -2, "version");
+    return 1;
+}
+
+static int bbs_now(lua_State *L)
+{
+    lua_pushinteger(L, (lua_Integer)time(NULL));
+    return 1;
+}
+
+/* A file name of data_ID/script/: [A-Za-z0-9._-]{1,32}, no leading dot */
+static bool script_name_valid(const char *s)
+{
+    size_t l = strlen(s);
+    if (l < 1 || l > SCRIPT_NAME_MAX || s[0] == '.') return false;
+    for (size_t i = 0; i < l; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+              c == '-'))
+            return false;
+    }
+    return true;
+}
+
+/* bbs.read(name) -> content | nil, reason. The file is read into memory
+ * that belongs to the script (a userdata), so that an error cannot leak it. */
+static int bbs_read(lua_State *L)
+{
+    const node_t *n = g_script.node;
+    const char *name = luaL_checkstring(L, 1);
+    char path[96];
+    size_t cap = SCRIPT_FILE_MAX + (n->vault.open ? VFILE_OVERHEAD : 0u), len = 0, plen = 0, off = 0;
+    struct stat st;
+    if (!script_name_valid(name)) return script_fail(L, "invalid name: [A-Za-z0-9._-]{1,32}, no leading dot");
+    snprintf(path, sizeof path, "%s/script/%.32s%s", n->dir, name, n->vault.open ? ".tbv" : "");
+    uint8_t *d = lua_newuserdatauv(L, cap, 0);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    bool ok = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 && (uint64_t)st.st_size <= cap;
+    while (ok && len < (size_t)st.st_size) {
+        ssize_t r = read(fd, d + len, (size_t)st.st_size - len);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) ok = false;
+        else len += (size_t)r;
+    }
+    if (fd >= 0) close(fd);
+    if (!ok) return script_fail(L, fd >= 0 ? "not a file of at most 65536 bytes" : "no such file");
+    plen = len;
+    if (n->vault.open) {
+        if (!vfile_open(&n->vault, d, len, &plen)) return script_fail(L, "the sealed file does not open (damaged?)");
+        off = VFILE_HDR;
+    }
+    lua_pushlstring(L, (const char *)d + off, plen);
+    secure_zero(d, len);
+    return 1;
+}
+
+/* bbs.write(name, data) -> true | nil, reason: data_ID/script/NAME, atomically; a sealed file in a vault */
+static int bbs_write(lua_State *L)
+{
+    const node_t *n = g_script.node;
+    size_t len = 0;
+    const char *name = luaL_checkstring(L, 1), *data = luaL_checklstring(L, 2, &len);
+    char dir[40], path[96], tmp[48];
+    if (!script_name_valid(name)) return script_fail(L, "invalid name: [A-Za-z0-9._-]{1,32}, no leading dot");
+    if (len > SCRIPT_FILE_MAX) return script_fail(L, "data longer than 65536 bytes");
+    snprintf(dir, sizeof dir, "%s/script", n->dir);
+    snprintf(tmp, sizeof tmp, "%s/.tmp", dir);
+    snprintf(path, sizeof path, "%s/%.32s%s", dir, name, n->vault.open ? ".tbv" : "");
+    mkdir(dir, 0700);
+    int rc;
+    if (n->vault.open) {
+        uint8_t *sealed = malloc(len + VFILE_OVERHEAD);
+        if (!sealed) return script_fail(L, "out of memory");
+        size_t sl = vfile_seal(&n->vault, (const uint8_t *)data, len, sealed);
+        rc = file_put_atomic(dir, tmp, path, sealed, sl);
+        free(sealed);
+    } else {
+        rc = file_put_atomic(dir, tmp, path, (const uint8_t *)data, len);
+    }
+    if (rc != 0) return script_fail(L, strerror(errno));
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+/* load(chunk [, chunkname [, mode [, env]]]): text chunks only, whatever mode says */
+static int script_load_text(lua_State *L)
+{
+    int n = lua_gettop(L);
+    if (n < 3) {
+        lua_settop(L, 3);
+        n = 3;
+    }
+    lua_pushliteral(L, "t");
+    lua_replace(L, 3);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    lua_call(L, n, LUA_MULTRET);
+    return lua_gettop(L);
+}
+
+/* The sandbox (spec section 4), then the script itself: a = source, its length, chunk name */
+static int script_ev_open(lua_State *L)
+{
+    static const luaL_Reg LIBS[] = {
+        { LUA_GNAME, luaopen_base }, { LUA_STRLIBNAME, luaopen_string }, { LUA_TABLIBNAME, luaopen_table },
+        { LUA_MATHLIBNAME, luaopen_math }, { LUA_UTF8LIBNAME, luaopen_utf8 }, { LUA_COLIBNAME, luaopen_coroutine },
+        { LUA_OSLIBNAME, luaopen_os }, { NULL, NULL },
+    };
+    static const luaL_Reg BBS[] = {
+        { "send", bbs_send }, { "page_get", bbs_page_get }, { "page_publish", bbs_page_publish },
+        { "print", bbs_print }, { "status", bbs_status }, { "now", bbs_now }, { "read", bbs_read },
+        { "write", bbs_write }, { NULL, NULL },
+    };
+    static const char *const OS_KEPT[] = { "time", "date", "clock", "difftime" };
+    const sarg_t *a = lua_touserdata(L, 1);
+    for (const luaL_Reg *lib = LIBS; lib->func; lib++) {
+        luaL_requiref(L, lib->name, lib->func, 1);
+        lua_pop(L, 1);
+    }
+    lua_getglobal(L, LUA_OSLIBNAME);                    /* os: time, date, clock, difftime and nothing else */
+    lua_createtable(L, 0, 4);
+    for (size_t i = 0; i < sizeof OS_KEPT / sizeof OS_KEPT[0]; i++) {
+        lua_getfield(L, -2, OS_KEPT[i]);
+        lua_setfield(L, -2, OS_KEPT[i]);
+    }
+    lua_setglobal(L, LUA_OSLIBNAME);
+    lua_pop(L, 1);
+    lua_pushnil(L);
+    lua_setglobal(L, "dofile");
+    lua_pushnil(L);
+    lua_setglobal(L, "loadfile");
+    lua_getglobal(L, "load");
+    lua_pushcclosure(L, script_load_text, 1);
+    lua_setglobal(L, "load");
+    lua_pushcfunction(L, bbs_print);
+    lua_setglobal(L, "print");
+    luaL_newlib(L, BBS);
+    lua_setglobal(L, "bbs");
+    if (luaL_loadbufferx(L, (const char *)a->data, a->len, a->s1, "t") != LUA_OK) return lua_error(L);
+    lua_call(L, 0, 0);
+    return 0;
+}
+
+/* --- Events (spec section 2): each one is a protected call of the global function, when it exists --- */
+
+/* Pushes the event function; false (nothing pushed) when the script does not define it */
+static bool script_fn(lua_State *L, const char *name)
+{
+    if (lua_getglobal(L, name) == LUA_TFUNCTION) return true;
+    lua_pop(L, 1);
+    return false;
+}
+
+static void script_field(lua_State *L, const char *key, const char *value)
+{
+    lua_pushstring(L, value);
+    lua_setfield(L, -2, key);
+}
+
+/* on_start(), on_stop(), on_tick(now), on_link(up), on_ack(seq, type), on_page(station, name, text) */
+static int script_ev_call(lua_State *L)
+{
+    const sarg_t *a = lua_touserdata(L, 1);
+    int args = 0;
+    if (!script_fn(L, a->fn)) return 0;
+    if (!strcmp(a->fn, "on_tick")) {
+        lua_pushinteger(L, (lua_Integer)time(NULL));
+        args = 1;
+    } else if (!strcmp(a->fn, "on_link")) {
+        lua_pushboolean(L, a->flag);
+        args = 1;
+    } else if (!strcmp(a->fn, "on_ack")) {
+        lua_pushinteger(L, (lua_Integer)a->a);
+        lua_pushstring(L, a->s1);
+        args = 2;
+    } else if (!strcmp(a->fn, "on_page")) {
+        lua_pushstring(L, a->s1);
+        lua_pushstring(L, a->s2);
+        lua_pushlstring(L, (const char *)a->data, a->len);
+        args = 3;
+    }
+    lua_call(L, args, 0);
+    return 0;
+}
+
+/* on_message(m): type, text, seq, time, and from, to for a routed message */
+static int script_ev_message(lua_State *L)
+{
+    const sarg_t *a = lua_touserdata(L, 1);
+    if (!script_fn(L, a->fn)) return 0;
+    lua_createtable(L, 0, 6);
+    script_field(L, "type", a->s1);
+    lua_pushlstring(L, (const char *)a->data, a->len);
+    lua_setfield(L, -2, "text");
+    lua_pushinteger(L, (lua_Integer)a->a);
+    lua_setfield(L, -2, "seq");
+    lua_pushinteger(L, (lua_Integer)a->b);
+    lua_setfield(L, -2, "time");
+    if (a->rt) {
+        script_field(L, "from", a->rt->origin);
+        script_field(L, "to", a->rt->dest);
+    }
+    lua_call(L, 1, 0);
+    return 0;
+}
+
+/* on_file(f): name, size, sha256, and from for a routed transfer */
+static int script_ev_file(lua_State *L)
+{
+    const sarg_t *a = lua_touserdata(L, 1);
+    if (!script_fn(L, a->fn)) return 0;
+    lua_createtable(L, 0, 4);
+    script_field(L, "name", a->s1);
+    lua_pushinteger(L, (lua_Integer)a->a);
+    lua_setfield(L, -2, "size");
+    script_field(L, "sha256", a->s2);
+    if (a->s3 && a->s3[0]) script_field(L, "from", a->s3);
+    lua_call(L, 1, 0);
+    return 0;
+}
+
+/* on_page_request(name, from) -> text | nil; on_command(line) -> true when handled.
+ * What the script returns is not trusted: only a string of 1 to 4096 bytes is a page. */
+static int script_ev_ask(lua_State *L)
+{
+    sarg_t *a = lua_touserdata(L, 1);
+    size_t len = 0;
+    if (!script_fn(L, a->fn)) return 0;
+    lua_pushstring(L, a->s1);
+    if (a->out) {
+        if (a->s2) lua_pushstring(L, a->s2);
+        else lua_pushnil(L);
+    }
+    lua_call(L, a->out ? 2 : 1, 1);
+    if (!a->out) {
+        a->result = lua_toboolean(L, -1);
+        return 0;
+    }
+    if (!lua_toboolean(L, -1)) return 0;                /* nil or false: the published file is served */
+    if (lua_type(L, -1) != LUA_TSTRING)
+        return luaL_error(L, "on_page_request must return the page text (a string) or nil, not a %s value",
+                          luaL_typename(L, -1));
+    const char *text = lua_tolstring(L, -1, &len);
+    if (len < 1 || len > WEB_PAGE_MAX)
+        return luaL_error(L, "on_page_request returned %d bytes: a page is 1 to 4096 bytes", (int)len);
+    memcpy(a->out, text, len);
+    a->out_len = len;
+    a->result = true;
+    return 0;
+}
+
+/* "script": which event functions the script defines */
+static int script_ev_list(lua_State *L)
+{
+    sarg_t *a = lua_touserdata(L, 1);
+    sbuf_t b = { a->list, 0, sizeof a->list };
+    a->list[0] = '\0';
+    for (size_t i = 0; i < sizeof SCRIPT_EVENTS / sizeof SCRIPT_EVENTS[0]; i++) {
+        if (!script_fn(L, SCRIPT_EVENTS[i])) continue;
+        lua_pop(L, 1);
+        if (b.len) sb_str(&b, ", ");
+        sb_str(&b, SCRIPT_EVENTS[i]);
+    }
+    return 0;
+}
+
+static void script_event(const char *fn, sarg_t *a)
+{
+    a->fn = fn;
+    script_run(fn, script_ev_call, a);
+}
+
+static void script_tick(node_t *n)
+{
+    sarg_t a;
+    time_t now = time(NULL);
+    if (!g_script.L || now == n->tick_at) return;
+    n->tick_at = now;
+    memset(&a, 0, sizeof a);
+    script_event("on_tick", &a);
+}
+
+static void script_on_link(node_t *n, bool up)
+{
+    sarg_t a;
+    (void)n;
+    if (!g_script.L) return;
+    memset(&a, 0, sizeof a);
+    a.flag = up;
+    script_event("on_link", &a);
+}
+
+static void script_on_message(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const uint8_t *p, size_t len,
+                              const route_t *rt)
+{
+    sarg_t a;
+    (void)n;
+    if (!g_script.L) return;
+    memset(&a, 0, sizeof a);
+    a.fn = "on_message";
+    a.s1 = type_name(type);
+    a.data = p;
+    a.len = len;
+    a.a = seq;
+    a.b = ts;
+    a.rt = rt;
+    script_run(a.fn, script_ev_message, &a);
+}
+
+static void script_on_file(node_t *n, const char *name, uint32_t size, const char *sha_hex, const char *origin)
+{
+    sarg_t a;
+    (void)n;
+    if (!g_script.L) return;
+    memset(&a, 0, sizeof a);
+    a.fn = "on_file";
+    a.s1 = name;
+    a.s2 = sha_hex;
+    a.s3 = origin;
+    a.a = size;
+    script_run(a.fn, script_ev_file, &a);
+}
+
+static void script_on_ack(node_t *n, uint32_t seq, uint8_t type)
+{
+    sarg_t a;
+    (void)n;
+    if (!g_script.L) return;
+    memset(&a, 0, sizeof a);
+    a.a = seq;
+    a.s1 = type_name(type);
+    script_event("on_ack", &a);
+}
+
+static void script_on_page(node_t *n, const char *station, const char *name, const uint8_t *text, size_t len)
+{
+    sarg_t a;
+    (void)n;
+    if (!g_script.L) return;
+    memset(&a, 0, sizeof a);
+    a.s1 = station;
+    a.s2 = name;
+    a.data = text;
+    a.len = len;
+    script_event("on_page", &a);
+}
+
+/* True when the script supplied the page: *len bytes in text (WEB_PAGE_MAX bytes) */
+static bool script_on_page_request(node_t *n, const char *name, const char *from, uint8_t *text, size_t *len)
+{
+    sarg_t a;
+    (void)n;
+    if (!g_script.L) return false;
+    memset(&a, 0, sizeof a);
+    a.fn = "on_page_request";
+    a.s1 = name;
+    a.s2 = from;
+    a.out = text;
+    if (!script_run(a.fn, script_ev_ask, &a) || !a.result) return false;
+    *len = a.out_len;
+    return true;
+}
+
+static bool script_on_command(node_t *n, const char *line)
+{
+    sarg_t a;
+    (void)n;
+    if (!g_script.L) return false;
+    memset(&a, 0, sizeof a);
+    a.fn = "on_command";
+    a.s1 = line;
+    return script_run(a.fn, script_ev_ask, &a) && a.result;
+}
+
+/* --- Loading, stopping, console --- */
+
+static const char *script_base(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+/* on_stop, then the state is closed */
+static void script_unload(void)
+{
+    script_t *s = &g_script;
+    sarg_t a;
+    if (!s->L) return;
+    memset(&a, 0, sizeof a);
+    script_event("on_stop", &a);
+    if (!s->L) return;                                  /* lost in a panic */
+    s->steps = SCRIPT_STEPS;                            /* finalizers run under the same budget */
+    lua_close(s->L);
+    s->L = NULL;
+    s->mem = 0;
+}
+
+/* Reads and runs the file, then on_start. False: reported, no script is loaded. */
+static bool script_load(void)
+{
+    script_t *s = &g_script;
+    sarg_t a;
+    size_t len = 0;
+    uint8_t *src = file_read_user(s->file, SCRIPT_SRC_MAX, &len);
+    if (!src) {
+        con("[script] %s: %s: no script is loaded", s->file, errno == EFBIG ? "not a regular file of at most 1 MiB" :
+            strerror(errno));
+        return false;
+    }
+    s->error[0] = '\0';
+    s->errors = s->calls = s->repeats = 0;
+    s->mem = 0;
+    s->L = lua_newstate(script_alloc, s);
+    if (!s->L) {
+        free(src);
+        con("[script] %s: out of memory: no script is loaded", s->file);
+        return false;
+    }
+    lua_atpanic(s->L, script_panic);
+    memset(&a, 0, sizeof a);
+    a.data = src;
+    a.len = len;
+    a.s1 = s->chunk;
+    bool ok = script_run("the script", script_ev_open, &a);
+    free(src);
+    if (!ok) {
+        if (s->L) {
+            s->steps = SCRIPT_STEPS;
+            lua_close(s->L);
+        }
+        s->L = NULL;
+        s->mem = 0;
+        con("[script] %s is not loaded: correct it, then type: script reload", s->file);
+        return false;
+    }
+    memset(&a, 0, sizeof a);
+    script_run("the script", script_ev_list, &a);
+    con("[script] %s loaded (%s): %s%s, %zu KiB", s->file, LUA_RELEASE, a.list[0] ? "events " : "no event function",
+        a.list, s->mem / 1024u);
+    memset(&a, 0, sizeof a);
+    script_event("on_start", &a);
+    return s->L != NULL;
+}
+
+/* --script FILE: loaded once the vault is open; data_ID/script/ holds the files of bbs.read and bbs.write */
+static void script_start(node_t *n, const char *file)
+{
+    script_t *s = &g_script;
+    char dir[40];
+    if (strlen(file) >= sizeof s->file) die("--script: file name longer than %zu characters", sizeof s->file - 1);
+    memset(s, 0, sizeof *s);
+    s->node = n;
+    strcpy(s->file, file);
+    snprintf(s->chunk, sizeof s->chunk, "@%.60s", script_base(file));
+    snprintf(dir, sizeof dir, "%s/script", n->dir);
+    mkdir(dir, 0700);
+    script_load();
+}
+
+static void script_stop(node_t *n)
+{
+    (void)n;
+    script_unload();
+}
+
+/* "script": the file, its event functions, its memory, its last error; "script reload" */
+static void cmd_script(node_t *n, const char *arg)
+{
+    script_t *s = &g_script;
+    sarg_t a;
+    if (!s->file[0]) {
+        con("[script] no script: start the station with --script FILE.lua (docs/TRANSAT-SCRIPT.md, examples in "
+            "scripts/)");
+        return;
+    }
+    if (!strcmp(arg, "reload")) {
+        s->node = n;
+        script_unload();
+        script_load();
+        return;
+    }
+    if (*arg) {
+        con("[console] usage: script | script reload");
+        return;
+    }
+    memset(&a, 0, sizeof a);
+    if (!s->L) {
+        con("[script] %s: not loaded (script reload loads it again)", s->file);
+    } else {
+        script_run("the script", script_ev_list, &a);
+        con("[script] %s: loaded | events: %s | memory %zu KiB of %u KiB | %lu call(s), %lu error(s)", s->file,
+            a.list[0] ? a.list : "none", s->mem / 1024u, SCRIPT_MEM_MAX / 1024u, s->calls, s->errors);
+    }
+    con("[script] last error: %s", s->error[0] ? s->error : "none");
+}
+
+#else   /* built without the script engine: the station is the same, minus --script */
+
+static void script_start(node_t *n, const char *file) { (void)n; (void)file; }
+static void script_stop(node_t *n) { (void)n; }
+static void script_tick(node_t *n) { (void)n; }
+static void script_on_link(node_t *n, bool up) { (void)n; (void)up; }
+
+static void script_on_message(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const uint8_t *p, size_t len,
+                              const route_t *rt)
+{
+    (void)n; (void)type; (void)seq; (void)ts; (void)p; (void)len; (void)rt;
+}
+
+static void script_on_file(node_t *n, const char *name, uint32_t size, const char *sha_hex, const char *origin)
+{
+    (void)n; (void)name; (void)size; (void)sha_hex; (void)origin;
+}
+
+static void script_on_ack(node_t *n, uint32_t seq, uint8_t type) { (void)n; (void)seq; (void)type; }
+
+static void script_on_page(node_t *n, const char *station, const char *name, const uint8_t *text, size_t len)
+{
+    (void)n; (void)station; (void)name; (void)text; (void)len;
+}
+
+static bool script_on_page_request(node_t *n, const char *name, const char *from, uint8_t *text, size_t *len)
+{
+    (void)n; (void)name; (void)from; (void)text; (void)len;
+    return false;
+}
+
+static bool script_on_command(node_t *n, const char *line)
+{
+    (void)n; (void)line;
+    return false;
+}
+
+static void cmd_script(node_t *n, const char *arg)
+{
+    (void)n; (void)arg;
+    con("[script] this program was built without the script engine (Lua): build it with make, or with the two cc "
+        "commands of third_party/lua/README.md");
+}
+
+#endif
+
+/* --- Self-tests --- */
+
+#if defined(TRANSAT_LUA)
+
+/* The test script: every event prints what it was given, and a few messages
+ * and console lines make it try the functions, the sandbox and the limits */
+static const char ST_SCRIPT[] =
+    "local function fail_here()\n"
+    "  local x = nil\n"
+    "  return x.field\n"
+    "end\n"
+    "function on_start() bbs.print('start ' .. bbs.status().node) end\n"
+    "function on_stop() bbs.print('stop') end\n"
+    "function on_tick(now) bbs.print('tick ' .. math.type(now)) end\n"
+    "function on_link(up) bbs.print('link ' .. tostring(up)) end\n"
+    "function on_file(f) bbs.print('file', f.name, f.size, f.sha256, f.from) end\n"
+    "function on_ack(seq, type) bbs.print('ack', seq, type) end\n"
+    "function on_page(station, name, text) bbs.print('page', station .. '/' .. name, #text) end\n"
+    "function on_message(m)\n"
+    "  bbs.print(string.format('msg %s|%d|%d|%d|%d|%s|%s', m.type, #m.text, m.text:byte(3), m.seq, m.time,\n"
+    "    tostring(m.from), tostring(m.to)))\n"
+    "  if m.text == 'loop' then while true do end end\n"
+    "  if m.text == 'catch' then while true do pcall(function() while true do end end) end end\n"
+    "  if m.text == 'mem' then local t = {} while true do t[#t + 1] = string.rep('x', 4096) end end\n"
+    "  if m.text == 'err' then fail_here() end\n"
+    "  if m.text == 'send' then bbs.print('sent', bbs.send('mail', 'reply', m.from)) end\n"
+    "  if m.text == 'flood' then\n"
+    "    local ok, why = 0, nil\n"
+    "    for i = 1, 40 do\n"
+    "      local seq, w = bbs.send('chat', 'n' .. i)\n"
+    "      if seq then ok = ok + 1 else why = w end\n"
+    "    end\n"
+    "    bbs.print('flood', ok, why)\n"
+    "  end\n"
+    "end\n"
+    "function on_page_request(name, from)\n"
+    "  if name == 'gen' then return '# generated for ' .. tostring(from) .. '\\n' end\n"
+    "  if name == 'bad' then return 42 end\n"
+    "  if name == 'big' then return string.rep('x', 5000) end\n"
+    "end\n"
+    "function on_command(line)\n"
+    "  if line == 'hello script' then bbs.print('cmd ' .. line) return true end\n"
+    "  if line == 'status' then\n"
+    "    local s = bbs.status()\n"
+    "    bbs.print('status', s.node, s.peer, s.link, s.spool, s.line, s.baud, s.wpm, s.vault, s.version,\n"
+    "      math.type(bbs.now()))\n"
+    "    bbs.print('get', math.type(bbs.page_get('na', 'index')), bbs.page_get('Bad'))\n"
+    "    bbs.print('bad', bbs.send('fax', 'x'), bbs.send('mail', ''), bbs.send('mail', 'x', 'st'),\n"
+    "      bbs.send('mail', 'x', 'no way'))\n"
+    "    return true\n"
+    "  end\n"
+    "  if line == 'files' then\n"
+    "    bbs.print('write', bbs.write('state.txt', 'abc\\0def'), #(bbs.read('state.txt') or ''),\n"
+    "      bbs.read('state.txt') == 'abc\\0def')\n"
+    "    bbs.print('names', bbs.write('../x', '1'), bbs.write('.hidden', '1'), bbs.read('nothing'),\n"
+    "      bbs.write(string.rep('n', 33), '1'))\n"
+    "    bbs.print('big', bbs.write('big', string.rep('x', 65537)), bbs.write('max', string.rep('x', 65536)),\n"
+    "      #bbs.read('max'))\n"
+    "    bbs.print('publish', bbs.page_publish('status', '# ok\\n'), bbs.page_publish('Bad', 'x'),\n"
+    "      bbs.page_publish('empty', ''))\n"
+    "    return true\n"
+    "  end\n"
+    "  if line == 'sandbox' then\n"
+    "    bbs.print('globals', io, require, package, debug, dofile, loadfile)\n"
+    "    bbs.print('os', os.execute, os.remove, os.rename, os.exit, os.getenv, os.tmpname, type(os.time),\n"
+    "      type(os.date), type(os.clock), type(os.difftime))\n"
+    "    bbs.print('binary', load('\\27Lua'), load(string.dump(fail_here)), load(string.dump(fail_here), 'x', 'b'))\n"
+    "    bbs.print('text', load('return 1 + 1')(), load('return x', 'c', 'bt', { x = 5 })())\n"
+    "    bbs.print('libs', type(string.rep), type(table.concat), type(math.floor), type(utf8.char),\n"
+    "      type(coroutine.wrap))\n"
+    "    return true\n"
+    "  end\n"
+    "end\n";
+
+/* Removes what is under path (at most four levels), then path itself */
+static void st_rmtree(const char *path, int depth)
+{
+    char sub[200];
+    DIR *d = depth < 4 ? opendir(path) : NULL;
+    struct dirent *de;
+    while (d && (de = readdir(d)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        snprintf(sub, sizeof sub, "%.80s/%.100s", path, de->d_name);
+        if (unlink(sub) != 0) st_rmtree(sub, depth + 1);
+    }
+    if (d) closedir(d);
+    rmdir(path);
+}
+
+static bool st_put(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    bool ok = fwrite(text, 1, strlen(text), f) == strlen(text);
+    return fclose(f) == 0 && ok;
+}
+
+/* Console lines collected since st_clear */
+static bool st_seen(const char *what)
+{
+    return g_con_sink && strstr(g_con_sink, what) != NULL;
+}
+
+static void st_clear(void)
+{
+    g_con_sink_len = 0;
+    g_con_sink[0] = '\0';
+}
+
+static void st_message(node_t *n, const char *text, const route_t *rt)
+{
+    script_on_message(n, T_MAIL, 0x2a, 1700000000u, (const uint8_t *)text, strlen(text), rt);
+}
+
+static int script_selftest(void)
+{
+    static node_t nd;
+    static char sink[16384];
+    static uint8_t text[WEB_PAGE_MAX];
+    static const char *const EXAMPLE[] = { "scripts/autoreply.lua", "scripts/beacon.lua", "scripts/board.lua" };
+    char path[64], file[64];
+    const char *tmp = getenv("TMPDIR");
+    uint8_t psk[KEY_LEN] = {0};
+    struct stat st;
+    route_t rt;
+    size_t len = 0;
+    int fail = 0;
+    bool ok;
+
+    printf("TRANSAT-SCRIPT\n");
+    memset(&nd, 0, sizeof nd);
+    if (!tmp || !*tmp || strlen(tmp) + 12 > sizeof nd.dir) tmp = "/tmp";
+    snprintf(nd.dir, sizeof nd.dir, "%s/tbs-XXXXXX", tmp);      /* the data directory of the test station */
+    if (!mkdtemp(nd.dir)) return check("script engine: a temporary directory for the tests", 0);
+    strcpy(nd.id, "st");
+    strcpy(nd.peer, "pe");
+    nd.baud = 1200;
+    nd.mode = MODE_SERVER;
+    nd.listen_fd = nd.link_fd = nd.seen_fd = nd.web_fd = -1;
+    nd.next_seq = 0x100;
+    nd.ttl = TTL_DEFAULT;
+    keys_pair(psk, nd.id, nd.peer, &nd.ktx, &nd.krx);
+    snprintf(path, sizeof path, "%s/spool", nd.dir);
+    mkdir(path, 0700);
+    snprintf(file, sizeof file, "%s/t.lua", nd.dir);
+    memset(&rt, 0, sizeof rt);
+    strcpy(rt.origin, "eu");
+    strcpy(rt.dest, "st");
+    g_con_sink = sink;
+    g_con_sink_cap = sizeof sink;
+    st_clear();
+
+    ok = st_put(file, ST_SCRIPT);
+    script_start(&nd, file);
+    ok = ok && g_script.L && st_seen("t.lua loaded (" LUA_RELEASE "): events on_start, on_stop, on_tick, on_link, "
+                                     "on_message, on_file, on_ack, on_page, on_page_request, on_command") &&
+         st_seen("[script] start st") && !g_script.error[0];
+    fail += check("script engine: " LUA_RELEASE ", script loaded, on_start called", ok);
+
+    /* Events (spec section 2) */
+    st_clear();
+    script_on_message(&nd, T_MAIL, 0x2a, 1700000000u, (const uint8_t *)"Hi\0there", 8, &rt);
+    script_on_message(&nd, T_CHAT, 7, 5, (const uint8_t *)"plain", 5, NULL);
+    script_on_link(&nd, true);
+    script_on_link(&nd, false);
+    script_tick(&nd);
+    script_tick(&nd);
+    script_on_file(&nd, "guide.txt", 7000, "ab12", "eu");
+    script_on_file(&nd, "local.bin", 1, "cd34", "");
+    script_on_ack(&nd, 0x2a, T_MAIL);
+    script_on_page(&nd, "na", "index", (const uint8_t *)"# Hi\n", 5);
+    ok = st_seen("[script] msg mail|8|0|42|1700000000|eu|st\n") && st_seen("[script] msg chat|5|97|7|5|nil|nil\n") &&
+         st_seen("[script] link true\n") && st_seen("[script] link false\n") && st_seen("[script] tick integer\n") &&
+         st_seen("[script] file guide.txt 7000 ab12 eu\n") && st_seen("[script] file local.bin 1 cd34 nil\n") &&
+         st_seen("[script] ack 42 mail\n") && st_seen("[script] page na/index 5\n") && !g_script.error[0];
+    fail += check("events: on_message, on_link, on_tick, on_file, on_ack, on_page", ok);
+    st_clear();
+    ok = script_on_command(&nd, "hello script") && st_seen("[script] cmd hello script\n") &&
+         !script_on_command(&nd, "something else") &&
+         script_on_page_request(&nd, "gen", "eu", text, &len) && len == 19 && !memcmp(text, "# generated for eu\n", 19) &&
+         script_on_page_request(&nd, "gen", NULL, text, &len) && len == 20 && !memcmp(text, "# generated for nil\n", 20) &&
+         !script_on_page_request(&nd, "nothing", "eu", text, &len) && !g_script.error[0] &&
+         !script_on_page_request(&nd, "bad", "eu", text, &len) &&
+         st_seen("error in on_page_request: on_page_request must return the page text (a string) or nil, not a number") &&
+         !script_on_page_request(&nd, "big", "eu", text, &len) && st_seen("returned 5000 bytes: a page is 1 to 4096 bytes");
+    fail += check("events: on_command; on_page_request text, nil, bad values refused", ok);
+    g_script.error[0] = '\0';
+
+    /* The table bbs (spec section 3) */
+    st_clear();
+    st_message(&nd, "send", &rt);
+    ok = nd.spool_n == 1 && st_seen("[spool] mail seq=00000100 p2 queued for eu") && st_seen("[script] sent 256\n") &&
+         script_on_command(&nd, "status") &&
+         st_seen("[script] status st pe false 1 binary 1200 0 false 1.3 integer\n") &&
+         st_seen("[script] get integer nil invalid page name") && nd.spool_n == 2 &&
+         st_seen("[script] bad nil nil nil nil invalid destination");
+    st_message(&nd, "flood", NULL);
+    ok = ok && st_seen("[script] flood 28 rate limit: 30 messages per minute\n") && nd.spool_n == 30;
+    fail += check("bbs.send queues; bbs.status, bbs.page_get; 30 messages per minute", ok);
+    st_clear();
+    snprintf(path, sizeof path, "%s/script/state.txt", nd.dir);
+    ok = script_on_command(&nd, "files") && st_seen("[script] write true 7 true\n") &&
+         st_seen("[script] names nil nil nil nil invalid name") && st_seen("[script] big nil true 65536\n") &&
+         st_seen("[script] publish true nil nil the page is empty\n") && stat(path, &st) == 0 && st.st_size == 7 &&
+         page_load(&nd, NULL, "status", text) == 5 && !memcmp(text, "# ok\n", 5) && !g_script.error[0];
+    fail += check("bbs.write, bbs.read: name rule, 64 KiB; bbs.page_publish", ok);
+
+    /* Sandbox and limits (spec section 4) */
+    st_clear();
+    ok = script_on_command(&nd, "sandbox") && st_seen("[script] globals nil nil nil nil nil nil\n") &&
+         st_seen("[script] os nil nil nil nil nil nil function function function function\n") &&
+         st_seen("[script] libs function function function function function\n");
+    fail += check("sandbox: no io, require, package, debug, dofile, loadfile, os.execute", ok);
+    ok = st_seen("[script] binary nil nil nil attempt to load a binary chunk") && st_seen("[script] text 2 5\n") &&
+         !g_script.error[0];
+    fail += check("sandbox: load refuses binary chunks, runs text", ok);
+    st_clear();
+    st_message(&nd, "loop", NULL);
+    ok = st_seen("[script] error in on_message: t.lua:15: instruction limit reached (10000000 VM instructions per "
+                 "event call)");
+    st_clear();
+    st_message(&nd, "catch", NULL);
+    ok = ok && st_seen("[script] error in on_message: t.lua:16: instruction limit reached") && g_script.L &&
+         script_on_command(&nd, "hello script");
+    fail += check("instruction limit stops while true do end, also under pcall", ok);
+    st_clear();
+    st_message(&nd, "mem", NULL);
+    ok = st_seen("[script] error in on_message: not enough memory (the script may use 16 MiB)") && g_script.L &&
+         g_script.mem < SCRIPT_MEM_MAX / 8 && script_on_command(&nd, "hello script");
+    fail += check("memory limit stops a runaway table, the script stays loaded", ok);
+    st_clear();
+    st_message(&nd, "err", NULL);
+    ok = st_seen("[script] error in on_message: t.lua:3: attempt to index a nil value (local 'x')\n") &&
+         !strncmp(g_script.error, "t.lua:3: ", 9);
+    fail += check("an error is reported with its file and line, the station goes on", ok);
+
+    /* Console (spec section 5) */
+    st_clear();
+    ok = st_put(file, "function on_message(m)\n  if then\nend\n");
+    cmd_script(&nd, "reload");
+    ok = ok && st_seen("[script] stop\n") && st_seen("[script] error in the script: t.lua:2: unexpected symbol near 'then'") &&
+         st_seen("t.lua is not loaded") && !g_script.L && !script_on_command(&nd, "hello script");
+    cmd_script(&nd, "");
+    ok = ok && st_seen("t.lua: not loaded") && st_seen("[script] last error: t.lua:2: unexpected symbol");
+    st_clear();
+    ok = ok && st_put(file, "function on_command(line) bbs.print('v2 ' .. line) return true end\n");
+    cmd_script(&nd, "reload");
+    ok = ok && g_script.L && st_seen("t.lua loaded (" LUA_RELEASE "): events on_command, ") &&
+         script_on_command(&nd, "anything") && st_seen("[script] v2 anything\n");
+    cmd_script(&nd, "");
+    ok = ok && st_seen("t.lua: loaded | events: on_command | memory ") && st_seen("[script] last error: none\n");
+    fail += check("script reload: on_stop, a syntax error with its line, a corrected file", ok);
+
+    /* The example scripts, when the program runs from the repository */
+    {
+        unsigned found = 0;
+        ok = true;
+        for (size_t i = 0; i < sizeof EXAMPLE / sizeof EXAMPLE[0]; i++) {
+            if (stat(EXAMPLE[i], &st) != 0) continue;
+            found++;
+            script_stop(&nd);
+            st_clear();
+            script_start(&nd, EXAMPLE[i]);
+            if (!g_script.L || g_script.error[0] || !st_seen(" loaded (")) ok = false;
+            nd.tick_at = 0;
+            script_tick(&nd);
+            st_message(&nd, "A mail for the example", &rt);
+            script_on_message(&nd, T_CHAT, 9, 1700000000u, (const uint8_t *)"!help", 5, &rt);
+            script_on_page_request(&nd, "status", "eu", text, &len);
+            script_on_page_request(&nd, "board", "eu", text, &len);
+            if (g_script.error[0]) ok = false;
+        }
+        if (found) fail += check("example scripts: autoreply.lua, beacon.lua, board.lua load and run", ok && found == 3);
+    }
+
+    script_stop(&nd);
+    while (nd.spool) free(spool_take(&nd, nd.spool->seq));
+    g_con_sink = NULL;
+    st_rmtree(nd.dir, 0);
+    secure_zero(&nd.ktx, sizeof nd.ktx);
+    secure_zero(&nd.krx, sizeof nd.krx);
+    memset(&g_script, 0, sizeof g_script);
+    return fail;
+}
+
+#else
+
+static int script_selftest(void)
+{
+    printf("TRANSAT-SCRIPT\n  script engine: not built in (plain build)\n");
+    return 0;
+}
+
+#endif

@@ -2,8 +2,10 @@ TransatBBS for Windows
 ======================
 
 Peer-to-peer BBS for slow or noisy links, with TRANSAT-MORSE (Morse telegraph
-lines, telegrams on paper) and TRANSAT-VISION (progressive images and 8x8
-motion video). Project page and live web demo (also in this folder:
+lines, telegrams on paper), TRANSAT-NET (relay offices, routed messages),
+TRANSAT-VAULT (sealed keys, encrypted storage), TRANSAT-WEB (light pages, a
+small web without Internet), Lua scripts and TRANSAT-VISION (progressive
+images and 8x8 motion video). Project page and live web demo (also in this folder:
 index.html, works without network):
   https://maxdrlove.github.io/TransatBBS/
 Source code and documentation (also in this folder: transat_bbs.c, docs\):
@@ -19,12 +21,14 @@ Quick start
 4. Double-click demo-morse.cmd for the same over a simulated Morse telegraph
    line at 20 words per minute with miscopied letters (Reed-Solomon repairs
    them). A short mail takes about a minute on the line.
+5. Double-click demo-relay.cmd for two stations joined by a relay office
+   (four windows). In the eu window type: mail @na Hello across the office
 
 Manual use (Command Prompt or PowerShell, in this folder):
   transat_bbs.exe --selftest
   transat_bbs.exe --gen-key secret.key
-  transat_bbs.exe --node eu --server 9000 --baud 1200 --noise 40 --key-file secret.key
-  transat_bbs.exe --node na --client 127.0.0.1:9000 --baud 1200 --noise 40 --key-file secret.key
+  transat_bbs.exe --node eu --peer na --server 9000 --baud 1200 --noise 40 --key-file secret.key
+  transat_bbs.exe --node na --peer eu --client 127.0.0.1:9000 --baud 1200 --noise 40 --key-file secret.key
   transat_bbs.exe --vision-encode photo.ppm out.pgm --baud 50
 
 TRANSAT-MORSE (no Internet, only a Morse line or paper):
@@ -38,6 +42,35 @@ data_<node>\outbox.txt), r = copy (type in a received telegram, = ... +).
 Compare the 5-letter key check (KC) with the other station before traffic.
 Never wire a telegraph loop directly to a serial port: use a relay or an
 optocoupler (see docs\AUDIT.md, "Hardware").
+
+Stations, relay offices and stored data (V1.3):
+  --peer ID names the station at the other end of the line: each direction
+  then has its own keys. Both stations must name each other, and they show
+  the same 5-letter key check.
+  mail @na Hello          routed message: origin, destination, hop limit
+  alert @* Storm warning  routed to every station
+  transat_bbs.exe --node r1 --peer eu ... --forward data_r2    relay office:
+  one process per line, messages handed over through data_r2\outbox
+  transat_bbs.exe --gen-key secret.key --seal     key sealed by a passphrase;
+  a station started with a sealed key encrypts its logs and received files
+  read inbox              show the last messages (also: sent, alerts, chat...)
+  export NAME PATH        write a received file in clear
+  resync                  forget the replay window (the other station was
+                          reinstalled and its frames are rejected as replays)
+See docs\TRANSAT-NET.md and docs\TRANSAT-VAULT.md.
+
+Light pages and scripts (V1.3):
+  page publish index station.gmi   publish a small text page (max 4096 bytes)
+  page get @na                     ask station na for its index page
+  page show na/index               read it in the console
+  page send @* notice              push a page to every station
+  transat_bbs.exe ... --web 8080   then open http://127.0.0.1:8080/ in a
+                                   browser on this PC: status, messages, a
+                                   form to send, and the pages
+  transat_bbs.exe ... --script scripts\autoreply.lua
+                                   run a Lua script (auto-responder, beacon,
+                                   message board: see the scripts folder)
+See docs\TRANSAT-WEB.md and docs\TRANSAT-SCRIPT.md.
 
 TRANSAT-VISION commands (in a node window):
   vision test             motion video from the built-in test card
@@ -53,8 +86,9 @@ Notes
   127.0.0.1 only; serial ports use --serial /dev/ttyS0 (COM1),
   /dev/ttyS1 (COM2), ...
 * Best display: Windows Terminal. Use --no-color if colours look wrong.
-* Prototype, not certified security: hand-written ChaCha20/HMAC-SHA256,
-  pre-shared key, no identities. See README.md and docs\AUDIT.md.
+* Prototype, not certified security: hand-written ChaCha20/HMAC-SHA256
+  (checked against OpenSSL, not externally audited), pre-shared keys.
+  See README.md and docs\AUDIT.md.
 
 Licences
 --------

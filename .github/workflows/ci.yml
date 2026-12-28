@@ -26,16 +26,22 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Build (spec command, warnings are errors)
-        run: cc -std=c11 -O2 -pthread -Wall -Wextra -Werror -o transat_bbs transat_bbs.c
-      - name: Self-tests (RFC 8439, FIPS 180-4, RFC 4231, CRC, LZ77, frames, VISION)
+      - name: Build the single file (spec command, warnings are errors) and self-test it
+        run: |
+          cc -std=c11 -O2 -pthread -Wall -Wextra -Werror -o transat_bbs_plain transat_bbs.c
+          ./transat_bbs_plain --selftest | tail -n 1
+      - name: Build with the script engine (make, warnings are errors)
+        run: make CFLAGS="-std=c11 -O2 -pthread -Wall -Wextra -Werror"
+      - name: Self-tests (RFC 8439, FIPS 180-4, RFC 4231, RFC 7914, CRC, LZ77, frames, VISION, MORSE, NET, VAULT)
         run: ./transat_bbs --selftest
-      - name: End-to-end over TCP 127.0.0.1 (messages, files, noise, spool, VISION)
+      - name: End-to-end (TCP, Morse, paper, relay office, replay window, serial pseudo-terminals, vault)
         run: bash tests/loopback.sh ./transat_bbs
       - name: Console in a pseudo-terminal
         run: make console-test
       - name: Interoperability with the JavaScript implementation of index.html
         run: node tests/interop.js index.html ./transat_bbs
+      - name: Hand-written cryptography against OpenSSL (C and JavaScript)
+        run: make crypto-diff
 
   sanitizers:
     name: Fuzzing with ASan + UBSan, strict warnings
@@ -48,6 +54,7 @@ jobs:
           for cc in gcc clang; do
             for o in -O0 -O2 -O3 -Os; do
               $cc -std=c11 $o -pthread -Wall -Wextra -Wshadow -Wformat=2 -Werror -o /dev/null transat_bbs.c
+              $cc -std=c11 $o -pthread -Wall -Wextra -Wshadow -Wformat=2 -Werror -DTRANSAT_LUA -Ithird_party/lua/src -c -o /dev/null transat_bbs.c
             done
           done
       - name: Fuzz the receive path (BBS and VISION frames)
@@ -71,7 +78,8 @@ jobs:
         run: |
           export PATH=/usr/bin:$PATH
           cd "$(cygpath -u "$GITHUB_WORKSPACE")"
-          gcc -std=c11 -O2 -pthread -Wall -Wextra -Werror -o transat_bbs transat_bbs.c
+          gcc -std=c99 -O2 -DLUA_USE_POSIX -c -o lua_one.o third_party/lua/lua_one.c
+          gcc -std=c11 -O2 -pthread -Wall -Wextra -Werror -DTRANSAT_LUA -Ithird_party/lua/src -o transat_bbs transat_bbs.c lua_one.o -lm
       - name: Self-tests
         run: |
           export PATH=/usr/bin:$PATH

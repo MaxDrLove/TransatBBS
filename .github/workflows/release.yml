@@ -33,8 +33,9 @@ jobs:
           mkdir -p dist
           for t in x86_64:x86_64-linux-musl aarch64:aarch64-linux-musl armv7:arm-linux-musleabihf; do
             arch=${t%%:*}; target=${t#*:}
+            python3 -m ziglang cc -target "$target" -std=c99 -O2 -DLUA_USE_POSIX -c -o lua_one.o third_party/lua/lua_one.c
             python3 -m ziglang cc -target "$target" -std=c11 -O2 -pthread -Wall -Wextra -Werror \
-              -o transat_bbs transat_bbs.c
+              -DTRANSAT_LUA -Ithird_party/lua/src -o transat_bbs transat_bbs.c lua_one.o -lm
             case $arch in
               x86_64)  ./transat_bbs --selftest | tail -n 1 ;;
               aarch64) qemu-aarch64 ./transat_bbs --selftest | tail -n 1 ;;
@@ -43,9 +44,9 @@ jobs:
             d="transat_bbs-$TAG-linux-$arch"
             mkdir -p "$d"
             cp transat_bbs transat_bbs.c index.html README.md LICENSE "$d/"
-            mkdir -p "$d/docs" && cp docs/*.md "$d/docs/"
+            mkdir -p "$d/docs" "$d/scripts" "$d/third_party" && cp docs/*.md "$d/docs/" && cp scripts/* "$d/scripts/" && cp -r third_party/lua "$d/third_party/" && cp Makefile "$d/"
             tar -czf "dist/$d.tar.gz" "$d"
-            rm -rf "$d" transat_bbs
+            rm -rf "$d" transat_bbs lua_one.o
           done
       - uses: actions/upload-artifact@v7
         with:
@@ -62,13 +63,18 @@ jobs:
       - name: Build and test
         run: |
           set -e
-          cc -std=c11 -O2 -pthread -Wall -Wextra -Werror -arch arm64 -arch x86_64 -o transat_bbs transat_bbs.c
+          for a in arm64 x86_64; do
+            cc -arch $a -std=c99 -O2 -DLUA_USE_POSIX -c -o lua_one_$a.o third_party/lua/lua_one.c
+            cc -arch $a -std=c11 -O2 -pthread -Wall -Wextra -Werror -DTRANSAT_LUA -Ithird_party/lua/src \
+              -o transat_bbs_$a transat_bbs.c lua_one_$a.o -lm
+          done
+          lipo -create -output transat_bbs transat_bbs_arm64 transat_bbs_x86_64
           lipo -info transat_bbs
           ./transat_bbs --selftest | tail -n 1
           d="transat_bbs-$TAG-macos-universal"
           mkdir -p "$d" dist
           cp transat_bbs transat_bbs.c index.html README.md LICENSE "$d/"
-          mkdir -p "$d/docs" && cp docs/*.md "$d/docs/"
+          mkdir -p "$d/docs" "$d/scripts" "$d/third_party" && cp docs/*.md "$d/docs/" && cp scripts/* "$d/scripts/" && cp -r third_party/lua "$d/third_party/" && cp Makefile "$d/"
           tar -czf "dist/$d.tar.gz" "$d"
       - uses: actions/upload-artifact@v7
         with:
@@ -94,14 +100,15 @@ jobs:
         run: |
           export PATH=/usr/bin:$PATH
           cd "$(cygpath -u "$GITHUB_WORKSPACE")"
-          gcc -std=c11 -O2 -pthread -Wall -Wextra -Werror -o transat_bbs.exe transat_bbs.c
+          gcc -std=c99 -O2 -DLUA_USE_POSIX -c -o lua_one.o third_party/lua/lua_one.c
+          gcc -std=c11 -O2 -pthread -Wall -Wextra -Werror -DTRANSAT_LUA -Ithird_party/lua/src -o transat_bbs.exe transat_bbs.c lua_one.o -lm
           strip transat_bbs.exe
           ./transat_bbs.exe --selftest | tail -n 1
           d="transat_bbs-$TAG-windows-x86_64"
           mkdir -p "$d" dist
           cp transat_bbs.exe /usr/bin/cygwin1.dll LICENSE transat_bbs.c index.html README.md "$d/"
-          mkdir -p "$d/docs" && cp docs/*.md "$d/docs/"
-          cp packaging/windows/demo.cmd packaging/windows/demo-morse.cmd packaging/windows/README.txt "$d/"
+          mkdir -p "$d/docs" "$d/scripts" "$d/third_party" && cp docs/*.md "$d/docs/" && cp scripts/* "$d/scripts/" && cp -r third_party/lua "$d/third_party/" && cp Makefile "$d/"
+          cp packaging/windows/demo.cmd packaging/windows/demo-morse.cmd packaging/windows/demo-relay.cmd packaging/windows/README.txt "$d/"
           cyg=$(uname -r | sed 's/(.*//')
           printf '%s\r\n' \
             "cygwin1.dll is part of Cygwin $cyg (https://cygwin.com)." \
@@ -156,7 +163,9 @@ jobs:
             echo "## TransatBBS $TAG"
             echo
             echo "Peer-to-peer BBS for slow or noisy links (C11 + POSIX): TCP, 8N1 serial, and **TRANSAT-MORSE**"
-            echo "telegraph lines (Morse text, keyed RTS/CTS line, paper telegrams), plus **TRANSAT-VISION** images."
+            echo "telegraph lines (Morse text, keyed RTS/CTS line, paper telegrams), **TRANSAT-NET** relay offices,"
+            echo "**TRANSAT-VAULT** sealed keys and encrypted storage, **TRANSAT-WEB** light pages, Lua scripts,"
+            echo "plus **TRANSAT-VISION** images."
             echo
             if [ -f "docs/releases/$TAG.md" ]; then
               cat "docs/releases/$TAG.md"
@@ -166,14 +175,16 @@ jobs:
             echo
             echo "| File | Platform |"
             echo "|---|---|"
-            echo "| \`transat_bbs-$TAG-windows-x86_64.zip\` | Windows 10/11 x64: unzip, double-click \`demo.cmd\` (or \`demo-morse.cmd\`) |"
+            echo "| \`transat_bbs-$TAG-windows-x86_64.zip\` | Windows 10/11 x64: unzip, double-click \`demo.cmd\`, \`demo-morse.cmd\` or \`demo-relay.cmd\` |"
             echo "| \`transat_bbs-$TAG-linux-x86_64.tar.gz\` | Linux x86-64, static (any distribution, WSL) |"
             echo "| \`transat_bbs-$TAG-linux-aarch64.tar.gz\` | Linux ARM64: Raspberry Pi 3/4/5 with a 64-bit OS |"
             echo "| \`transat_bbs-$TAG-linux-armv7.tar.gz\` | Linux ARMv7: Raspberry Pi 2/3/4 with a 32-bit OS |"
             echo "| \`transat_bbs-$TAG-macos-universal.tar.gz\` | macOS, Apple silicon and Intel (unsigned: right-click > Open, or \`xattr -d com.apple.quarantine transat_bbs\`) |"
             echo
             echo "Every archive is an **offline kit**: binary, the single C source file, the self-contained web page"
-            echo "(\`index.html\`, works without network) and the docs (\`docs/TRANSAT-MORSE.md\`, \`docs/AUDIT.md\`)."
+            echo "(\`index.html\`, works without network), ready-to-use Lua scripts and the docs (specifications and audit)."
+            echo "The binaries include the Lua 5.4 script engine, and each archive holds what is needed to rebuild"
+            echo "them offline (\`make\`, with \`third_party/lua\`)."
             echo "Check the downloads with \`SHA256SUMS.txt\`. Every binary passed \`--selftest\` in CI."
             echo "Web demonstrator: https://maxdrlove.github.io/TransatBBS/"
             echo

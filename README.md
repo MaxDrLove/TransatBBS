@@ -5,9 +5,10 @@
 # TransatBBS
 
 **A peer-to-peer bulletin board for slow or noisy links — down to plain Morse telegraph lines.**
+Relay offices pass traffic from line to line; light pages and Lua scripts make a small web without Internet.
 TRANSAT-MORSE sends traffic as Morse letter groups with Reed-Solomon FEC (keyed lines, CW, or telegrams on paper).
 TRANSAT-VISION sends pictures and motion video down to 25 bit/s.
-Single C11 file, POSIX only, no dependencies. Encrypted, authenticated, priority-scheduled, crash-tolerant spool.
+One C11 file, POSIX only. Encrypted, authenticated, priority-scheduled, crash-tolerant spool.
 
 [![CI](https://github.com/MaxDrLove/TransatBBS/actions/workflows/ci.yml/badge.svg)](https://github.com/MaxDrLove/TransatBBS/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/MaxDrLove/TransatBBS?color=ffb74d)](https://github.com/MaxDrLove/TransatBBS/releases/latest)
@@ -18,6 +19,9 @@ Single C11 file, POSIX only, no dependencies. Encrypted, authenticated, priority
 [**▶ Try the web demo**](https://maxdrlove.github.io/TransatBBS/) ·
 [**⬇ Download**](https://github.com/MaxDrLove/TransatBBS/releases/latest) ·
 [Quick start](#quick-start) ·
+[Relay offices](#relay-offices-and-routed-messages) ·
+[Light pages](#light-pages-a-small-web-on-a-slow-link) ·
+[Scripts](#station-scripts-in-lua) ·
 [TRANSAT-MORSE](#transat-morse-when-only-telegraph-lines-are-left) ·
 [TRANSAT-VISION](#transat-vision-images-and-video-on-a-trickle) ·
 [Protocol](#protocol) ·
@@ -28,15 +32,17 @@ Single C11 file, POSIX only, no dependencies. Encrypted, authenticated, priority
 
 ---
 
-TransatBBS links **two stations** over a serial line (8N1, 50 to 115200 baud), a local TCP test link that
+TransatBBS links **stations** over a serial line (8N1, 50 to 115200 baud), a local TCP test link that
 simulates a slow, noisy line, or a **Morse telegraph circuit**. On a telegraph circuit it keys the line itself, or
 talks to a keyer, or prints telegrams for an operator with a hand key. Operators exchange mail, bulletins, alerts,
-presence notes, chat and files up to 200 KiB, plus **progressive images and 8×8 motion video** on binary links.
-Every frame is compressed, encrypted, authenticated and checksummed. Unacknowledged frames survive a restart, and
-urgent traffic overtakes bulk transfers.
+presence notes, chat, files up to 200 KiB and **light pages**, plus **progressive images and 8×8 motion video** on
+binary links. **Relay offices** forward routed messages from one line to the next. Every frame is compressed,
+encrypted, authenticated and checksummed. Unacknowledged frames survive a restart, and urgent traffic overtakes
+bulk transfers.
 
 The whole program is [`transat_bbs.c`](transat_bbs.c): one file, built with the command below on
-Linux, macOS, WSL, Raspberry Pi and Windows (Cygwin).
+Linux, macOS, WSL, Raspberry Pi and Windows (Cygwin). `make` adds the optional
+[script engine](#station-scripts-in-lua) (Lua 5.4, included in [`third_party/lua`](third_party/lua)).
 
 ```sh
 cc -std=c11 -O2 -pthread -Wall -Wextra -o transat_bbs transat_bbs.c
@@ -50,12 +56,17 @@ cc -std=c11 -O2 -pthread -Wall -Wextra -o transat_bbs transat_bbs.c
 | 🔐 **Protected frames** | optional LZ77 → ChaCha20 → HMAC-SHA256 (encrypt-then-MAC) → CRC-32, 32-byte pre-shared key, per-purpose keys derived by SHA-256 |
 | 🚦 **Priority scheduler** | 4 levels; an unacknowledged frame blocks equal or lower priorities, a higher priority slips in between |
 | 💾 **Persistent spool** | `data_ID/spool/*.frm`, reloaded at start-up, deleted on authenticated ACK |
+| 🏤 **Relay offices** | routed messages (`mail @na Hello`, `alert @* …`) with origin, destination and hop limit; an office runs one process per line and takes custody of traffic hop by hop (`--forward`) |
+| 🧭 **Direction-bound keys** | `--peer ID`: each direction has its own keys, so a frame or an ACK cannot be reflected; replay window kept on disk; 5-letter key check covering both station names |
+| 🗝️ **Sealed keys, encrypted storage** | `--gen-key F --seal`: key file protected by a passphrase (PBKDF2); logs, received files and hand-offs are then encrypted on disk; `read` and `export` show them |
+| 📄 **Light pages** | a small web without Internet: pages of at most 4096 bytes in a ten-line markup, fetched or pushed over the slow link (`page get @na`), and a local browser view (`--web PORT`, no JavaScript) |
+| 🧩 **Lua scripts** | `--script bot.lua`: auto-responders, beacons, a message board, pages generated on demand; Lua 5.4 built in, sandboxed |
 | 📡 **Built for bad lines** | resynchronisation after garbage, retransmission with gentle backoff, measured byte-error rate, simulated noise (`--noise`) |
 | 📻 **TRANSAT-MORSE** | Morse telegraph lines: paced Morse text (`--morse WPM`); a keyed DC loop through RTS/CTS with an adaptive decoder; telegrams on paper. 17-byte M-frames, MORSE-32 letters, Reed-Solomon over GF(32), paper keys |
 | 🖼️ **TRANSAT-VISION** | progressive images (thumbnail in one 29-byte chunk, then 6 refinement passes) and motion video (changed 8×8 blocks only), adaptive frame size and quality |
 | 🖥️ **Console UI** | boxed colour menu, numeric shortcuts, raw-mode line editor (UTF-8, Ctrl-U/W/D), status panel, image previews in the terminal |
-| 🌐 **Web demonstrator** | [index.html](https://maxdrlove.github.io/TransatBBS/): two-node simulator (serial or Morse line), frame inspector, **webcam test of TRANSAT-VISION**, **Morse tab** (sidetone, FEC on a noisy line, telegram decoder, paper keys), annotated C source, self-tests. Works offline; the JavaScript core is byte-for-byte interoperable with the C program |
-| ✅ **Tested** | RFC 8439 / FIPS 180-4 / RFC 4231 vectors, end-to-end loopback (binary, Morse, paper, keyed line), pseudo-terminal console tests, ASan+UBSan fuzzing, JS↔C interop — on Linux x86-64, Linux ARM64, macOS and Windows in CI |
+| 🌐 **Web demonstrator** | [index.html](https://maxdrlove.github.io/TransatBBS/): simulator (two stations or a **relay office**, serial or Morse line), frame inspector, **webcam test of TRANSAT-VISION**, **Morse tab** (sidetone, FEC on a noisy line, telegram decoder, paper and sealed keys), light-page viewer, **guided demos** for every tab, annotated C source, self-tests. Works offline; the JavaScript core is byte-for-byte interoperable with the C program |
+| ✅ **Tested** | RFC 8439 / FIPS 180-4 / RFC 4231 / RFC 7914 vectors, the primitives cross-checked against OpenSSL, end-to-end suite (binary, Morse, paper, keyed line, relay office, serial pseudo-terminals, vault, pages, scripts), pseudo-terminal console tests, ASan+UBSan fuzzing, JS↔C interop — on Linux x86-64, Linux ARM64, macOS and Windows in CI |
 
 ## Quick start
 
@@ -65,6 +76,7 @@ cc -std=c11 -O2 -pthread -Wall -Wextra -o transat_bbs transat_bbs.c
 2. Double-click **`demo.cmd`**. It creates `secret.key` and opens two windows: node **eu** (server) and node **na** (client), linked at a simulated 1200 baud with noise.
 3. Type `2` then a message in one window; it appears in the other one. Try `9` → `test` for the motion video, then `vision show` on the other side.
 4. **`demo-morse.cmd`** does the same over a simulated **20-WPM Morse telegraph line** with miscopied letters: type `4 Line 7 cut` and watch the letter groups go out, Reed-Solomon repair them, and the ACK come back.
+5. **`demo-relay.cmd`** opens two stations joined by a **relay office** (four windows). In the `eu` window type `mail @na Hello across the office`.
 
 The Windows build is a Cygwin build: `transat_bbs.exe` needs only the bundled `cygwin1.dll` (LGPLv3, see `CYGWIN-LICENSE.txt`). Windows Terminal gives the best display.
 
@@ -75,7 +87,7 @@ Download a static binary from the [releases](https://github.com/MaxDrLove/Transa
 
 ```sh
 git clone https://github.com/MaxDrLove/TransatBBS.git && cd TransatBBS
-make                 # or the cc command above
+make                 # with the script engine; or the cc command above, without it
 ./transat_bbs --selftest
 ```
 
@@ -83,22 +95,22 @@ Create the pre-shared key **once**, on a trusted station, and copy it to the oth
 a printed [paper key](#telegrams-and-paper-keys), never e-mail):
 
 ```sh
-./transat_bbs --gen-key secret.key        # 32 random bytes, mode 0600, never overwrites
-# equivalent: umask 077; head -c 32 /dev/urandom > secret.key
+./transat_bbs --gen-key secret.key          # 32 random bytes, mode 0600, never overwrites
+./transat_bbs --gen-key secret.key --seal   # the same, sealed by a passphrase (see "Sealed keys")
 ```
 
-Two terminals on the same computer:
+Two terminals on the same computer. `--peer` names the station at the other end; both must name each other:
 
 ```sh
-./transat_bbs --node eu --server 9000 --baud 1200 --noise 40 --key-file secret.key
-./transat_bbs --node na --client 127.0.0.1:9000 --baud 1200 --noise 40 --key-file secret.key
+./transat_bbs --node eu --peer na --server 9000 --baud 1200 --noise 40 --key-file secret.key
+./transat_bbs --node na --peer eu --client 127.0.0.1:9000 --baud 1200 --noise 40 --key-file secret.key
 ```
 
 Two computers over a serial cable (or two USB adapters and a null-modem cable):
 
 ```sh
-./transat_bbs --node eu --serial /dev/ttyUSB0 --baud 1200 --key-file secret.key
-./transat_bbs --node na --serial /dev/ttyUSB0 --baud 1200 --key-file secret.key
+./transat_bbs --node eu --peer na --serial /dev/ttyUSB0 --baud 1200 --key-file secret.key
+./transat_bbs --node na --peer eu --serial /dev/ttyUSB0 --baud 1200 --key-file secret.key
 ```
 
 > The TCP server listens on **127.0.0.1 only**, to avoid accidental exposure. TCP mode simulates the line speed
@@ -108,9 +120,9 @@ Two computers over a serial cable (or two USB adapters and a null-modem cable):
 
 ```text
 +============================================================================+
-|  TransatBBS V1.2  -  peer-to-peer BBS for slow or noisy links              |
-|  node na  |  client 127.0.0.1:9001  |  key check MCXYC                     |
-|  Morse 20 WPM text | ~6.5 bit/s | noise 150/10000 chars                    |
+|  TransatBBS V1.3  -  peer-to-peer BBS for slow or noisy links              |
+|  node eu  |  server 127.0.0.1:9000  |  9600 baud  |  noise 0/10000         |
+|  peer na  |  key check J4B5A  |  dest none  |  ttl 7  |  forward 0         |
 +----------------------------------------------------------------------------+
 |  1  status                 link, spool and counters                        |
 |  2  mail     <text>        private message (no recipient)         prio 2   |
@@ -123,14 +135,150 @@ Two computers over a serial cable (or two USB adapters and a null-modem cable):
 |  9  vision   <image|video> progressive photo, 8x8 motion video    shared   |
 |  t  telegram [seq]         print queued frames as Morse telegrams paper    |
 |  r  copy     <= groups +>  type in a received telegram            paper    |
+|  s  resync                 forget the peer's replay window                 |
+|  l  read     [box] [n]     last entries of a log (inbox, sent...)          |
+|  x  export   <name> <path> write a received file in clear                  |
+|  p  page     [get|show..]  light pages: publish, get, send, show  prio 3   |
+|  k  script   [reload]      station script (Lua): state, reload             |
 |  0  quit                   stop the node (spool is kept)                   |
 +----------------------------------------------------------------------------+
 |  Type a number or a command name. A number alone asks for the text.        |
+|  Routed: mail @na Hello | alert @* Storm | file @na F | @- = not routed    |
+|  Pages: page publish index F.gmi | page get @na index | page show na/index |
+|  Logs: read inbox 5 | read sent | export guide.txt copy.txt                |
 +============================================================================+
 ```
 
 Type a number or a name: `4 Gale expected tonight`, `mail Hello`, `7 guide.txt`, `1` for the status panel.
-A number alone asks for the text (Ctrl-D cancels). Received files land in `data_ID/files/`, logs in `data_ID/*.log`.
+A number alone asks for the text (Ctrl-D cancels). Received files land in `data_ID/files/`, logs in `data_ID/*.log`
+(`read inbox` shows them).
+
+## Relay offices and routed messages
+
+When two stations are not on the same line, a **relay office** in between passes the traffic on. A message that
+starts with `@DEST` carries its origin, its destination and a hop limit:
+
+```text
+eu> mail @na Hello across the office
+eu> alert @* Storm warning            every station
+eu> file @na guide.txt
+```
+
+An office runs **one process per line**. Each line has its own key, and the processes hand messages to each other
+through a directory:
+
+```sh
+# station eu, east line                          # station na, west line
+./transat_bbs --node eu --peer r1 --server 9000 --baud 1200 --key-file east.key
+./transat_bbs --node na --peer r2 --client 127.0.0.1:9001 --baud 1200 --key-file west.key
+# the relay office: r1 on the east line, r2 on the west line
+./transat_bbs --node r1 --peer eu --client 127.0.0.1:9000 --baud 1200 --key-file east.key --forward data_r2
+./transat_bbs --node r2 --peer na --server 9001 --baud 1200 --key-file west.key --forward data_r1
+```
+
+```text
+eu: [spool] mail seq=3c7b68f3 p2 queued for na: 29 B, frame 95 B
+eu: [ack] seq=3c7b68f3 mail p2 acknowledged (1 attempt(s))
+r1: [relay] seq=3c7b68f3 mail from eu to na: handed to data_r2/outbox, ttl 6
+r2: [relay] mail from eu to na taken from the outbox (written by r1): queued seq=12ba5c32, ttl 6
+na: [MAIL] seq=12ba5c32 from eu sent 2026-12-28 02:47:55: Hello across the office
+```
+
+- **Custody.** Each hop acknowledges only once the message is durable in the next spool or outbox. If the west
+  line is down, the office keeps the traffic and sends it when the line returns.
+- **Routing.** `--forward DIR` is a default route; `--forward na,ca=DIR` sends only those destinations that way.
+  `--ttl N` sets the hop limit (default 7) and `--dest ID` a default destination.
+- **`--peer` binds the keys to a direction.** A frame or an ACK reflected to its sender fails its HMAC, and both
+  stations show the same 5-letter key check, which changes if either name is wrong.
+- **Replay protection.** A station records on disk which sequence numbers it accepted. A recorded frame sent again
+  later is rejected, even after a restart. If the other station was reinstalled, type `resync`.
+- An office decrypts and re-encrypts, so it **sees the plaintext**. Where that is not acceptable, relay the
+  [telegram groups](#telegrams-and-paper-keys) verbatim by hand: that needs no key at the office.
+
+Specification: [docs/TRANSAT-NET.md](docs/TRANSAT-NET.md).
+
+## Sealed keys and encrypted storage
+
+One rule: **seal the key, and the station encrypts what it stores.**
+
+```sh
+./transat_bbs --gen-key secret.key --seal           # asks for a passphrase twice; the key never touches the disk in clear
+./transat_bbs --key-seal old.key sealed.key         # or seal an existing key
+./transat_bbs --node eu --peer na --serial /dev/ttyUSB0 --key-file secret.key    # asks for the passphrase
+```
+
+- The key file is protected with PBKDF2-HMAC-SHA256 (200000 iterations), ChaCha20 and HMAC-SHA256.
+- A station started with a sealed key keeps its message logs, received files, images and relay hand-offs
+  **encrypted and authenticated** in `data_ID/`. A station started with a clear key behaves as before.
+- `read inbox` shows the last messages and `export NAME PATH` writes a received file in clear. Offline:
+  `--vault-read` and `--vault-export`.
+- `--pass-file FILE` reads the passphrase from a file, for an unattended station: keep that file on a removable
+  medium and take it away when you leave.
+- This protects a station that is **switched off** (seized, lost). A running station holds its keys in memory.
+
+Specification: [docs/TRANSAT-VAULT.md](docs/TRANSAT-VAULT.md).
+
+## Light pages: a small web on a slow link
+
+A station can publish a few **light pages**: a notice, a schedule, a stock list. A page is at most 4096 bytes of
+text in a ten-line markup (headings, lists, quotes, links), small enough for a 50-baud link, a Morse line or a
+chain of relay offices.
+
+```text
+# Station NA
+Open 06:00-22:00 UTC, 20 WPM on the west line.
+* Water: 2 days
+* Fuel: 40 L
+=> weather Weather report
+=> @eu/index Station EU
+```
+
+```text
+na> page publish index station.gmi     publish a file as the page "index"
+eu> page get @na                       ask station na for its index page
+eu> page show na/index                 read it in the console
+na> page send @* notice                push a page to every station
+```
+
+Pages travel in 512-byte parts, each acknowledged on its own, so a noisy line repeats only what was lost.
+
+**`--web PORT`** opens the station in a browser on the same machine: `http://127.0.0.1:PORT/` shows the status,
+the last messages, a form to send, and the pages. It is one small HTML page without JavaScript, served on
+`127.0.0.1` only.
+
+Specification: [docs/TRANSAT-WEB.md](docs/TRANSAT-WEB.md).
+
+## Station scripts in Lua
+
+A station can run one [Lua 5.4](https://www.lua.org/) script: small, fast, widely known, and **built into the
+program**, so nothing else has to be installed.
+
+```lua
+-- autoreply.lua: answer every mail once per sender and per hour
+local last = {}
+
+function on_message(m)
+  if m.type ~= "mail" then return end
+  local who = m.from or "peer"
+  if last[who] and bbs.now() - last[who] < 3600 then return end
+  last[who] = bbs.now()
+  bbs.send("mail", "Station unattended until 06:00 UTC. Your mail is kept.", m.from)
+end
+```
+
+```sh
+./transat_bbs --node na --peer eu --serial /dev/ttyUSB0 --key-file secret.key --script scripts/autoreply.lua
+```
+
+- **Events:** `on_message`, `on_file`, `on_ack`, `on_link`, `on_tick`, `on_page`, `on_page_request`, `on_command`.
+- **Functions:** `bbs.send`, `bbs.page_get`, `bbs.page_publish`, `bbs.print`, `bbs.status`, `bbs.read`, `bbs.write`.
+- **Sandbox:** no `io`, no `os.execute`, no `require`; files only in `data_ID/script/`; each call is limited to
+  10 million instructions and the script to 16 MiB. Message text is data and is never executed.
+- Ready-to-use scripts are in [`scripts/`](scripts): an auto-responder, a beacon with a status page generated on
+  demand, and a small message board.
+
+Release binaries include the script engine, and so does `make`. The single-file `cc` command builds a station
+without it. Specification: [docs/TRANSAT-SCRIPT.md](docs/TRANSAT-SCRIPT.md).
 
 ## TRANSAT-MORSE: when only telegraph lines are left
 
@@ -149,12 +297,14 @@ The [audit](docs/AUDIT.md) explains why, and the [specification](docs/TRANSAT-MO
 
 ```sh
 # one PC, simulated 20-WPM telegraph line, 1.5 % of the characters miscopied or lost
-./transat_bbs --node eu --server 9001 --morse 20 --noise 150 --key-file secret.key
-./transat_bbs --node na --client 127.0.0.1:9001 --morse 20 --noise 150 --key-file secret.key
+./transat_bbs --node eu --peer na --server 9001 --morse 20 --noise 150 --key-file secret.key
+./transat_bbs --node na --peer eu --client 127.0.0.1:9001 --morse 20 --noise 150 --key-file secret.key
 # a real DC loop on a serial port (see docs/AUDIT.md, "Hardware", for the wiring)
-./transat_bbs --node eu --serial /dev/ttyUSB0 --morse 20 --keying rts --sense cts --key-file secret.key
+./transat_bbs --node eu --peer na --serial /dev/ttyUSB0 --morse 20 --keying rts --sense cts --key-file secret.key
+# check the adapter first, with a loopback plug (RTS to CTS) or the loop closed
+./transat_bbs --line-test --serial /dev/ttyUSB0 --keying rts --sense cts --expect-loop
 # no line at all: telegrams carried by hand, by courier or relayed by other offices
-./transat_bbs --node eu --paper --key-file secret.key
+./transat_bbs --node eu --peer na --paper --key-file secret.key
 ```
 
 ### Telegrams and paper keys
@@ -322,7 +472,8 @@ motion mode really has about 6 bytes per second to spend, so updates must be tin
 
 content = ChaCha20(enc_key, nonce, counter 1, [LZ77](plaintext)); MAC = HMAC-SHA256(mac_key, header ‖ content);
 CRC = CRC-32/IEEE(header ‖ content ‖ MAC). Reception checks the CRC, then the MAC, decrypts, decompresses,
-dispatches, deduplicates recent sequence numbers, and acknowledges with an authenticated ACK frame.
+dispatches, checks the sequence number against the replay window kept on disk, and acknowledges with an
+authenticated ACK frame.
 
 **TRANSAT-VISION compact frame** (17 bytes of overhead, payload ≤ 240 bytes):
 
@@ -346,82 +497,116 @@ first 8 bytes of HMAC-SHA256(morse_mac_key, everything before it). An M-ACK is t
 keeps standard frames, and a frame is converted when it leaves on a Morse line or is printed as a telegram, so
 every retransmission is identical. Full specification: [docs/TRANSAT-MORSE.md](docs/TRANSAT-MORSE.md).
 
+**Routed messages** set flag `0x02` (bit `R` of an M-frame) and start their plaintext with a routing header:
+
+| ttl·(origin length − 1) | 0·(dest length − 1) | origin | dest | message |
+| --- | --- | --- | --- | --- |
+| 1 | 1 | 1–16 | 1–16, or `*` | n |
+
+With `--peer`, every key is derived for one direction: key = SHA-256(label ‖ pre-shared key ‖ from ‖ 0x00 ‖ to).
+**Light pages** use two more frame types, 10 `web-get` (a page name) and 11 `web-page`
+(status · part · parts · CRC-16 · name · up to 512 bytes). Specifications: [TRANSAT-NET](docs/TRANSAT-NET.md),
+[TRANSAT-WEB](docs/TRANSAT-WEB.md), [TRANSAT-VAULT](docs/TRANSAT-VAULT.md) for the files on disk.
+
 ## Web demonstrator
 
 [`index.html`](https://maxdrlove.github.io/TransatBBS/) is a single self-contained page: no library, and once
 opened it keeps working **offline** thanks to a service worker. You can also save it and open it from disk.
 
-- **Simulator** — two nodes with the same console, menu and scheduler as the C program, on a serial-like line or a **Morse telegraph line**, with a simulated clock, line speed and noise; a guided demo.
+- **Guided demos** — every tab has a "▶ Guided demo" that runs it step by step with a caption, and a
+  **full tour** chains them.
+- **Simulator** — stations with the same console, menu and scheduler as the C program, on a serial-like line or a **Morse telegraph line**, with a simulated clock, line speed and noise. Two stations, or two stations joined by a **relay office**. Replay and reflection attacks to try, light pages with a viewer.
 - **Vision** — TRANSAT-VISION with your **webcam**, the test card or an image: source and receiver side by side, changed-block overlay, live bit rate, losses, quality and pass progress.
-- **Morse** — compose a message and **hear it** as Morse, watch Reed-Solomon repair a noisy line, **decode received telegrams**, generate and import **paper keys**: everything a field operator needs, in the browser.
-- **Frames** — every frame on the wire, decoded field by field, with CRC/HMAC verdicts.
+- **Morse** — compose a message and **hear it** as Morse, watch Reed-Solomon repair a noisy line, **decode received telegrams**, generate and import **paper keys**, seal a key with a passphrase: everything a field operator needs, in the browser.
+- **Frames** — every frame on the wire, decoded field by field, with CRC/HMAC verdicts; routing headers, hand-off entries and page parts.
 - **C code** — the annotated source with a table of contents.
 - **Technical plan** and **Self-tests** — the JavaScript core checked against the C self-test output.
 
 ## Testing
 
 ```sh
-make selftest       # RFC 8439, FIPS 180-4, RFC 4231, CRC, LZ77, frame, VISION and MORSE vectors
-make test           # end-to-end over TCP: messages, files, noise, spool reload, garbage, VISION,
-                    # Morse line with noise, paper telegrams and keys, keyed (OOK) line
+make selftest       # RFC 8439, FIPS 180-4, RFC 4231, RFC 7914, CRC, LZ77, frame, VISION, MORSE, NET, VAULT,
+                    # WEB and SCRIPT vectors
+make test           # end-to-end: messages, files, noise, spool reload, garbage, VISION, Morse line with
+                    # noise, paper telegrams and keys, keyed (OOK) line, peer binding, relay office, replay
+                    # window, serial port on pseudo-terminals, vault, light pages, web gateway, scripts
 make console-test   # the console in a pseudo-terminal (raw mode, UTF-8, colours)
-make fuzz           # receive path under ASan + UBSan (BBS, VISION and Morse frames, OOK decoder)
-make interop        # the JavaScript implementation of index.html against the C program (incl. Morse)
+make fuzz           # receive path under ASan + UBSan (frames, VISION, Morse, routing, hand-offs, vault files,
+                    # page parts, HTTP requests)
+make interop        # the JavaScript implementation of index.html against the C program
+make crypto-diff    # the hand-written primitives against OpenSSL, in C and in JavaScript
 make check          # all of the above
 ```
 
-CI builds with `-Werror` on Linux x86-64, Linux ARM64, macOS and Windows (Cygwin) and runs the self-tests and
-the end-to-end suite everywhere, the console and interop tests on Linux and macOS, and the fuzzer plus gcc/clang
-at `-O0`…`-O3`/`-Os` on Linux. Releases are built by GitHub Actions: static musl binaries (x86-64, ARM64, ARMv7)
-tested under QEMU, a macOS universal binary, and the Windows zip, all with `SHA256SUMS.txt`.
+CI builds with `-Werror` on Linux x86-64, Linux ARM64, macOS and Windows (Cygwin), with and without the script
+engine, and runs the self-tests and the end-to-end suite everywhere, the console, interop and OpenSSL comparison
+on Linux and macOS, and the fuzzer plus gcc/clang at `-O0`…`-O3`/`-Os` on Linux. Releases are built by GitHub
+Actions: static musl binaries (x86-64, ARM64, ARMv7) tested under QEMU, a macOS universal binary, and the Windows
+zip, all with `SHA256SUMS.txt`.
 
 ## Known limitations
 
 TransatBBS is a **prototype, not certified security**. Read this before any real use.
 
-- ChaCha20, SHA-256 and HMAC are implemented by hand; they pass the RFC/FIPS vectors but have not been audited.
-- The key is a random 32-byte secret, not a passphrase; key derivation is a simple SHA-256 domain separation.
-- 96-bit random nonces: collisions are very unlikely but uniqueness is not guaranteed. No key rotation.
-- Messages and file blocks are now synced to disk **before** the ACK. Deduplication is by sequence number over
-  4096 entries, without sender identity, and ACKs are not bound to a direction. No exactly-once guarantee.
-- A crashed receiver does not restore partial incoming files; resuming a transfer is not reliable.
+- ChaCha20, SHA-256, HMAC and PBKDF2 are implemented by hand. They pass the RFC/FIPS vectors and agree with
+  OpenSSL on about 2200 inputs in CI, but **nobody outside the project has audited them**.
+- The key is a random 32-byte secret; key derivation is a simple SHA-256 domain separation. No key rotation.
+  96-bit random nonces: collisions are very unlikely but uniqueness is not guaranteed.
+- Direction binding needs `--peer` on both stations. Without it a station is compatible with V1.2: both
+  directions share their keys and a frame can be reflected.
+- Delivery is at least once: a crash at the wrong moment can deliver or forward a message twice.
+- **Relay offices see the plaintext** (each line has its own key). Routing tables are static and the topology must
+  be loop-free; the hop limit only bounds a mistake. There is no end-to-end acknowledgement across an office.
+- Encrypted storage protects a station that is switched off. A running station holds its keys in memory; file
+  names, sizes and write times stay visible; a weak passphrase stays weak.
+- Scripts run with the station's rights inside a sandbox (no programs, no files outside `data_ID/script/`). A
+  script that answers automatically can still be made to send traffic by whoever can send it mail.
+- The web gateway listens on `127.0.0.1` only and trusts the local user: anyone who can use a browser on the
+  machine can send messages from the station.
+- A crashed receiver does not restore partial incoming files or pages; resuming a transfer is not reliable.
 - Single-threaded, synchronous I/O: a slow write can delay reading; non-blocking serial writes may fail on EAGAIN.
-- No multi-hop, routing, public Internet connection, accounts, identities, asymmetric signatures or real recipients.
-  On telegraph circuits, relay offices forward telegrams by hand.
-- Personal data and files are stored in clear on disk; get consent before circulating the presence registry.
-- One incoming transfer at a time; name collisions are kept as `.part`. The spool is capped at 4096 frames / 4 MiB.
+- No public Internet connection, accounts, asymmetric signatures or per-user mailboxes: a destination is a station.
+- One incoming file at a time; name collisions are kept as `.part`. The spool is capped at 4096 frames / 4 MiB.
 - TRANSAT-VISION: 64-bit truncated tags (RFC 2104 recommends at least 80 bits), feedback frames authenticated but
   not encrypted, grey images only, no inter-block motion prediction; if both copies of a NACK are lost, the
-  repair waits for the next change of those blocks or the 120-s refresh.
+  repair waits for the next change of those blocks or the 120-s refresh. VISION streams are not routed.
 - TRANSAT-MORSE trades security margin for airtime. Data tags are 64 bits and ACK tags 32 bits. The nonce is a
   32-bit salt plus the sequence number. M-frames carry no sender clock. There is no interleaving: a burst longer
   than 6 letters in one block of 31 loses the frame, which is then retransmitted. The keyed-line decoder
-  expects both stations at roughly the same speed (±50 %). The OOK and RTS/CTS interface has been tested in
-  simulation, not on a real telegraph loop. See [docs/AUDIT.md](docs/AUDIT.md).
+  expects both stations at roughly the same speed (±50 %). The keyed RTS/CTS line is tested on pseudo-terminals
+  with emulated modem lines, **not yet on a real telegraph loop**: check your adapter with `--line-test`.
+  See [docs/AUDIT.md](docs/AUDIT.md).
 
 ## Roadmap
 
 **Done in V1.2:** ACK after a durable write, spool quota, escaped logs, and TRANSAT-MORSE (compact frames,
-Reed-Solomon FEC, keyed lines, telegrams, paper keys, half-duplex timing). See the [audit](docs/AUDIT.md).
+Reed-Solomon FEC, keyed lines, telegrams, paper keys, half-duplex timing).
 
-**V1.3 — robustness:** node identity and global message IDs bound into ACKs; persistent incoming-transfer state
-and temp-file cleanup; buffered non-blocking I/O with read timeouts; unique file names, storage limits, path and
-symlink tests; letter interleaving against long noise bursts; ITA2/Baudot teleprinter line mode.
+**Done in V1.3:** direction-bound keys, persistent replay protection, relay offices with routed messages, sealed
+keys and encrypted storage, light pages with a local web gateway, Lua scripts, serial-line tests and `--line-test`,
+the primitives cross-checked against OpenSSL. Every finding of the [audit](docs/AUDIT.md) is closed or mitigated.
 
-**V2 — network and radio:** selective-repeat ARQ with block acknowledgements and starvation-free priorities;
-multi-node store-and-forward routing with TTL, ACLs and accounts (automatic relay offices); authenticated
-identities, key management and rotation, encrypted storage; an audio CW modem (sound card); telemetry, load
-tests, a radio/TNC test bench, physical-layer rate detection and an operator manual.
+**Next — robustness:** persistent incoming-transfer state and temp-file cleanup; buffered non-blocking I/O with
+read timeouts; unique file names and storage limits; letter interleaving against long noise bursts; ITA2/Baudot
+teleprinter line mode; end-to-end sealing so that relay offices cannot read routed traffic.
+
+**Later — network and radio:** selective-repeat ARQ with block acknowledgements and starvation-free priorities;
+dynamic routing, ACLs and accounts; key rotation; an audio CW modem (sound card); telemetry, load tests, a
+radio/TNC test bench, physical-layer rate detection and an operator manual; an external security audit.
 
 ## Repository layout
 
 ```text
-transat_bbs.c            the whole program (sections 1-19)
+transat_bbs.c            the whole program
 index.html               web demonstrator (GitHub Pages), works offline (sw.js, manifest.webmanifest)
-docs/                    TRANSAT-MORSE.md (protocol), AUDIT.md (telegraph-line audit), releases/
-tests/                   loopback.sh, console.sh + pty_drive.c, fuzz.c, interop.js
+docs/                    TRANSAT-MORSE, TRANSAT-NET, TRANSAT-VAULT, TRANSAT-WEB, TRANSAT-SCRIPT (specifications),
+                         AUDIT.md (telegraph-line audit), releases/
+scripts/                 ready-to-use Lua scripts: autoreply, beacon, board
+third_party/lua/         Lua 5.4.9 (MIT), unmodified, for the optional script engine
+tests/                   loopback.sh, console.sh + pty_drive.c, fuzz.c, interop.js, crypto_diff.js +
+                         crypto_harness.c, ptypair.c and modemsim.c (serial port on pseudo-terminals)
 tools/embed.js           embeds the C source and self-test output into index.html
-packaging/windows/       demo.cmd, demo-morse.cmd and README.txt of the Windows zip
+packaging/windows/       demo.cmd, demo-morse.cmd, demo-relay.cmd and README.txt of the Windows zip
 assets/                  social preview and icons
 .github/workflows/       CI and release builds
 ```
@@ -431,9 +616,13 @@ assets/                  social preview and icons
 - RFC 8439 — ChaCha20 and Poly1305 for IETF Protocols: <https://www.rfc-editor.org/rfc/rfc8439>
 - RFC 2104 — HMAC: Keyed-Hashing for Message Authentication: <https://www.rfc-editor.org/rfc/rfc2104>
 - RFC 4231 — HMAC-SHA256 test vectors: <https://www.rfc-editor.org/rfc/rfc4231>
+- RFC 8018 — PBKDF2, and RFC 7914 section 11 for its SHA-256 test vectors: <https://www.rfc-editor.org/rfc/rfc8018>
 - FIPS 180-4 — Secure Hash Standard: <https://csrc.nist.gov/pubs/fips/180-4/upd1/final>
+- Lua 5.4 reference manual: <https://www.lua.org/manual/5.4/>
+- Gemini hypertext format ("gemtext"): <https://geminiprotocol.net/docs/gemtext-specification.gmi>
 - Netpbm PGM/PPM formats: <https://netpbm.sourceforge.net/doc/pgm.html>
 
 ## License
 
-[MIT](LICENSE) © 2026 MaxDrLove. The Windows zip bundles `cygwin1.dll` from the Cygwin project (LGPLv3).
+[MIT](LICENSE) © 2026 MaxDrLove. Lua 5.4.9 in `third_party/lua` is © Lua.org, PUC-Rio, under the MIT licence
+([LICENSE](third_party/lua/LICENSE)). The Windows zip bundles `cygwin1.dll` from the Cygwin project (LGPLv3).

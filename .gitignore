@@ -12,6 +12,11 @@ pty_drive
 pty_drive.exe
 fuzzer
 fuzzer.exe
+crypto_harness
+crypto_harness.exe
+ptypair
+ptypair.exe
+modemsim.so
 *.o
 *.obj
 *.dSYM/

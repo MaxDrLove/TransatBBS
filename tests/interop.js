@@ -4,9 +4,14 @@
 // (progressive image JS -> C, motion test card C -> JS), then TRANSAT-MORSE: telegrams
 // (--tg-encode / --tg-decode), paper keys (--key-print / --key-import) and a live
 // Morse text line (--morse) with M-frames and M-ACKs in both directions.
-// Usage: node tests/interop.js index.html ./transat_bbs
+// TRANSAT-NET: peer-bound and routed telegrams (--node / --peer), a live peer-bound
+// session with routed mail, relay hand-off entries and the replay window.
+// TRANSAT-VAULT: sealed key files in both directions, when the binary has --key-seal.
+// TRANSAT-WEB: web-get and web-page telegrams, a page fetched from the C station and a
+// page pushed to it, when the binary has --web.
+// Usage: node tests/interop.js index.html ./transat_bbs      (TRANSAT_KEEP=1 keeps the work directory)
 const fs = require('fs'), os = require('os'), path = require('path'), net = require('net'), vm = require('vm'),
-  crypto = require('crypto'), { spawn, execFileSync } = require('child_process');
+  crypto = require('crypto'), { spawn, spawnSync, execFileSync } = require('child_process');
 const htmlPath = path.resolve(process.argv[2] || 'index.html'), bin = path.resolve(process.argv[3] || './transat_bbs');
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'transatbbs-interop-'));
 const port = 20000 + (process.pid % 20000);
@@ -18,14 +23,21 @@ const TC = ctx.module.exports;
 const st = execFileSync(bin, ['--selftest'], { encoding: 'utf8' });
 const ref = st.match(/\n {2}([0-9a-f]{100,})\n/)[1];
 const f0 = TC.frameEncode(TC.deriveKeys(Uint8Array.from({ length: 32 }, (_, i) => i)), 1, 2, 1, 0x65000000,
-  Uint8Array.from({ length: 12 }, (_, i) => i), new TextEncoder().encode('Bonjour Bonjour Bonjour TRANSAT'));
+  Uint8Array.from({ length: 12 }, (_, i) => i), new TextEncoder().encode('Hello Hello Hello TRANSAT'));
 console.log('[js] reference frame identical to C :', TC.toHex(f0) === ref);
 
 execFileSync(bin, ['--gen-key', 'secret.key'], { cwd: workDir });
 fs.writeFileSync(workDir + '/guide.txt', Array.from({ length: 120 }, (_, i) => `Line ${i + 1} of the TransatBBS guide: slow link, priorities, spool.\n`).join(''));
 const keys = TC.deriveKeys(new Uint8Array(fs.readFileSync(workDir + '/secret.key')));
-const cOut = [];
-const c = spawn(bin, ['--node', 'eu', '--server', String(port), '--baud', '115200', '--key-file', 'secret.key'], { cwd: workDir });
+const cOut = [], kids = [];
+/* every C process is stopped and the work directory removed when the script ends, whatever the outcome */
+function cleanup() {
+  for (const k of kids) { try { k.kill(); } catch (e) { /* already gone */ } }
+  if (process.env.TRANSAT_KEEP) return;
+  try { fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch (e) { /* still in use: left to the system */ }
+}
+const child = (args, cwd) => { const k = spawn(bin, args, { cwd }); kids.push(k); return k; };
+const c = child(['--node', 'eu', '--server', String(port), '--baud', '115200', '--key-file', 'secret.key'], workDir);
 c.stdout.on('data', d => { const s = d.toString(); cOut.push(s); process.stdout.write(s.replace(/^/gm, '    C| ')); });
 c.stderr.on('data', d => process.stdout.write('    C! ' + d));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -140,7 +152,7 @@ async function morseChecks() {
 
   /* live Morse text line at 200 WPM: JS mail -> C, M-ACK back; C mail -> JS, M-ACK back */
   const mport = port + 1, out = [], keysL = TC.deriveKeys(new Uint8Array(fs.readFileSync(workDir + '/secret.key')));
-  const cm = spawn(bin, ['--node', 'eu', '--server', String(mport), '--morse', '200', '--key-file', 'secret.key'], { cwd: workDir });
+  const cm = child(['--node', 'eu', '--server', String(mport), '--morse', '200', '--key-file', 'secret.key'], workDir);
   cm.stdout.on('data', d => { const s = d.toString(); out.push(s); process.stdout.write(s.replace(/^/gm, '    C| ')); });
   cm.stderr.on('data', d => process.stdout.write('    C! ' + d));
   const wait = async (re, ms) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (re.test(out.join(''))) return true; await sleep(100); } return false; };
@@ -178,6 +190,342 @@ async function morseChecks() {
   } finally {
     if (ms) ms.destroy();
     cm.kill();
+  }
+  return res;
+}
+/* TRANSAT-NET: peer-bound keys, routed messages, relay hand-off entries and the replay window */
+async function netChecks() {
+  const res = [], utf8 = s => new TextEncoder().encode(s), text = b => new TextDecoder().decode(b), hex8 = TC.hex8, T = TC.T;
+  const dir = path.join(workDir, 'net'), k0 = Uint8Array.from({ length: 32 }, (_, i) => i), salt = Uint8Array.from([1, 2, 3, 4]);
+  fs.mkdirSync(dir);
+  fs.copyFileSync(workDir + '/secret.key', dir + '/secret.key');
+  fs.writeFileSync(dir + '/k0.key', k0);
+  const tb = (args, input) => execFileSync(bin, args, { cwd: dir, input: input || '', encoding: 'utf8' });
+  const lines = s => s.trim().split('\n'), cat = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a, 0); o.set(b, a.length); return o; };
+  const eu = TC.keysPair(k0, 'eu', 'na'), na = TC.keysPair(k0, 'na', 'eu'), v12 = TC.deriveKeys(k0);
+  const EU = ['--node', 'eu', '--peer', 'na', '--key-file', 'k0.key'], NA = ['--node', 'na', '--peer', 'eu', '--key-file', 'k0.key'];
+  const line = r => TC.morseResultLine(r);
+
+  /* telegrams sealed with the keys of one direction, C and JS */
+  const cEu = tb([...EU, '--tg-encode', 'mail', '2a', '01020304', 'Hello from eu to na']);
+  const jEu = TC.mframeWire(TC.mframeEncode(eu.tx, T.MAIL, 0x2a, salt, utf8('Hello from eu to na')));
+  const cNa = tb([...NA, '--tg-encode', 'chat', '2b', '01020304', 'Hello from na to eu']);
+  const jNa = TC.mframeWire(TC.mframeEncode(na.tx, T.CHAT, 0x2b, salt, utf8('Hello from na to eu')));
+  const cAck = tb([...EU, '--tg-encode', 'ack', '2b', '01020304', '']), jAck = TC.mframeWire(TC.mackEncode(eu.tx, 0x2b));
+  const cV12 = tb(['--key-file', 'k0.key', '--tg-encode', 'mail', '2a', '01020304', 'Hello from eu to na']);
+  const kp = tb(['--node', 'na', '--peer', 'eu', '--key-print', 'k0.key']);        /* the sheet carries the key check of the pair */
+  res.push([`NET --tg-encode with --node/--peer: JS wire text identical to C in both directions, mail and ACK; --key-print shows the pair key check ${eu.kc}`,
+    cEu === jEu && cNa === jNa && cAck === jAck && cEu !== cV12 && eu.kc === na.kc && kp.startsWith(TC.paperKeyEncode(k0, 'na', 'eu').text) &&
+    kp.startsWith('TRANSAT PAPER KEY KC PPX4R ')]);
+  const cAsNa = lines(tb([...NA, '--tg-decode'], jEu + jAck)), jAsNa = TC.morseDecodeText(na.rx, cEu + cAck).map(line);
+  const cAsEu = lines(tb([...EU, '--tg-decode'], jNa)), jAsEu = TC.morseDecodeText(eu.rx, cNa).map(line);
+  res.push(['NET --tg-decode with --node/--peer: C opens the JS telegrams, JS the C telegrams, with the receiving keys',
+    JSON.stringify(cAsNa) === JSON.stringify(jAsNa) && JSON.stringify(cAsEu) === JSON.stringify(jAsEu) && cAsNa.length === 2 &&
+    cAsNa[0] === 'MSG type=mail prio=2 seq=0000002a z=0 len=19 fixed=0 erased=0 text=Hello from eu to na' && cAsNa[1] === 'ACK seq=0000002b fixed=0 erased=0' &&
+    cAsEu[0] === 'MSG type=chat prio=1 seq=0000002b z=0 len=19 fixed=0 erased=0 text=Hello from na to eu']);
+  /* a telegram never opens at its own sender, nor at a V1.2 station; a V1.2 telegram never opens at a peer-bound station */
+  const refl = [...lines(tb([...EU, '--tg-decode'], jEu + jAck)), ...TC.morseDecodeText(eu.rx, cEu + cAck).map(line),
+    ...lines(tb([...NA, '--tg-decode'], jNa)), ...TC.morseDecodeText(na.rx, cNa).map(line),
+    ...lines(tb(['--key-file', 'k0.key', '--tg-decode'], jEu)), ...TC.morseDecodeText(v12, cEu).map(line),
+    ...lines(tb([...NA, '--tg-decode'], cV12)), ...TC.morseDecodeText(na.rx, cV12).map(line)];
+  res.push([`NET reflection: telegrams and ACKs rejected by their own sender and across V1.2 / peer-bound stations, in C and in JS (${refl.length} x BAD reason=tag)`,
+    refl.length === 10 && refl.every(l => l === 'BAD reason=tag')]);
+
+  /* routed telegrams */
+  const routed = (keys, type, seq, ttl, from, to, body) => TC.mframeWire(TC.mframeEncode(keys, type, seq, salt, cat(TC.routePut(ttl, from, to), utf8(body)), true));
+  const vec = '= ANEEE ETHEN TEMTA CJHSN 3ZXD3 N7X4W R2HUQ BAG2E WWMFD YD47W 5JGJP PI +\n';
+  const cVec = tb([...EU, '--tg-encode', 'mail', '2a', '01020304', '@na HELLO']);
+  const stVec = (st.match(/routed telegram reference[^\n]*:\n {2}(= [^\n]*\+)\n/) || [])[1];
+  res.push(['NET routed telegram vector: C --tg-encode "@na HELLO" = C self-test reference = JS',
+    cVec === vec && stVec + '\n' === vec && routed(eu.tx, T.MAIL, 0x2a, 7, 'eu', 'na', 'HELLO') === vec]);
+  const badHdr = TC.mframeWire(TC.mframeEncode(eu.tx, T.MAIL, 0x103, salt, Uint8Array.from([0x71, 0x11, 0x65, 0x75, 0x6e, 0x61, 0x48]), true));
+  const rAck = TC.mackEncode(eu.tx, 0x104); rAck[0] |= 1;
+  const jr = [routed(eu.tx, T.MAIL, 0x100, 5, 'eu', 'na', 'Routed by the JS core'), routed(eu.tx, T.ALERT, 0x101, 15, 'eu', '*', 'GALE WARNING '.repeat(12).trim()),
+    routed(eu.tx, T.BULLETIN, 0x102, 0, 'far-station_01', 'na', 'Relayed bulletin'), badHdr, TC.mframeWire(rAck)].join('');
+  const cR = lines(tb([...NA, '--tg-decode'], jr)), jR = TC.morseDecodeText(na.rx, jr).map(line);
+  res.push(['NET routed telegrams JS -> C: identical result lines (from= to= ttl=, LZ77, ttl 0); bad routing header: BAD reason=route; routed ACK: BAD reason=format',
+    JSON.stringify(cR) === JSON.stringify(jR) && cR.length === 5 &&
+    cR[0] === 'MSG type=mail prio=2 seq=00000100 z=0 len=21 fixed=0 erased=0 from=eu to=na ttl=5 text=Routed by the JS core' &&
+    cR[1].startsWith('MSG type=alert prio=0 seq=00000101 z=1 len=155 fixed=0 erased=0 from=eu to=* ttl=15 text=GALE WARNING GALE') &&
+    cR[2] === 'MSG type=bulletin prio=2 seq=00000102 z=0 len=16 fixed=0 erased=0 from=far-station_01 to=na ttl=0 text=Relayed bulletin' &&
+    cR[3] === 'BAD reason=route' && cR[4] === 'BAD reason=format']);
+  const cr = tb(['--node', 'eu', '--peer', 'na', '--ttl', '5', '--key-file', 'k0.key', '--tg-encode', 'mail', '2a', '01020304', '@na Paper routed']) +
+    tb([...EU, '--tg-encode', 'alert', '7', '0a0b0c0d', '@* ' + 'Storm warning '.repeat(12).trim()]) +
+    tb([...EU, '--tg-encode', 'chat', '8', '0a0b0c0d', '@- not routed']);
+  const crV12 = tb(['--node', 'eu', '--key-file', 'k0.key', '--tg-encode', 'bulletin', '9', '0a0b0c0d', '@na routed with the V1.2 keys']);
+  const jC = [...TC.morseDecodeText(na.rx, cr).map(line), ...TC.morseDecodeText(v12, crV12).map(line)];
+  const cC = [...lines(tb([...NA, '--tg-decode'], cr)), ...lines(tb(['--key-file', 'k0.key', '--tg-decode'], crV12))];
+  res.push(['NET routed telegrams C -> JS: identical result lines (--ttl 5, @* with LZ77, @- not routed, routed without --peer)',
+    JSON.stringify(jC) === JSON.stringify(cC) && jC.length === 4 &&
+    jC[0] === 'MSG type=mail prio=2 seq=0000002a z=0 len=12 fixed=0 erased=0 from=eu to=na ttl=5 text=Paper routed' &&
+    /^MSG type=alert prio=0 seq=00000007 z=1 len=167 fixed=0 erased=0 from=eu to=\* ttl=7 text=Storm warning Storm/.test(jC[1]) &&
+    jC[2] === 'MSG type=chat prio=1 seq=00000008 z=0 len=10 fixed=0 erased=0 text=not routed' &&
+    jC[3] === 'MSG type=bulletin prio=2 seq=00000009 z=0 len=25 fixed=0 erased=0 from=eu to=na ttl=7 text=routed with the V1.2 keys']);
+
+  /* live session: C station eu, peer-bound to na and relaying to data_r2; the JS peer is na */
+  const nport = port + 2, out = [], psk = new Uint8Array(fs.readFileSync(dir + '/secret.key')), pair = TC.keysPair(psk, 'na', 'eu');
+  const cn = child(['--node', 'eu', '--peer', 'na', '--server', String(nport), '--baud', '115200', '--key-file', 'secret.key', '--forward', 'data_r2'], dir);
+  cn.stdout.on('data', d => { const s = d.toString(); out.push(s); process.stdout.write(s.replace(/^/gm, '    C| ')); });
+  cn.stderr.on('data', d => process.stdout.write('    C! ' + d));
+  const wait = async (re, ms) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (re.test(out.join(''))) return true; await sleep(100); } return false; };
+  const count = re => (out.join('').match(re) || []).length;
+  const acks = [], frames = [], rejected = [];
+  const waitAcks = async (seq, n) => { for (let i = 0; i < 50 && acks.filter(a => a === seq).length < n; i++) await sleep(100); return acks.filter(a => a === seq).length; };
+  const waitFrame = async f => { for (let i = 0; i < 80 && !frames.some(f); i++) await sleep(100); return frames.find(f); };
+  const mk = (type, seq, plain, isRouted) => Buffer.from(TC.frameEncodeFlags(pair.tx, type, TC.typePrio(type), isRouted ? TC.FLAG_ROUTED : 0, seq, now(), crypto.randomBytes(12), plain));
+  let sk = null, buf = Buffer.alloc(0);
+  try {
+    if (!await wait(/listening on/, 15000)) throw new Error('the C station of the TRANSAT-NET session does not start');
+    sk = net.connect(nport, '127.0.0.1');
+    sk.on('data', d => {
+      buf = Buffer.concat([buf, d]);
+      let pos = 0;
+      while (buf.length - pos >= 2) {
+        if (buf[pos] !== 0xAA || buf[pos + 1] !== 0x55) { pos++; continue; }
+        if (buf.length - pos < TC.HDR_LEN) break;
+        const b = new Uint8Array(buf.buffer, buf.byteOffset, buf.length), h = TC.headerParse(b, pos);
+        if (!h) { pos++; continue; }
+        const total = TC.FRAME_OVERHEAD + h.clen;
+        if (buf.length - pos < total) break;
+        const v = TC.frameVerify(pair.rx, b, pos, total);                /* receiving keys: eu -> na */
+        if (v !== 'ok') { rejected.push(v); pos += v === 'crc' ? 1 : total; continue; }
+        if (h.type === T.ACK) acks.push(h.seq);
+        else {
+          const p = TC.frameOpen(pair.rx, b, pos, h), isRouted = !!(h.flags & TC.FLAG_ROUTED), rt = isRouted ? TC.routeParse(p) : null;
+          frames.push({ seq: h.seq, type: h.type, routed: isRouted, rt, text: text(rt ? p.subarray(rt.hlen) : p), raw: Buffer.from(b.slice(pos, pos + total)) });
+          sk.write(Buffer.from(TC.frameEncode(pair.tx, T.ACK, 0, h.seq, now(), crypto.randomBytes(12), new Uint8Array(0))));   /* sending keys: na -> eu */
+        }
+        pos += total;
+      }
+      buf = buf.subarray(pos);
+    });
+    await new Promise((ok, ko) => { sk.on('connect', ok); sk.on('error', ko); });
+    await wait(/peer connected/, 5000);
+    res.push([`NET live: C --node eu --peer na and the JS station na show the same pair key check (${pair.kc})`,
+      await wait(new RegExp('\\[link\\] peer na: keys bound to each direction, key check ' + pair.kc + ' '), 3000) && pair.bound]);
+
+    /* routed mail in both directions, ACKs with the keys of each direction */
+    const s1 = 0x52000000, f1 = mk(T.MAIL, s1, cat(TC.routePut(7, 'na', 'eu'), utf8('Routed mail from the JS station')), true);
+    sk.write(f1);
+    const shown = await wait(new RegExp('\\[MAIL\\] seq=' + hex8(s1) + ' from na sent [0-9-]+ [0-9:]+: Routed mail from the JS station'), 8000);
+    res.push(['NET live: routed mail JS -> C delivered "from na", the C ACK verifies with the keys eu -> na', shown && await waitAcks(s1, 1) === 1]);
+    cn.stdin.write('mail @na Routed mail from the C station\n');
+    const fc = await waitFrame(f => f.text === 'Routed mail from the C station');
+    const cAcked = !!fc && await wait(new RegExp('\\[ack\\] seq=' + hex8(fc.seq) + ' mail p2 acknowledged'), 8000);
+    res.push(['NET live: routed mail C -> JS (flag 0x02, from eu to na, ttl 7), C accepts the JS ACK',
+      !!fc && fc.type === T.MAIL && fc.routed && !!fc.rt && fc.rt.origin === 'eu' && fc.rt.dest === 'na' && fc.rt.ttl === 7 && cAcked && rejected.length === 0]);
+
+    /* reflection: the frame of C sent back to C; the frame of JS checked with the receiving keys of JS */
+    const mac0 = count(/\[rx\] HMAC invalid \(other key, or other --node\/--peer names\), frame rejected/g);
+    if (fc) sk.write(fc.raw);
+    const reflC = !!fc && await wait(new RegExp('(HMAC invalid \\(other key, or other --node/--peer names\\), frame rejected[^]*){' + (mac0 + 1) + '}'), 8000);
+    res.push(['NET live: a frame reflected to the C station is rejected (HMAC invalid), JS rejects its own frame too',
+      reflC && count(/\[MAIL\][^\n]*Routed mail from the C station/g) === 0 && TC.frameVerify(pair.rx, new Uint8Array(f1), 0, f1.length) === 'mac' &&
+      TC.frameVerify(pair.tx, new Uint8Array(f1), 0, f1.length) === 'ok']);
+
+    /* replay window of the C station */
+    sk.write(f1);
+    const dup = await wait(new RegExp('\\[rx\\] duplicate seq=' + hex8(s1) + ' \\(mail\\), acknowledged again'), 8000);
+    res.push(['NET replay: a frame sent again after its ACK is a duplicate for C (acknowledged again, delivered once)',
+      dup && await waitAcks(s1, 2) === 2 && count(/\[MAIL\][^\n]*Routed mail from the JS station/g) === 1]);
+    const sOld = (s1 - 5000) >>> 0;
+    sk.write(mk(T.MAIL, sOld, utf8('Old frame, 5000 below'), false));
+    const rep = await wait(new RegExp('\\[rx\\] seq=' + hex8(sOld) + ' is older than the replay window \\(newest ' + hex8(s1) + '\\): rejected as a replay'), 8000);
+    await sleep(1200);
+    res.push(['NET replay: a frame numbered 5000 below is rejected by C as a replay: no ACK, not delivered',
+      rep && !acks.includes(sOld) && count(/\[MAIL\][^\n]*Old frame, 5000 below/g) === 0]);
+
+    /* relay: C hands a routed frame for another station to data_r2/outbox; JS reads the entry */
+    const s2 = s1 + 1, pFwd = cat(TC.routePut(7, 'na', 'xx'), utf8('For a station beyond the office'));
+    sk.write(mk(T.MAIL, s2, pFwd, true));
+    const handed = await wait(new RegExp('\\[relay\\] seq=' + hex8(s2) + ' mail from na to xx: handed to data_r2/outbox, ttl 6'), 8000);
+    await waitAcks(s2, 1);
+    const obR2 = path.join(dir, 'data_r2', 'outbox'), hofs = fs.existsSync(obR2) ? fs.readdirSync(obR2).filter(n => TC.hofNameParse(n)) : [];
+    const ent = hofs.length === 1 ? new Uint8Array(fs.readFileSync(path.join(obR2, hofs[0]))) : null, hr = ent ? TC.handoffRead(ent) : { st: 'none' };
+    const hrt = hr.st === 'ok' ? TC.routeParse(hr.plain) : null, pTtl6 = pFwd.slice();
+    pTtl6[0] = (6 << 4) | (pFwd[0] & 15);
+    res.push([`NET relay: hand-off entry written by the C relay read by JS (${hofs[0] || 'no entry'}), byte-identical to the JS entry`,
+      handed && acks.includes(s2) && !!hrt && TC.hofNameParse(hofs[0]).writer === 'eu' && hr.type === T.MAIL && hrt.origin === 'na' && hrt.dest === 'xx' && hrt.ttl === 6 &&
+      text(hr.plain.subarray(hrt.hlen)) === 'For a station beyond the office' && Buffer.compare(Buffer.from(ent), Buffer.from(TC.handoffWrite(T.MAIL, pTtl6))) === 0]);
+
+    /* relay: JS writes entries into data_eu/outbox, as the sibling process r9 of an office would */
+    const obEu = path.join(dir, 'data_eu', 'outbox'), ns = BigInt(Date.now()) * 1000000n;
+    const put = (n, type, plain) => { const name = TC.hofName(ns, 'r9', n); fs.writeFileSync(path.join(obEu, name + '.tmp'), TC.handoffWrite(type, plain)); fs.renameSync(path.join(obEu, name + '.tmp'), path.join(obEu, name + '.hof')); };
+    put(0x2a, T.MAIL, cat(TC.routePut(6, 'zz', 'eu'), utf8('Handed over by the JS core')));
+    put(0x2b, T.BULLETIN, cat(TC.routePut(6, 'zz', 'na'), utf8('Through the outbox of eu')));
+    const local = await wait(/\[MAIL\] seq=0000002a from zz via r9 received [0-9-]+ [0-9:]+: Handed over by the JS core/, 8000);
+    res.push(['NET relay: clear hand-off entry written by JS into data_eu/outbox delivered by the C station ("from zz via r9")', local]);
+    const fq = await waitFrame(f => f.text === 'Through the outbox of eu');
+    const queued = await wait(/\[relay\] bulletin from zz to na taken from the outbox \(written by r9\): queued seq=[0-9a-f]{8}, ttl 6/, 8000);
+    const fqAck = !!fq && await wait(new RegExp('\\[ack\\] seq=' + hex8(fq.seq) + ' bulletin p2 acknowledged'), 8000);
+    res.push(['NET relay: JS hand-off entry for na queued by C for its line, received by JS as a routed frame (from zz, ttl 6), entries removed',
+      queued && !!fq && fq.type === T.BULLETIN && fq.routed && !!fq.rt && fq.rt.origin === 'zz' && fq.rt.dest === 'na' && fq.rt.ttl === 6 && fqAck &&
+      fs.readdirSync(obEu).length === 0]);
+    cn.stdin.write('1\n'); await sleep(400); cn.stdin.write('0\n'); await sleep(800);
+  } finally {
+    if (sk) sk.destroy();
+    cn.kill();
+  }
+  return res;
+}
+/* TRANSAT-VAULT sections 1 and 2: sealed key files in both directions. A binary without --key-seal (TRANSAT-NET only)
+   skips them: [name, null] is shown as SKIP. */
+function vaultChecks() {
+  const help = spawnSync(bin, ['--help'], { encoding: 'utf8' }), names = ['VAULT: key file sealed by JS opened by C (--key-unseal IN OUT --pass-file P)',
+    'VAULT: key file sealed by C (--key-seal IN OUT --pass-file P) opened by JS; wrong passphrase refused'];
+  if (!/--key-seal/.test((help.stdout || '') + (help.stderr || '')))
+    return names.map(n => [n + ' - skipped: this binary has no --key-seal', null]);
+  const psk = new Uint8Array(crypto.randomBytes(32)), pass = 'correct horse battery', utf8 = s => new TextEncoder().encode(s), res = [];
+  const tb = args => execFileSync(bin, args, { cwd: workDir, encoding: 'utf8' });
+  fs.writeFileSync(workDir + '/vault.key', psk, { mode: 0o600 });
+  fs.writeFileSync(workDir + '/pass.txt', pass + '\n', { mode: 0o600 });
+  try {
+    const sealed = TC.sealKey(psk, utf8(pass), TC.KDF_ITER, new Uint8Array(crypto.randomBytes(16)), new Uint8Array(crypto.randomBytes(12)));
+    fs.writeFileSync(workDir + '/js.sealed', Buffer.from(sealed), { mode: 0o600 });
+    tb(['--key-unseal', 'js.sealed', 'c.clear', '--pass-file', 'pass.txt']);
+    res.push([names[0], sealed.length === TC.SEALED_KEY_LEN && Buffer.compare(fs.readFileSync(workDir + '/c.clear'), Buffer.from(psk)) === 0]);
+  } catch (e) { console.log('    ' + String(e.message).split('\n')[0]); res.push([names[0], false]); }
+  try {
+    tb(['--key-seal', 'vault.key', 'c.sealed', '--pass-file', 'pass.txt']);
+    const file = new Uint8Array(fs.readFileSync(workDir + '/c.sealed')), r = TC.unsealKey(file, utf8(pass));
+    res.push([names[1], file.length === TC.SEALED_KEY_LEN && r.ok && Buffer.compare(Buffer.from(r.key), Buffer.from(psk)) === 0 &&
+      TC.unsealKey(file, utf8(pass + '!')).reason === 'tag']);
+  } catch (e) { console.log('    ' + String(e.message).split('\n')[0]); res.push([names[1], false]); }
+  return res;
+}
+/* TRANSAT-WEB sections 1 to 4: web-get (type 10) and web-page (type 11). A binary whose --help does not mention --web
+   skips every check; a binary whose telegram tools do not know the two type names skips the telegram checks only. */
+async function webChecks() {
+  const help = spawnSync(bin, ['--help'], { encoding: 'utf8' });
+  const tgNames = ['WEB --tg-encode web-get / web-page: JS wire text identical to C (plain, routed, single-part page)',
+    'WEB --tg-decode: identical result lines both ways (sha256= of the body; from= to= ttl= when routed)'];
+  const liveNames = ['WEB live: page published by the C station (data_eu/www/index.gmi) fetched by the JS station, byte-identical',
+    'WEB live: unknown page answered with status 1; routed request answered with a routed page (from eu to na)',
+    'WEB live: pages pushed by JS stored by the C station in data_eu/web/na/ and, routed from zz, in data_eu/web/zz/, byte-identical'];
+  if (!/--web(?![a-z-])/.test((help.stdout || '') + (help.stderr || '')))
+    return [...tgNames, ...liveNames].map(n => [n + ' - skipped: this binary has no --web', null]);
+  const res = [], utf8 = s => new TextEncoder().encode(s), T = TC.T, hex = b => TC.toHex(b), sha = b => hex(TC.sha256(b));
+  const dir = path.join(workDir, 'web'), k0 = Uint8Array.from({ length: 32 }, (_, i) => i), salt = Uint8Array.from([1, 2, 3, 4]);
+  const cat = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a, 0); o.set(b, a.length); return o; };
+  fs.mkdirSync(dir);
+  fs.copyFileSync(workDir + '/secret.key', dir + '/secret.key');
+  fs.writeFileSync(dir + '/k0.key', k0);
+  const tb = (args, input) => execFileSync(bin, args, { cwd: dir, input: input || '', encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+  const lines = s => s.trim().split('\n'), line = r => TC.morseResultLine(r);
+  const eu = TC.keysPair(k0, 'eu', 'na'), na = TC.keysPair(k0, 'na', 'eu');
+  const EU = ['--node', 'eu', '--peer', 'na', '--key-file', 'k0.key'], NA = ['--node', 'na', '--peer', 'eu', '--key-file', 'k0.key'];
+  const wire = (keys, type, seq, plain, isRouted) => TC.mframeWire(TC.mframeEncode(keys, type, seq, salt, plain, isRouted));
+
+  /* telegram tools: TYPE names web-get (text = page name) and web-page (text = "NAME TEXT...", one part, status 0) */
+  const hiPart = TC.webPageEncode('index', utf8('# Hi'))[0], rGet = cat(TC.routePut(7, 'eu', 'na'), utf8('index'));
+  let cGet = null, cRGet = null, cPage = null;
+  try {
+    cGet = tb([...EU, '--tg-encode', 'web-get', '30', '01020304', 'index']);
+    cRGet = tb([...EU, '--tg-encode', 'web-get', '31', '01020304', '@na index']);
+    cPage = tb([...EU, '--tg-encode', 'web-page', '32', '01020304', 'index # Hi']);
+  } catch (e) { console.log('    --tg-encode web-get / web-page: ' + String(e.stderr || e.message).trim().split('\n')[0]); }
+  if (cGet === null || cRGet === null || cPage === null)
+    res.push(...tgNames.map(n => [n + ' - skipped: --tg-encode of this binary does not accept web-get / web-page', null]));
+  else {
+    const jGet = wire(eu.tx, T.WEB_GET, 0x30, utf8('index')), jRGet = wire(eu.tx, T.WEB_GET, 0x31, rGet, true), jPage = wire(eu.tx, T.WEB_PAGE, 0x32, hiPart);
+    res.push([tgNames[0], cGet === jGet && cRGet === jRGet && cPage === jPage]);
+    const big = utf8(Array.from({ length: 12 }, (_, i) => `* line ${i + 1} of a page that compresses well\n`).join(''));
+    const jt = [jGet, jRGet, jPage, wire(eu.tx, T.WEB_PAGE, 0x33, TC.webPageEncode('notice', big)[0]), wire(eu.tx, T.WEB_PAGE, 0x34, TC.webPageStatus('nothere', 1)),
+      wire(eu.tx, T.WEB_PAGE, 0x35, cat(TC.routePut(5, 'eu', '*'), hiPart), true)].join('');
+    const cL = lines(tb([...NA, '--tg-decode'], jt)), jL = TC.morseDecodeText(na.rx, jt).map(line);
+    const cBack = TC.morseDecodeText(na.rx, cGet + cRGet + cPage).map(line), cSelf = lines(tb([...NA, '--tg-decode'], cGet + cRGet + cPage));
+    res.push([tgNames[1], JSON.stringify(cL) === JSON.stringify(jL) && cL.length === 6 && JSON.stringify(cBack) === JSON.stringify(cSelf) && cBack.length === 3 &&
+      cL[0] === `MSG type=web-get prio=2 seq=00000030 z=0 len=5 fixed=0 erased=0 sha256=${sha(utf8('index'))}` &&
+      cL[1] === `MSG type=web-get prio=2 seq=00000031 z=0 len=5 fixed=0 erased=0 from=eu to=na ttl=7 sha256=${sha(utf8('index'))}` &&
+      cL[2] === `MSG type=web-page prio=3 seq=00000032 z=0 len=${hiPart.length} fixed=0 erased=0 sha256=${sha(hiPart)}` &&
+      /^MSG type=web-page prio=3 seq=00000033 z=1 len=\d+ fixed=0 erased=0 sha256=[0-9a-f]{64}$/.test(cL[3]) &&
+      cL[4] === `MSG type=web-page prio=3 seq=00000034 z=0 len=13 fixed=0 erased=0 sha256=${sha(TC.webPageStatus('nothere', 1))}` &&
+      cL[5] === `MSG type=web-page prio=3 seq=00000035 z=0 len=${hiPart.length} fixed=0 erased=0 from=eu to=* ttl=5 sha256=${sha(hiPart)}` &&
+      JSON.stringify(cBack) === JSON.stringify(cL.slice(0, 3))]);
+  }
+
+  /* live session: C station eu with a published page of three parts; the JS peer is na */
+  const published = utf8('# Station EU\n' + Array.from({ length: 30 }, (_, i) => `* item ${i + 1}: store-and-forward over a slow line\n`).join('') + '=> news News\n=> @na/index Station NA\n');
+  fs.mkdirSync(path.join(dir, 'data_eu', 'www'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'data_eu', 'www', 'index.gmi'), published);
+  const wport = port + 3, out = [], psk = new Uint8Array(fs.readFileSync(dir + '/secret.key')), pair = TC.keysPair(psk, 'na', 'eu');
+  const cw = child(['--node', 'eu', '--peer', 'na', '--server', String(wport), '--baud', '115200', '--key-file', 'secret.key'], dir);
+  cw.stdout.on('data', d => { const s = d.toString(); out.push(s); process.stdout.write(s.replace(/^/gm, '    C| ')); });
+  cw.stderr.on('data', d => process.stdout.write('    C! ' + d));
+  const wait = async (re, ms) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (re.test(out.join(''))) return true; await sleep(100); } return false; };
+  const until = async (f, ms) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (f()) return true; await sleep(100); } return f(); };
+  const acks = [], parts = [], seen = new Map(), rejected = [], asm = new TC.WebAssembler(), pages = [];
+  const mk = (type, seq, plain, isRouted) => Buffer.from(TC.frameEncodeFlags(pair.tx, type, TC.typePrio(type), isRouted ? TC.FLAG_ROUTED : 0, seq, now(), crypto.randomBytes(12), plain));
+  let sk = null, buf = Buffer.alloc(0), wseq = 0x61000000;
+  const sendAcked = async (type, plain, isRouted) => { const s = wseq++; sk.write(mk(type, s, plain, isRouted)); await until(() => acks.includes(s), 5000); return acks.includes(s); };
+  try {
+    if (!await wait(/listening on/, 15000)) throw new Error('the C station of the TRANSAT-WEB session does not start');
+    sk = net.connect(wport, '127.0.0.1');
+    sk.on('data', d => {
+      buf = Buffer.concat([buf, d]);
+      let pos = 0;
+      while (buf.length - pos >= 2) {
+        if (buf[pos] !== 0xAA || buf[pos + 1] !== 0x55) { pos++; continue; }
+        if (buf.length - pos < TC.HDR_LEN) break;
+        const b = new Uint8Array(buf.buffer, buf.byteOffset, buf.length), h = TC.headerParse(b, pos);
+        if (!h) { pos++; continue; }
+        const total = TC.FRAME_OVERHEAD + h.clen;
+        if (buf.length - pos < total) break;
+        const v = TC.frameVerify(pair.rx, b, pos, total);
+        if (v !== 'ok') { rejected.push(v); pos += v === 'crc' ? 1 : total; continue; }
+        if (h.type === T.ACK) acks.push(h.seq);
+        else {
+          const first = !seen.has(h.seq);
+          seen.set(h.seq, (seen.get(h.seq) || 0) + 1);
+          if (first && h.type === T.WEB_PAGE) {
+            const p = TC.frameOpen(pair.rx, b, pos, h), isRouted = !!(h.flags & TC.FLAG_ROUTED), rt = isRouted ? TC.routeParse(p) : null;
+            const part = isRouted && !rt ? null : TC.webPageParse(rt ? p.subarray(rt.hlen) : p);
+            parts.push({ seq: h.seq, prio: h.prio, routed: isRouted, rt, part });
+            if (part) { const r = asm.push(TC.webStation(rt, 'eu'), part); if (r.st !== 'more') pages.push(Object.assign(r, { rt })); }
+          }
+          sk.write(Buffer.from(TC.frameEncode(pair.tx, T.ACK, 0, h.seq, now(), crypto.randomBytes(12), new Uint8Array(0))));
+        }
+        pos += total;
+      }
+      buf = buf.subarray(pos);
+    });
+    await new Promise((ok, ko) => { sk.on('connect', ok); sk.on('error', ko); });
+    await wait(/peer connected/, 5000);
+
+    /* page get: the request is not routed, the station at the other end of the line answers */
+    const asked = await sendAcked(T.WEB_GET, utf8('index'), false);
+    await until(() => pages.length >= 1, 10000);
+    await sleep(2500);                                   /* an ACK that C did not accept would bring a retransmission */
+    const pg = pages[0], np = Math.ceil(published.length / TC.WEB_PART);
+    res.push([`${liveNames[0]} (${published.length} B, ${np} parts)`, asked && !!pg && pg.st === 'page' && pg.key === 'eu/index' && pg.parts === np && np === 3 && !pg.rt &&
+      Buffer.compare(Buffer.from(pg.page), Buffer.from(published)) === 0 && parts.length === np && parts.every(p => p.part && !p.routed && p.prio === 3 && p.part.parts === np) &&
+      parts.map(p => p.part.part).sort().join() === '0,1,2' && [...seen.values()].every(n => n === 1) && rejected.length === 0]);
+
+    const n0 = pages.length;
+    const asked1 = await sendAcked(T.WEB_GET, utf8('nothere'), false);
+    await until(() => pages.length > n0, 8000);
+    const none = pages[n0];
+    const asked2 = await sendAcked(T.WEB_GET, cat(TC.routePut(7, 'na', 'eu'), utf8('index')), true);
+    await until(() => pages.length > n0 + 1, 10000);
+    const rp = pages[n0 + 1];
+    res.push([liveNames[1], asked1 && !!none && none.st === 'status' && none.status === 1 && none.key === 'eu/nothere' && asked2 && !!rp && rp.st === 'page' && !!rp.rt &&
+      rp.rt.origin === 'eu' && rp.rt.dest === 'na' && rp.key === 'eu/index' && Buffer.compare(Buffer.from(rp.page), Buffer.from(published)) === 0 && rejected.length === 0]);
+
+    /* page send: three parts not routed (filed under the --peer name), then one routed part from another station */
+    const notice = utf8('# Notice from NA\n' + Array.from({ length: 28 }, (_, i) => `* ${i + 1}. water, fuel and batteries are counted every evening\n`).join(''));
+    const far = utf8('# Far station\nRelayed by an office.\n=> @eu/index Station EU\n');
+    let pushed = true;
+    for (const p of TC.webPageEncode('notice', notice)) pushed = await sendAcked(T.WEB_PAGE, p, false) && pushed;
+    pushed = await sendAcked(T.WEB_PAGE, cat(TC.routePut(6, 'zz', 'eu'), TC.webPageEncode('far-page_1', far)[0]), true) && pushed;
+    const fNotice = path.join(dir, 'data_eu', 'web', 'na', 'notice.gmi'), fFar = path.join(dir, 'data_eu', 'web', 'zz', 'far-page_1.gmi');
+    await until(() => fs.existsSync(fNotice) && fs.existsSync(fFar), 8000);
+    res.push([`${liveNames[2]} (${notice.length} B in ${TC.webPageEncode('notice', notice).length} parts, ${far.length} B)`, pushed &&
+      fs.existsSync(fNotice) && Buffer.compare(fs.readFileSync(fNotice), Buffer.from(notice)) === 0 &&
+      fs.existsSync(fFar) && Buffer.compare(fs.readFileSync(fFar), Buffer.from(far)) === 0]);
+    cw.stdin.write('0\n'); await sleep(800);
+  } finally {
+    if (sk) sk.destroy();
+    cw.kill();
   }
   return res;
 }
@@ -264,10 +612,14 @@ async function morseChecks() {
     ['VISION mode 2: V_STOP from C closes the stream', vev.stops >= 1 && !vis.rx.active]
   ];
   results.push(...await morseChecks());
+  results.push(...await netChecks());
+  results.push(...vaultChecks());
+  results.push(...await webChecks());
   console.log('');
-  for (const [name, ok] of results) console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}`);
-  const failed = results.filter(r => !r[1]).length;
-  console.log(failed ? `interop: ${failed} FAILURE(S) - files kept in ${workDir}` : 'interop: ALL PASSED');
-  if (!failed) fs.rmSync(workDir, { recursive: true, force: true });
+  for (const [name, ok] of results) console.log(`  ${ok === null ? 'SKIP' : ok ? 'PASS' : 'FAIL'}  ${name}`);
+  const failed = results.filter(r => r[1] === false).length, skipped = results.filter(r => r[1] === null).length;
+  if (skipped) console.log(`interop: ${skipped} check(s) skipped (see SKIP above)`);
+  console.log(failed ? `interop: ${failed} FAILURE(S)` + (process.env.TRANSAT_KEEP ? ` - files kept in ${workDir}` : ' (TRANSAT_KEEP=1 keeps the work directory)') : 'interop: ALL PASSED');
+  cleanup();
   process.exit(failed ? 1 : 0);
-})().catch(e => { console.error('FAILURE', e); if (vtimer) clearInterval(vtimer); c.kill(); process.exit(1); });
+})().catch(e => { console.error('FAILURE', e); if (vtimer) clearInterval(vtimer); cleanup(); process.exit(1); });

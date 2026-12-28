@@ -16,13 +16,21 @@ before it can be trusted?
 - Throughput computed with the PARIS timing standard.
 - Each change validated with the test suites (see *Validation*).
 
-**Result.** 23 findings. 18 are fixed in **V1.2** by the new **TRANSAT-MORSE**
-line encoding ([specification](TRANSAT-MORSE.md)) and by robustness fixes. 1
-is mitigated by documentation. 4 stay open on the roadmap.
+**Result.** 26 findings, none left open.
+- **V1.2** fixed 18 of them with the **TRANSAT-MORSE** line encoding
+  ([specification](TRANSAT-MORSE.md)) and robustness fixes.
+- **V1.3** fixed 6 more: direction-bound keys, replay protection and relay
+  offices ([TRANSAT-NET](TRANSAT-NET.md)), sealed keys and encrypted storage
+  ([TRANSAT-VAULT](TRANSAT-VAULT.md)), light pages
+  ([TRANSAT-WEB](TRANSAT-WEB.md)) and station scripts
+  ([TRANSAT-SCRIPT](TRANSAT-SCRIPT.md)).
+- 2 are mitigated: images over Morse (9) and the hand-written cryptography
+  (16), which is now cross-checked against OpenSSL but still has no external
+  audit.
 
 ## Summary
 
-| # | Area | Severity | Finding | V1.2 |
+| # | Area | Severity | Finding | Status |
 | --- | --- | --- | --- | --- |
 | 1 | Line | Critical | Only binary 8N1 bytes; nothing can drive a Morse circuit | Fixed |
 | 2 | Protocol | Critical | 66 B of overhead per frame and per ACK: about 75 s each at 20 WPM | Fixed |
@@ -38,15 +46,18 @@ is mitigated by documentation. 4 stay open on the roadmap.
 | 12 | Security | Medium | Logs keep raw control characters (terminal injection) | Fixed |
 | 13 | Storage | Medium | Unbounded spool; a full disk leaves partial file queues | Fixed |
 | 14 | Security | Medium | Compact frames need shorter tags and nonces (trade-off) | Fixed (documented) |
-| 15 | Security | Medium | ACKs are not bound to a direction or identity | Open |
-| 16 | Security | Info | Hand-written cryptography, no external audit | Open |
+| 15 | Security | Medium | ACKs are not bound to a direction or identity | Fixed in V1.3 |
+| 16 | Security | Info | Hand-written cryptography, no external audit | Mitigated in V1.3 |
 | 17 | Offline | High | The web demonstrator needs the network to load | Fixed |
 | 18 | Offline | Medium | No offline kit or field procedure | Fixed |
 | 19 | Operations | Medium | No precedence vocabulary operators know (FLASH, IMMEDIATE...) | Fixed |
 | 20 | Hardware | Medium | No safe way to key or sense a DC telegraph loop | Fixed |
-| 21 | Routing | Medium | No multi-hop relay between telegraph offices | Open (manual relay works) |
-| 22 | Privacy | Low | Data and logs stored in clear | Open |
+| 21 | Routing | Medium | No multi-hop relay between telegraph offices | Fixed in V1.3 |
+| 22 | Privacy | Low | Data and logs stored in clear | Fixed in V1.3 |
 | 23 | Timing | High | Keyed elements collapse on hosts whose sleeps overshoot | Fixed |
+| 24 | Security | High | Recorded frames can be replayed after a restart or 4096 frames later | Fixed in V1.3 |
+| 25 | Operations | Medium | No standing information a station can consult on demand | Fixed in V1.3 |
+| 26 | Operations | Medium | An unattended station cannot answer, beacon or keep a board | Fixed in V1.3 |
 
 ## Details
 
@@ -198,18 +209,44 @@ is mitigated by documentation. 4 stay open on the roadmap.
     the same 32-bit salt.
   - Keys are separate from V1.1 and VISION (domain-separated derivation).
 
-### 15. ACK direction — Medium — open
+### 15. ACK direction — Medium — fixed in V1.3
 
-- **Finding.** An ACK names only a seq. A reflected ACK could acknowledge a
-  frame of ours whose seq matches one we acknowledged. Both stations start
-  from random 30-bit seqs, so this is unlikely but not excluded.
-- **Plan.** Station identities and per-direction keys in V2.
+- **Finding.** Both directions of a link used the same keys, and an ACK
+  names only a seq.
+  - A frame could be reflected to its sender, who accepted it as coming
+    from the other station.
+  - A reflected ACK could acknowledge a frame of ours whose seq matched one
+    we had acknowledged.
+- **Fix.** `--peer ID` names the station at the other end. Every key is
+  then derived for one direction, from the pre-shared key and the two
+  station names ([TRANSAT-NET](TRANSAT-NET.md) section 2).
+  - A reflected frame or ACK fails its HMAC.
+  - The 5-letter key check code covers the two names, so a mistyped name
+    shows up before any traffic.
+  - Without `--peer` a station stays compatible with V1.2 and says so when
+    it starts.
 
-### 16. Cryptography — Info — open
+### 16. Cryptography — Info — mitigated in V1.3
 
-ChaCha20 and HMAC-SHA256 are written by hand. They pass the RFC 8439,
-FIPS 180-4 and RFC 4231 vectors, but there has been no external audit. They
-are suitable for a prototype, not for classified traffic.
+- **Finding.** ChaCha20, SHA-256 and HMAC-SHA256 are written by hand. They
+  pass the RFC 8439, FIPS 180-4 and RFC 4231 vectors, but there has been no
+  external audit.
+- **Mitigation.**
+  - **Differential test.** `tests/crypto_diff.js` feeds about 2200
+    pseudo-random inputs to the C code, to the JavaScript core and to
+    OpenSSL (through Node.js), and requires identical results for SHA-256,
+    HMAC-SHA256, ChaCha20, PBKDF2 and both CRCs. The inputs cover every
+    length around the block boundaries, keys longer than a block, and block
+    counters near 2^32. CI runs it on Linux x86-64, Linux ARM64 and macOS.
+  - **Review of how the primitives are used.** It confirmed
+    encrypt-then-MAC, a MAC over the whole header, verification before
+    decryption and decompression, constant-time tag comparison, and
+    separate keys per purpose. It found the replay weakness of finding 24
+    and the reflection of finding 15, both fixed.
+  - **Hardening.** The SHA-256 message schedule, the ChaCha20 initial
+    state and the inner HMAC digest are now wiped after use.
+- **Still true.** Nobody outside the project has audited this code. It is
+  suitable for a prototype, not for classified traffic.
 
 ### 17. Web page needs the network — High — fixed
 
@@ -245,16 +282,52 @@ Telegrams and the status panel use these letters.
 The serial port's RTS or DTR output keys the line, and CTS, DSR or DCD
 senses it. See *Hardware* below.
 
-### 21. Multi-hop relay — Medium — open
+V1.2 had only run this path as a simulation over TCP. V1.3 adds two things:
+- **A test of the real code path.** The end-to-end suite now runs two
+  stations on a pair of pseudo-terminals, as a binary 8N1 link and as a
+  Morse text line. On Linux it also runs the keyed line itself, with the
+  modem-line `ioctl` calls answered by a small emulation of a null-modem
+  cable: RTS to CTS, DTR to DSR and DCD, and the key released at exit.
+- **A field check.** `--line-test` keys a port and reads the sensed line
+  back. With a loopback plug or a closed loop it tells the operator
+  whether the adapter works, how late the edges are, and which speed is
+  safe.
 
-- **Workaround.** Relay offices retransmit telegrams verbatim, by hand or
-  with a second TransatBBS station. The groups are opaque to them.
-- **Plan.** Automatic store-and-forward routing, with TTL and station
-  identities, remains on the roadmap (V2).
+A real DC loop still has to be tried with its optocoupler: no test bench
+replaces that.
 
-### 22. Data at rest — Low — open
+### 21. Multi-hop relay — Medium — fixed in V1.3
 
-Spool, logs and received files are stored in clear on the station disk.
+- **Finding.** Two stations only. Beyond one line, operators had to relay
+  telegrams by hand.
+- **Fix.** Relay offices ([TRANSAT-NET](TRANSAT-NET.md) sections 3 and 4).
+  - A message may carry its origin, its destination and a hop limit:
+    `mail @na Hello`, `alert @* Storm warning`.
+  - An office runs one process per line and hands messages from one to the
+    other through a directory (`--forward`).
+  - Each hop acknowledges only once the message is durable in the next
+    spool or outbox (custody transfer), so an office can hold traffic
+    while the next line is down.
+- **Limits.**
+  - Each line has its own key, and an office decrypts and re-encrypts: it
+    sees the plaintext. Where that is not acceptable, relay the telegram
+    groups verbatim by hand, which needs no key at the office.
+  - Routing tables are static and the topology should be loop-free; the
+    hop limit bounds a mistake.
+
+### 22. Data at rest — Low — fixed in V1.3
+
+- **Finding.** Logs and received files were stored in clear, next to a key
+  file in clear. A seized or lost station gave away its traffic and its
+  key.
+- **Fix.** [TRANSAT-VAULT](TRANSAT-VAULT.md).
+  - The key file is sealed by a passphrase (PBKDF2-HMAC-SHA256, 200000
+    iterations). `--gen-key F --seal` never writes the key in clear.
+  - A station started with a sealed key keeps its logs, received files,
+    images and relay hand-offs encrypted and authenticated.
+  - `read` and `export` show them to the operator.
+- **Limits.** This protects a station that is switched off. A running
+  station holds its keys in memory, and a weak passphrase stays weak.
 
 ### 23. Keying precision on coarse timers — High — fixed
 
@@ -278,23 +351,80 @@ Spool, logs and received files are stored in clear on the station disk.
   price is CPU time spent yielding during the last margin before each edge:
   about 1 ms on Linux, the whole element on hosts that oversleep badly.
 
+### 24. Replay of recorded frames — High — fixed in V1.3
+
+- **Finding.** Found by the review of finding 16. The receiver remembered
+  the last 4096 sequence numbers in memory only. Anyone who had recorded a
+  frame on the line could send it again after the receiver restarted, or
+  once 4096 other frames had passed: an old alert would be shown again as
+  new.
+- **Fix.** A persistent replay window ([TRANSAT-NET](TRANSAT-NET.md)
+  section 5).
+  - The station records each accepted sequence number durably before it
+    acknowledges.
+  - A frame older than the window is rejected and not acknowledged.
+  - The sender never numbers more than 4000 frames ahead of its oldest
+    unacknowledged frame, so honest traffic cannot fall out of the window.
+  - `resync` forgets the window when the other station was reinstalled.
+
+### 25. Standing information — Medium — fixed in V1.3
+
+- **Finding.** Everything was a message pushed at a moment in time. A
+  station had no way to keep a notice, a schedule or a stock list that
+  others could consult when they needed it.
+- **Fix.** Light pages ([TRANSAT-WEB](TRANSAT-WEB.md)).
+  - A page is at most 4096 bytes of text in a ten-line markup, sent in
+    512-byte parts that are acknowledged one by one.
+  - `page get @na` asks for a page, through relay offices if needed;
+    `page send @* notice` pushes one to every station.
+  - `--web PORT` shows messages and pages in a browser on the same
+    machine, through one small HTML page without JavaScript.
+
+### 26. Unattended stations — Medium — fixed in V1.3
+
+- **Finding.** A station did nothing without its operator: no automatic
+  answer, no beacon, no board.
+- **Fix.** Station scripts in Lua ([TRANSAT-SCRIPT](TRANSAT-SCRIPT.md)).
+  - The interpreter is built into the program, so nothing else has to be
+    installed.
+  - A script reacts to messages, files, pages and the clock, and can send
+    messages and publish pages.
+  - It cannot start a program or reach a file outside its own directory,
+    and each call is bounded in instructions and memory.
+
 ## Field checklist (*informative*)
 
 1. **Before.**
-   - Generate one key per pair of stations with `--gen-key`.
-   - Print it with `--key-print` and seal it in an envelope.
-   - Write down its key check code (KC).
-   - Keep binaries, the C file and the saved web page on two media.
+   - Generate one key per line with `--gen-key F --seal` and choose a
+     passphrase. The station then encrypts what it stores.
+   - Agree the station names: both ends of a line start with `--node` and
+     `--peer` naming each other.
+   - Print each key with `--key-print` and seal it in an envelope.
+   - Write down its key check code (KC). It covers the key and both names.
+   - Keep binaries, the C file, the Lua scripts and the saved web page on
+     two media.
+   - Check each serial adapter with `--line-test` and a loopback plug.
 2. **On the line.**
    - Agree a speed: 12–20 WPM for hand keying, higher for machine-to-machine.
    - Compare the KC before traffic.
    - Use `telegram` to print traffic and `copy` to enter what was received.
    - Send back the ACK telegram printed by the receiver.
-3. **Relay.** An intermediate office copies and resends the groups as they
-   are. A `?` for an unreadable letter is fine: Reed-Solomon repairs up to 6
-   per block.
+3. **Relay.**
+   - An office with a station on each line forwards routed messages by
+     itself (`--forward`). It holds them while the next line is down.
+   - An office without a key copies and resends the groups as they are. A
+     `?` for an unreadable letter is fine: Reed-Solomon repairs up to 6 per
+     block.
 4. **Precedence.** Use `alert` for FLASH traffic; it overtakes everything
    else.
+5. **Standing information.** Publish what others will look for (schedule,
+   stocks, frequencies) as a light page of a few hundred bytes, and let
+   them fetch it when the line is quiet.
+6. **Leaving the station.** Take the passphrase file with you if you use
+   one. A script can answer mail and send a beacon meanwhile.
+7. **After a reinstall.** If the other station lost its data directory,
+   its frames are rejected as replays: type `resync`, then compare the KC
+   again.
 
 ## Hardware (*informative*)
 
@@ -310,41 +440,82 @@ connect a loop to a serial port directly.**
   your wiring reads inverted.
 - **Closed-circuit lines.** Some circuits carry current when idle. The
   decoder treats a mark longer than 8 dits as an idle line.
+- **Checking an adapter.** Join RTS to CTS (or DTR to DSR) with a loopback
+  plug, or close the loop, and run:
+
+  ```sh
+  ./transat_bbs --line-test --serial /dev/ttyUSB0 --keying rts --sense cts --expect-loop
+  ```
+
+  It reports whether the modem lines work, whether the sensed line follows
+  the key, how late the edges are, and the highest speed that keeps a
+  fourfold margin.
 
 ## Validation
 
-Measured on the V1.2 code. Every item passed.
+Measured on the V1.3 code. Every item passed.
 
-- **Self-tests.** `--selftest` passes on every build: 22 new TRANSAT-MORSE checks. They cover:
-  - the MORSE-32 table;
-  - the RS generator and parity vectors;
-  - correction of errors, erasures and both mixed, in full and shortened blocks, plus a failure when 7
-    erasures exceed the capacity;
-  - the M-frame and M-ACK vectors;
-  - the key check code;
-  - parser resynchronisation;
-  - a noisy line at 0.5 % letter noise: 195 of 200 frames decoded, none wrong;
-  - the paper key with 2 wrong letters;
-  - the OOK decoder with ±20 % timing jitter.
-- **End-to-end** (`tests/loopback.sh`, all sections pass):
-  - section 7: a 120-WPM Morse text line with letter noise. Mails, an alert and chat go both ways, Reed-Solomon
-    corrections are counted, VISION is refused, and both spools end empty;
-  - section 8: two `--paper` stations. The telegrams carry 2 miscopied letters; the ACK telegrams come back
-    and the spool ends empty. The section also round-trips `--tg-encode`/`--tg-decode`, rejects a wrong key,
-    round-trips the paper key with a miscopied letter, and refuses to overwrite a key;
-  - section 9: a keyed (OOK) line over TCP at 25 WPM, with a mail and its ACK each way. It also passes on
-    the macOS runner, whose sleeps overshoot by up to 85 ms (finding 23).
-- **Fuzzing.** `tests/fuzz.c` adds the Morse text path, `copy`, the OOK decoder, the RS and paper-key
-  decoders and the LZ77 inflater. It ran 30,000 iterations clean under UBSan locally; CI runs it under ASan
-  and UBSan.
-- **Interoperability.** `tests/interop.js` passes all 25 checks, 9 of them for TRANSAT-MORSE:
-  - telegrams byte-identical between the JavaScript core and C (mail, compressed alert, chat, bulletin, ACK);
-  - cross-decoding with errors and erasures, plus the rejections;
-  - paper keys in both directions;
-  - a live Morse line with a mail and its ACK in each direction.
-- **Web page.** 54 of 54 self-tests pass. A headless browser run shows no console errors and no page
-  overflow at 700 px or 390 px.
-- **Builds.** No warnings with `-Wall -Wextra -Wshadow -Wformat=2 -Werror`:
-  - gcc at -O0, -O2, -O3 and -Os;
-  - clang for Linux x86-64 (musl and glibc), Linux ARM64, Linux ARMv7, and macOS ARM64 and x86-64.
-- **CI.** Runs on Linux x86-64 and ARM64, macOS and Windows (Cygwin), plus the sanitizer job.
+- **Self-tests.** `--selftest` prints 160 lines and ends with
+  `SUCCESS: 0 failure(s)`, with and without the script engine. Besides the
+  RFC 8439, FIPS 180-4, RFC 4231 and RFC 7914 vectors, the blocks cover:
+  - TRANSAT-MORSE: the MORSE-32 table, Reed-Solomon correction of errors
+    and erasures, M-frame vectors, the parser, a noisy line, the paper key,
+    the keyed-line decoder with ±20 % jitter;
+  - TRANSAT-NET: direction-bound key vectors, reflection rejected for every
+    frame kind, the routing header, the forwarding table, hand-off entries,
+    the replay window across the 32-bit wrap and its journal;
+  - TRANSAT-VAULT: PBKDF2, the sealed key file, `vault.id`, log records,
+    sealed files written at any offset, sealed hand-offs, every kind of
+    damage rejected;
+  - TRANSAT-WEB: the part codec and each malformed case, pages of 1, 512,
+    513 and 4096 bytes, the assembler, the markup, HTML escaping, HTTP
+    request parsing;
+  - TRANSAT-SCRIPT: every event and function, the sandbox, the instruction
+    and memory limits, the three example scripts.
+- **End-to-end** (`tests/loopback.sh`, 16 sections, about 395 checks with
+  the script engine):
+  - sections 0–9: messages, files, noise, spool reload, garbage, VISION,
+    Morse text line with noise, paper telegrams and keys, keyed line over
+    TCP;
+  - section 10: peer binding, a relay office of two processes with two
+    keys (mail, broadcast, file, no route, hop limit, custody while a
+    process is down), the replay window across a restart, `resync`, the
+    sender-side limit;
+  - section 11: a serial port on a pair of pseudo-terminals, as a binary
+    8N1 link and as a Morse text line; on Linux also the keyed line with
+    emulated modem lines (RTS/CTS, DTR/DSR, DTR/DCD, key released at exit)
+    and `--line-test`;
+  - section 12: sealed keys, two vault stations with nothing in clear on
+    the disk, `read` and `export`, a wrong passphrase, a cut record file, a
+    relay office with sealed hand-offs;
+  - section 13: light pages published, fetched, shown and pushed; a
+    4096-byte page in 8 parts on a noisy line, byte-identical; a routed
+    request through the relay office; a Morse line; a vault station;
+  - section 14: the web gateway: the station page (2336 bytes with one
+    message and one page, no script element), its security headers, a
+    foreign `Host` refused, the session token, a message sent from the
+    form, received text HTML-escaped, a page rendered, cut and oversized
+    requests;
+  - section 15: the three example scripts, a syntax error, an endless loop
+    stopped by the instruction limit, an error with its line number,
+    `script reload`, `on_command`.
+- **Fuzzing.** `tests/fuzz.c` feeds valid then mutated frames of every
+  type, routing headers, hand-off entries, vault files, page parts, HTTP
+  requests and page markup. It ran 30,000 iterations clean under UBSan
+  locally; CI runs it under ASan and UBSan.
+- **Cryptography against OpenSSL.** `tests/crypto_diff.js`: 2175 inputs,
+  0 differences in C and 0 in JavaScript.
+- **Interoperability.** `tests/interop.js` passes all its checks with no
+  skip: frames, VISION, telegrams, paper and sealed keys, peer-bound and
+  routed traffic, hand-off entries, replays, and light pages exchanged
+  live between the JavaScript core and the C program.
+- **Web page.** 96 of 96 self-tests pass. A headless browser run plays the
+  guided demo of every tab and the full tour to the end, with no console
+  error and no page overflow at 700 px or 390 px.
+- **Builds.** No warnings with `-Wall -Wextra -Wshadow -Wformat=2 -Werror`,
+  with and without the script engine: gcc at -O0, -O2, -O3 and -Os, and
+  clang for Linux (glibc and musl), Linux ARM64 and macOS.
+- **CI.** Runs on Linux x86-64 and ARM64, macOS and Windows (Cygwin), plus
+  the sanitizer job.
+- **Not covered.** A real telegraph loop with its optocoupler, and an
+  external review of the cryptography.

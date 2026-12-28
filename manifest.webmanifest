@@ -1,7 +1,7 @@
 {
   "name": "TransatBBS — BBS for slow, noisy and Morse links",
   "short_name": "TransatBBS",
-  "description": "Peer-to-peer BBS demonstrator: simulator, TRANSAT-VISION images and TRANSAT-MORSE telegrams (encoder, decoder, paper keys). Works offline.",
+  "description": "Peer-to-peer BBS demonstrator: simulator with a relay office, TRANSAT-VISION images and TRANSAT-MORSE telegrams (encoder, decoder, paper and sealed keys). Works offline.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

@@ -30,10 +30,14 @@ The **key check code** is 5 letters long. Encode the first 4 bytes of
 7 letters, and keep the first 5. Two stations compare these 5 letters by voice
 or Morse to confirm they hold the same key without revealing it.
 
+With `--peer` (V1.3), each direction has its own `menc` and `mmac`, and the
+key check code also covers the two station names: see
+[TRANSAT-NET](TRANSAT-NET.md) section 2.
+
 ## 2. M-frame (bytes)
 
 ```text
-byte 0     type << 4 | prio << 2 | Z << 1 | 0
+byte 0     type << 4 | prio << 2 | Z << 1 | R
 bytes 1-4  seq, big-endian (the V1.1 seq of the spooled frame)
 ACK  (type 9):  + tag4                          total 9 bytes
 DATA (type 1-8): + salt(4) + ciphertext(clen) + tag8   total 17 + clen bytes
@@ -49,7 +53,9 @@ DATA (type 1-8): + salt(4) + ciphertext(clen) + tag8   total 17 + clen bytes
 - `Z` = 1 when the body is LZ77-compressed. The rule is exactly V1.1's:
   compression is tried when the plaintext is at least 8 bytes and kept only
   if the result is shorter. For ACKs, `prio` = 0 and `Z` = 0.
-- Bit 0 is reserved and must be 0.
+- `R` = 1 when the plaintext starts with a routing header
+  ([TRANSAT-NET](TRANSAT-NET.md) section 3, V1.3). It is always 0 in an ACK.
+  TRANSAT-MORSE 1 as shipped in V1.2 reserved this bit and rejects `R` = 1.
 - `salt` is 4 bytes. When a spooled V1.1 frame is converted, it is the first
   4 bytes of that frame's random 12-byte nonce, so every retransmission of a
   frame is identical.
@@ -67,10 +73,9 @@ DATA (type 1-8): + salt(4) + ciphertext(clen) + tag8   total 17 + clen bytes
     output bytes.
 
 A receiver rejects a frame when any of these holds:
-- the reserved bit is set;
 - the type is outside 1..9;
 - prio does not match the type;
-- an ACK is not 9 bytes long, or has Z set;
+- an ACK is not 9 bytes long, or has Z or R set;
 - a DATA frame is shorter than 17 bytes;
 - Z is set with clen = 0;
 - the tag is bad (compared in constant time);

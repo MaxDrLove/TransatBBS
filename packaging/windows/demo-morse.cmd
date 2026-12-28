@@ -12,9 +12,9 @@ if not exist transat_bbs.exe (
 if not exist secret.key (
   transat_bbs.exe --gen-key secret.key || (pause & exit /b 1)
 )
-start "TransatBBS MORSE - node eu (server)" cmd /k transat_bbs.exe --node eu --server 9001 --morse 20 --noise 150 --key-file secret.key
+start "TransatBBS MORSE - node eu (server)" cmd /k transat_bbs.exe --node eu --peer na --server 9001 --morse 20 --noise 150 --key-file secret.key
 timeout /t 1 /nobreak >nul
-start "TransatBBS MORSE - node na (client)" cmd /k transat_bbs.exe --node na --client 127.0.0.1:9001 --morse 20 --noise 150 --key-file secret.key
+start "TransatBBS MORSE - node na (client)" cmd /k transat_bbs.exe --node na --peer eu --client 127.0.0.1:9001 --morse 20 --noise 150 --key-file secret.key
 echo Two windows were opened: eu (server) and na (client), on a Morse line at 20 WPM.
 echo Type: 4 Line 7 cut   (an alert, sent first)   or: 2 your mail text
 echo A short mail takes about one minute on the line, its acknowledgement about 20 s.

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Interactive console test on a pseudo-terminal: raw-mode line editor
 # (backspace over UTF-8, Ctrl-U, Ctrl-W, Ctrl-D), numeric shortcuts, ANSI
-# colours, and echo while a slow frame is being paced out at 1200 baud.
+# colours, and echo while a slow frame is being paced out at 1200 baud;
+# TRANSAT-VAULT passphrase prompt (no echo, asked twice for a new sealed key).
 # Usage: tests/console.sh [path/to/transat_bbs] [path/to/pty_drive]
 set -u
 abs() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
@@ -63,6 +64,31 @@ if awk '/^@@T=/ { k++ } k == 13' cap.raw | grep -aq 'chat during'; then
 else
     fail "no echo during pacing"
 fi
+
+# TRANSAT-VAULT: the passphrase is typed without echo (twice for a new sealed
+# key), and a station started with the sealed key keeps its logs encrypted
+cat > pass1.txt <<'EOF'
+2000 correct horse battery\r
+1000 correct horse battery\r
+EOF
+"$DRV" pass1.txt capk.raw "$BIN" --gen-key sealed.key --seal
+cat > pass2.txt <<'EOF'
+2000 correct horse battery\r
+6000 mail kept in the vault\r
+1500 read sent\r
+1500 0\r
+EOF
+"$DRV" pass2.txt capv.raw "$BIN" --node vz --paper --key-file sealed.key
+has capk.raw 'New passphrase'                   "--gen-key --seal asks for a passphrase on the terminal"
+has capk.raw 'Passphrase again'                 "a new passphrase is asked twice"
+if grep -aq 'correct horse' capk.raw capv.raw; then fail "passphrase echoed"; else pass "the passphrase is not echoed"; fi
+[ "$(wc -c < sealed.key | tr -d ' ')" = 100 ] && pass "sealed key written (100 bytes)" || fail "sealed key"
+has capk.raw '@@EXIT=0 SIG=0@@'                 "--gen-key --seal exits with status 0"
+has capv.raw 'Passphrase: '                     "a station with a sealed key asks for the passphrase once"
+has capv.raw '\[vault\] data_vz is now a vault' "the typed passphrase opens the key: the station is a vault"
+has capv.raw 'mail seq=[0-9a-f]{8} kept in the vault' "read sent decrypts the record"
+if grep -raq 'kept in the vault' data_vz; then fail "clear text in data_vz"; else pass "no clear text in data_vz"; fi
+has capv.raw '@@EXIT=0 SIG=0@@'                 "the vault station quits with exit status 0"
 
 echo
 if [ "$FAIL" = 0 ]; then echo "console: ALL PASSED"; cd /; rm -rf "$W"; exit 0; fi
