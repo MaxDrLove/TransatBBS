@@ -560,8 +560,7 @@ say 8 "resync"
 check na.log "\[rx\] resync: replay window forgotten" 5
 cat tg_old.txt >&8
 check na.log "\[MAIL\] seq=00000c78 received .*: Replay window old" 10
-[ "$(count data_na/telegrams.txt '^ACK NR 00000C78 ')" = 1 ] && pass "accepted and acknowledged after resync" \
-    || fail "no ACK telegram after resync"
+check_n data_na/telegrams.txt "^ACK NR 00000C78 " 1 10      # accepted and acknowledged after resync
 stop_node 8 na && pass "na exit status 0" || fail "na exit status"
 
 # (e) sender side: the numbering never runs more than 4000 ahead of the oldest unacknowledged frame
