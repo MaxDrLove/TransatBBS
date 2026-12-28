@@ -12,19 +12,20 @@
 <link rel="manifest" href="manifest.webmanifest">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="TransatBBS">
-<meta property="og:title" content="TransatBBS V1.3 — BBS for slow, noisy or Morse links, with light pages">
-<meta property="og:description" content="C11 + POSIX BBS from 115200 baud down to a hand-keyed telegraph line: encrypted, authenticated frames, relay offices with store-and-forward routing, light pages (a tiny web over slow links), Lua scripts, replay protection, sealed keys and encrypted storage. The web demonstrator works offline.">
+<meta property="og:title" content="TransatBBS — Stay in touch without the Internet">
+<meta property="og:description" content="Send mail, share small web pages and check operator status over serial or Morse lines. Try two stations and a relay office in the offline simulator, or run the C11 BBS.">
 <meta property="og:url" content="https://maxdrlove.github.io/TransatBBS/">
-<meta property="og:image" content="https://maxdrlove.github.io/TransatBBS/assets/og-image.png">
+<meta property="og:image" content="https://maxdrlove.github.io/TransatBBS/assets/og-image.png?v=party-line">
+<meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="TransatBBS V1.3: two BBS nodes exchanging frames over a slow, noisy link, a progressive TRANSAT-VISION image and a TRANSAT-MORSE telegram in 5-letter groups">
+<meta property="og:image:alt" content="TransatBBS: two stations linked by a relay, with a Morse signal and a party-line console showing an operator back on duty.">
 <meta property="og:locale" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="TransatBBS V1.3 — BBS for slow, noisy or Morse links, with light pages">
-<meta name="twitter:description" content="C11 + POSIX BBS down to a Morse telegraph line: relay offices, light pages (a tiny web over slow links), Lua scripts, sealed keys, encrypted storage. Try the offline web demonstrator.">
-<meta name="twitter:image" content="https://maxdrlove.github.io/TransatBBS/assets/og-image.png">
-<meta name="twitter:image:alt" content="TransatBBS V1.3: two BBS nodes exchanging frames over a slow, noisy link, a progressive TRANSAT-VISION image and a TRANSAT-MORSE telegram in 5-letter groups">
+<meta name="twitter:title" content="TransatBBS — Stay in touch without the Internet">
+<meta name="twitter:description" content="Send mail, share small web pages and check operator status over serial or Morse lines. Try the offline simulator or run the C11 BBS.">
+<meta name="twitter:image" content="https://maxdrlove.github.io/TransatBBS/assets/og-image.png?v=party-line">
+<meta name="twitter:image:alt" content="TransatBBS: two stations linked by a relay, with a Morse signal and a party-line console showing an operator back on duty.">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
 <link rel="icon" href="assets/icon-512.png" type="image/png" sizes="512x512">
@@ -42,10 +43,11 @@
   "license": "https://opensource.org/licenses/MIT",
   "codeRepository": "https://github.com/MaxDrLove/TransatBBS",
   "downloadUrl": "https://github.com/MaxDrLove/TransatBBS/releases/latest",
-  "image": "https://maxdrlove.github.io/TransatBBS/assets/og-image.png",
+  "image": "https://maxdrlove.github.io/TransatBBS/assets/og-image.png?v=party-line",
   "keywords": "Morse code, telegraph, CW, telegram, radiogram, Reed-Solomon, off-grid, no Internet, emergency communication, military telegraph, BBS, slow link, HF radio, relay office, store and forward, routing, replay protection, sealed key, encrypted storage, light pages, tiny web over slow links, gemtext, Lua scripts, ChaCha20, HMAC-SHA256",
   "featureList": [
     "Mail, bulletins, alerts, presence and chat over links from 25 bit/s to 115200 baud",
+    "Party line: away and back notices, chat actions and local last-heard reports",
     "Files up to 200 KiB with SHA-256 check",
     "LZ77 compression, ChaCha20 encryption, HMAC-SHA256 authentication, CRC32",
     "Persistent spool with priorities, acknowledgements and retransmission",
@@ -794,6 +796,8 @@ eu&gt; page get</pre>
 <li><code>alert Urgent alert</code> (priority 0)</li>
 <li><code>alive Name and status</code> (free-text registry)</li>
 <li><code>chat Hello operator</code></li>
+<li>Party line: <code>.away [reason]</code> and <code>.back</code> send presence notices; <code>.me checks the line</code> sends a chat action. Add <code>@DEST</code> before the text to route it, for example <code>.away @na On break</code>.</li>
+<li><code>.who</code> lists the last 16 stations heard this session; <code>.seen na</code> looks up one (<code>?</code> for an unbound peer). Both are local. Times are when text and the latest <code>alive</code> reached this station, not proof anyone is online.</li>
 <li><code>file guide.txt</code> (max 200 KiB)</li>
 <li><code>vision image photo.pgm</code>, <code>vision video SRC</code>, <code>vision test</code>, <code>vision show</code>, <code>vision stop</code>, <code>vision size 64x48</code> (TRANSAT-VISION, see below)</li>
 <li><code>telegram [seq]</code>, <code>copy</code> (paper telegrams, TRANSAT-MORSE)</li>
@@ -803,7 +807,7 @@ eu&gt; page get</pre>
 <li><code>read [BOX] [N]</code>, <code>export NAME PATH</code> (C program: show a log or write a received file in clear, also when the storage is encrypted)</li>
 <li><code>quit</code></li>
 </ul>
-<p class="hint">Implementation note: a boxed ASCII menu is shown at start-up and on <code>help</code>; each command can be typed by name or by
+<p class="hint">Implementation note: a boxed ASCII menu is shown at start-up and on <code>help</code>; type party-line commands with their leading dot, other commands by name or by
 its menu key (1 status, 2 mail, 3 bulletin, 4 alert, 5 alive, 6 chat, 7 file, 8 help, 9 vision, t telegram, r copy, s resync, 0 quit; the simulator adds p page), and a number alone asks for the text
 on a second prompt (an empty line cancels). On a terminal, messages are coloured and the prompt is redrawn below incoming messages;
 <code>--no-color</code> or the <code>NO_COLOR</code> environment variable disables colours. See “Implementation choices”.</p>
@@ -1108,13 +1112,13 @@ so it can cross a 50-baud link, a Morse line or a chain of relay offices. Both s
 </table></div>
 <p class="hint">The part header (status, part, parts, CRC-16, name) and its malformed cases are in the <b>Frames</b> tab.</p>
 <h3>Local web gateway (<code>--web PORT</code>, C program only)</h3>
-<p>A small HTTP/1.1 server inside the station serves one page of about 3 KiB of HTML and CSS, with no JavaScript, to a browser on the same machine: status, last messages, a form to send, and the pages.
+<p>A small HTTP/1.1 server inside the station serves a page starting at about 3 KiB of HTML and CSS, with no JavaScript, to a browser on the same machine. Refresh it to see the last 16 text sources and their latest presence reports.
 This demonstrator does not contain it and does not imitate it: a browser page cannot listen on a port.</p>
 <div class="mtable"><table>
 <tr><th>Request</th><th>Answer</th></tr>
-<tr><td><code>GET /</code></td><td>the station page: status, last messages, send form, pages</td></tr>
+<tr><td><code>GET /</code></td><td>the station page: status, party-line roster, last messages, send form, pages</td></tr>
 <tr><td><code>GET /page/STATION/NAME</code></td><td>a received page; <code>GET /page/-/NAME</code> a published one. A link to a page that is not there yet becomes a button that asks for it</td></tr>
-<tr><td><code>POST /send</code></td><td>fields <code>t</code> (mail, bulletin, alert, alive, chat), <code>to</code> (optional destination), <code>m</code> (text): queues the message, then redirects to <code>/</code></td></tr>
+<tr><td><code>POST /send</code></td><td>fields <code>t</code> (mail, bulletin, alert, alive, chat, .away, .back, .me), <code>to</code> (optional destination), <code>m</code> (text; leave blank for .back, optional reason for .away): queues the message, then redirects to <code>/</code></td></tr>
 <tr><td><code>POST /get</code></td><td>fields <code>s</code> (optional station), <code>n</code> (page name): queues a web-get, then redirects to <code>/</code></td></tr>
 </table></div>
 <ul>
@@ -2694,6 +2698,12 @@ typedef struct {                           /* receiving side */
     unsigned      rep_updates, rep_blocks;
 } vrx_t;
 
+#define HEARD_MAX 16
+typedef struct {
+    char id[ID_MAX + 1], last[24], reported[24], status[MAX_RAW + 1];
+    uint8_t type;
+} heard_t;
+
 typedef struct {
     char           id[17];
     char           dir[24];            /* data_ID */
@@ -2723,6 +2733,8 @@ typedef struct {
     size_t         rxlen;
     double         last_rx;
     seen_t         seen;               /* replay window of the peer's sequence numbers */
+    heard_t        heard[HEARD_MAX];   /* local text deliveries, most recent first */
+    size_t         heard_n;
     int            seen_fd;            /* journal data_ID/seen, -1 = not open */
     size_t         seen_bytes;
     rx_file_t      in;
@@ -4268,6 +4280,28 @@ static void route_words(const route_t *rt, bool log, char *out, size_t cap)
                  rt->via[0] ? " via " : "", rt->via);
 }
 
+/* Use local reception time even for delayed telegrams. Only ALIVE is public
+ * status text: never copy mail, alerts or chat bodies into the roster. */
+static void heard_update(node_t *n, const route_t *rt, uint8_t type, const char *disp)
+{
+    const char *id = rt ? rt->origin : n->peer[0] ? n->peer : "?";
+    size_t i = 0;
+    heard_t h = {0};
+    while (i < n->heard_n && strcmp(n->heard[i].id, id)) i++;
+    if (i < n->heard_n) h = n->heard[i];
+    else if (n->heard_n < HEARD_MAX) n->heard_n++;
+    else i--;
+    memmove(n->heard + 1, n->heard, i * sizeof h);
+    strcpy(h.id, id);
+    fmt_time((uint32_t)time(NULL), h.last);
+    h.type = type;
+    if (type == T_ALIVE) {
+        strcpy(h.reported, h.last);
+        strcpy(h.status, disp);
+    }
+    n->heard[0] = h;
+}
+
 static void show_text(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const uint8_t *p, size_t len,
                       const route_t *rt)
 {
@@ -4285,6 +4319,7 @@ static void show_text(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const 
         how = "received";
     }
     sanitize_display(p, len, disp, sizeof disp);
+    heard_update(n, rt, type, disp);
     log_escape(p, len, esc, sizeof esc);
     fmt_time(ts, when);
     route_words(rt, false, who, sizeof who);
@@ -4523,6 +4558,7 @@ static void cmd_help(const node_t *n)
     }
     box_rule('-');
     box_text(A_DIM, "  Type a number or a command name. A number alone asks for the text.");
+    box_text(A_DIM, "  Party line: .away [reason] | .back | .me <action> | .who | .seen ID");
     box_text(A_DIM, "  Routed: mail @na Hello | alert @* Storm | file @na F | @- = not routed");
     box_text(A_DIM, "  Pages: page publish index F.gmi | page get @na index | page show na/index");
     box_text(A_DIM, n->vault.open ? "  Vault: read inbox 5 | read sent | export guide.txt copy.txt (decrypted)"
@@ -4679,6 +4715,53 @@ static void cmd_text(node_t *n, uint8_t type, const char *text)
         return;
     }
     text_send(n, type, dest, (const uint8_t *)text, len, &err);
+}
+
+/* Party-line shortcuts use ordinary text frames, including on older peers. */
+static const char *party_format(const node_t *n, const char *cmd, const char *arg,
+                                uint8_t *type, char out[MAX_TEXT + 1])
+{
+    int len;
+    *type = T_ALIVE;
+    if (!strcmp(cmd, ".me")) {
+        if (!*arg) return "usage: .me [@DEST] <action>";
+        *type = T_CHAT;
+        len = snprintf(out, MAX_TEXT + 1, "* %s %s", n->id, arg);
+    } else if (!strcmp(cmd, ".back")) {
+        if (*arg) return "usage: .back [@DEST]";
+        len = snprintf(out, MAX_TEXT + 1, "BACK");
+    } else {
+        len = snprintf(out, MAX_TEXT + 1, "AWAY%s%s", *arg ? " " : "", arg);
+    }
+    return len < 0 || len > (int)MAX_TEXT ? "party line: formatted text exceeds 1024 bytes" : NULL;
+}
+
+static bool party_command(node_t *n, const char *cmd, const char *arg)
+{
+    if (!strcmp(cmd, ".who") || !strcmp(cmd, ".seen")) {
+        bool one = !strcmp(cmd, ".seen");
+        if ((!one && *arg) || (one && strcmp(arg, "?") && !id_valid(arg, strlen(arg)))) {
+            con("[console] usage: .who | .seen ID (use ? for an unbound peer)");
+            return true;
+        }
+        for (size_t i = 0; i < n->heard_n; i++) {
+            const heard_t *h = &n->heard[i];
+            if (one && strcmp(h->id, arg)) continue;
+            con("[who] %s | last %s %s%s%s%s%s", h->id, type_name(h->type), h->last,
+                h->reported[0] ? " | alive " : "", h->reported, h->reported[0] ? ": " : "", h->status);
+            if (one) return true;
+        }
+        if (one || !n->heard_n) con("[who] no text received this session%s%s", one ? " from " : "", arg);
+        return true;
+    }
+    if (strcmp(cmd, ".me") && strcmp(cmd, ".away") && strcmp(cmd, ".back")) return false;
+    char db[ID_MAX + 1], text[MAX_TEXT + 1];
+    uint8_t type;
+    const char *err, *dest = route_dest(n, &arg, db, &err);
+    if (!err) err = party_format(n, cmd, arg, &type, text);
+    if (!err) text_send(n, type, dest, (const uint8_t *)text, strlen(text), &err);
+    if (err) con("[console] %s", err);
+    return true;
 }
 
 /* Metadata, 256-byte blocks, then end with SHA256, all at priority 3 */
@@ -4877,6 +4960,7 @@ static void handle_command(node_t *n, char *line)
         arg = line + strlen(line);
     }
     const char *cmd = line;
+    if (*cmd == '.' && party_command(n, cmd, arg)) return;
     if (!strcmp(cmd, "exit")) cmd = "quit";
     else if (!strcmp(cmd, "?") || !strcmp(cmd, "menu")) cmd = "help";
     for (size_t i = 0; i < MENU_N && !e; i++)
@@ -12412,7 +12496,20 @@ static void web_home(node_t *n, wbuf_t *out)
     snprintf(line, sizeof line, "%zu frame(s) waiting", n->spool_n);
     web_row(&b, "Spool", line);
     web_row(&b, "Vault", n->vault.open ? "open: what is stored is encrypted" : "none: stored in clear");
-    wb_str(&b, "</table>\n<h2>Received messages</h2>\n");
+    wb_str(&b, "</table>\n<h2>Party line</h2>\n<p>Last text received this session, not live connections. "
+           "? = unbound peer.\n");
+    if (n->heard_n) wb_str(&b, "<ul>\n");
+    for (size_t i = 0; i < n->heard_n; i++) {
+        const heard_t *h = &n->heard[i];
+        wb_fmt(&b, "<li>%s | last %s %s", h->id, type_name(h->type), h->last);
+        if (h->reported[0]) {
+            wb_fmt(&b, " | alive %s: ", h->reported);
+            wb_esc_str(&b, h->status);
+        }
+        wb_str(&b, "\n");
+    }
+    if (n->heard_n) wb_str(&b, "</ul>\n");
+    wb_str(&b, "<h2>Received messages</h2>\n");
 
     size_t k = web_log_tail(n, RX, sizeof RX / sizeof RX[0], msgs, ord, WEB_MSGS);
     if (!k) wb_str(&b, "<p class=d>None yet.\n");
@@ -12422,9 +12519,10 @@ static void web_home(node_t *n, wbuf_t *out)
 
     wb_str(&b, "<h2>Send</h2>\n<form method=post action=/send>");
     web_token_field(n, &b);
-    wb_str(&b, "\n<select name=t><option>mail<option>bulletin<option>alert<option>alive<option>chat</select>\n"
+    wb_str(&b, "\n<select name=t><option>mail<option>bulletin<option>alert<option>alive<option>chat"
+           "<option>.away<option>.back<option>.me</select>\n"
            "<input name=to size=12 maxlength=16 placeholder=\"to (optional)\">\n"
-           "<input name=m maxlength=1024 required placeholder=Message>\n<button>Send</button></form>\n");
+           "<input name=m maxlength=1024 placeholder=\"Message (.back: leave blank)\">\n<button>Send</button></form>\n");
     k = web_log_tail(n, TX, 1, msgs, ord, WEB_SENT);
     if (k) wb_str(&b, "<ul class=d>\n");
     for (size_t i = k; i-- > 0;) {
@@ -12577,36 +12675,41 @@ static void web_page_view(node_t *n, const char *ref, wbuf_t *out)
     secure_zero(text, sizeof text);
 }
 
-/* POST /send: t = mail|bulletin|alert|alive|chat, to = destination (optional), m = text */
+/* POST /send: a text type or a party-line shortcut, optional destination and text */
 static void web_post_send(node_t *n, const hreq_t *r, wbuf_t *out)
 {
     static const uint8_t TYPES[] = { T_MAIL, T_BULLETIN, T_ALERT, T_ALIVE, T_CHAT };
-    char t[12], to[ID_MAX + 2], m[MAX_TEXT + 1];
+    char t[12], to[ID_MAX + 2], m[MAX_TEXT + 1], formatted[MAX_TEXT + 1];
     const char *why = NULL, *dest = n->dest[0] ? n->dest : NULL;
     uint8_t type = 0;
     long tl = form_field(r->body, r->blen, "t", t, sizeof t), dl = form_field(r->body, r->blen, "to", to, sizeof to);
     long ml = form_field(r->body, r->blen, "m", m, sizeof m);
+    bool party = tl > 0 && (!strcmp(t, ".away") || !strcmp(t, ".back") || !strcmp(t, ".me"));
     for (size_t i = 0; i < sizeof TYPES; i++)
         if (tl > 0 && !strcmp(t, type_name(TYPES[i]))) type = TYPES[i];
     while (ml > 0 && m[ml - 1] == ' ') m[--ml] = '\0';
     for (long i = 0; i < ml; i++)
         if ((uint8_t)m[i] < 0x20 || m[i] == 0x7F) m[i] = ' ';
-    if (!type)
-        why = "field t: mail, bulletin, alert, alive or chat is expected";
+    if (!type && !party)
+        why = "field t: expected mail, bulletin, alert, alive, chat, .away, .back or .me";
     else if (dl == -2 || (dl > 0 && !route_all(to) && strcmp(to, "-") != 0 && !id_valid(to, (size_t)dl)))
         why = "field to: a station name, * for every station, or nothing";
     else if (dl > 0 && !strcmp(to, n->id))
         why = "field to: the destination is this station";
-    else if (ml < 1)
+    else if (ml < 0 || (!party && !ml))
         why = ml == -2 ? "field m: malformed, or longer than 1024 bytes" : "field m: the text is missing";
+    else if (party)
+        why = party_format(n, t, m, &type, formatted);
     if (why) {
         web_error(out, 400, why);
     } else {
         if (dl > 0) dest = strcmp(to, "-") ? to : NULL;
-        if (text_send(n, type, dest, (const uint8_t *)m, (size_t)ml, &why)) web_redirect(out);
+        const char *text = party ? formatted : m;
+        if (text_send(n, type, dest, (const uint8_t *)text, strlen(text), &why)) web_redirect(out);
         else web_error(out, 503, why);
     }
     secure_zero(m, sizeof m);
+    secure_zero(formatted, sizeof formatted);
 }
 
 /* POST /get: s = station (optional), n = page name */
@@ -16747,7 +16850,7 @@ class Node {
   start() {
     Object.assign(this, {
       running: true, linkUp: false, spool: [], rx: new Uint8Array(2 * TC.MAX_FRAME), rxlen: 0, lastRx: 0, inFile: null,
-      seen: TC.seenNew(), hofCount: 0, outboxAt: 0, outboxHeld: false, relayBlocks: 0, webAsm: new TC.WebAssembler(),
+      seen: TC.seenNew(), heard: new Map(), hofCount: 0, outboxAt: 0, outboxHeld: false, relayBlocks: 0, webAsm: new TC.WebAssembler(),
       txQueue: [], tx: null, txBudget: 0, nextConnect: 0, connectWarned: false,
       st: { txFrames: 0, txRetrans: 0, txAcks: 0, txBytes: 0, rxFrames: 0, rxBytes: 0, rxAcks: 0,
         rxCrc: 0, rxMac: 0, rxMalformed: 0, rxDup: 0, rxOrphans: 0, rxVframes: 0, rxReplay: 0,
@@ -17234,10 +17337,17 @@ class Node {
     const map = { [T.MAIL]: ['MAIL', 'inbox.log'], [T.BULLETIN]: ['BULLETIN', 'bulletins.log'], [T.ALERT]: ['ALERT', 'alerts.log'],
       [T.ALIVE]: ['ALIVE', 'registry.log'], [T.CHAT]: ['CHAT', 'chat.log'] };
     const [label, file] = map[type] || map[T.MAIL];
-    const text = utf8dec.decode(p), how = ts ? 'sent' : 'received', when = fmtTime(ts || this.sim.wall() / 1000), who = routeWords(rt, false);
-    if (type === T.ALERT) this.con(`!!! ALERT !!! seq=${hex8(seq)}${who} ${how} ${when}: ${sanitizeDisplay(text)}`);
-    else this.con(`[${label}] seq=${hex8(seq)}${who} ${how} ${when}: ${sanitizeDisplay(text)}`);
-    this.disk.appendLog(file, `${fmtTime(this.sim.wall() / 1000)} seq=${hex8(seq)}${routeWords(rt, true)} ${how}=${when} ${text}`);
+    const text = utf8dec.decode(p), disp = sanitizeDisplay(text), received = fmtTime(this.sim.wall() / 1000);
+    const how = ts ? 'sent' : 'received', when = ts ? fmtTime(ts) : received, who = routeWords(rt, false);
+    const id = rt ? rt.origin : this.bound ? this.peerId : '?';
+    const h = this.heard.get(id) || {};
+    h.last = received; h.type = type;
+    if (type === T.ALIVE) { h.status = disp; h.reported = received; }
+    this.heard.delete(id); this.heard.set(id, h);
+    if (this.heard.size > 16) this.heard.delete(this.heard.keys().next().value);
+    if (type === T.ALERT) this.con(`!!! ALERT !!! seq=${hex8(seq)}${who} ${how} ${when}: ${disp}`);
+    else this.con(`[${label}] seq=${hex8(seq)}${who} ${how} ${when}: ${disp}`);
+    this.disk.appendLog(file, `${received} seq=${hex8(seq)}${routeWords(rt, true)} ${how}=${when} ${text}`);
     this.sim.dirty();
   }
 
@@ -17489,6 +17599,7 @@ class Node {
     for (const e of MENU) this.box(menuRow(e));
     this.box(boxRule('-'));
     this.box(boxText('a-dim', '  Type a number or a command name. A number alone asks for the text.'));
+    this.box(boxText('a-dim', '  Party line: .away [reason] | .back | .me <action> | .who | .seen ID'));
     this.box(boxText('a-dim', '  Routed: mail @na Hello | alert @* Storm | file @na F | @- = not routed'));
     this.box(boxText('a-dim', '  Pages: page get [@na] [NAME] | page send [@na] NAME | page show na/NAME'));
     this.box(boxRule('='));
@@ -17531,9 +17642,31 @@ class Node {
     this.box(boxRow('vision rx', '', this.vis.rxStatus()));
     this.box(boxRule('='));
   }
-  cmdText(type, arg) {
-    const rd = TC.routeDest(arg, this.id, this.dest), dest = rd.dest, text = rd.text, body = TC.utf8.encode(text);
+  cmdHeard(cmd, arg) {
+    const one = cmd === '.seen';
+    if (one ? arg !== '?' && !TC.idValid(arg) : arg) {
+      this.con('[console] usage: .who | .seen ID (use ? for an unbound peer)'); return;
+    }
+    if (one ? !this.heard.has(arg) : !this.heard.size) {
+      this.con('[who] no text received this session' + (one ? ' from ' + arg : '')); return;
+    }
+    for (const [id, h] of [...this.heard].reverse()) {
+      if (one && id !== arg) continue;
+      this.con(`[who] ${id} | last ${typeName(h.type)} ${h.last}` + (h.reported ? ` | alive ${h.reported}: ${h.status}` : ''));
+    }
+  }
+  cmdText(type, arg, party = '') {
+    const rd = TC.routeDest(arg, this.id, this.dest), dest = rd.dest;
     if (rd.err) { this.con(`[console] ${rd.err}`); return; }
+    let text = rd.text;
+    if (party === '.me') {
+      if (!text) { this.con('[console] usage: .me [@DEST] <action>'); return; }
+      text = `* ${this.id} ${text}`;
+    } else if (party === '.back') {
+      if (text) { this.con('[console] usage: .back [@DEST]'); return; }
+      text = 'BACK';
+    } else if (party === '.away') text = text ? `AWAY ${text}` : 'AWAY';
+    const body = TC.utf8.encode(text);
     if (!body.length) { this.con(`[console] missing text: ${typeName(type)} <text>`); return; }
     if (body.length > TC.MAX_TEXT) { this.con(`[console] text too long (${body.length} B, max ${TC.MAX_TEXT})`); return; }
     const hd = dest ? TC.routePut(this.ttl, this.id, dest) : new Uint8Array(0), pl = new Uint8Array(hd.length + body.length);
@@ -17604,6 +17737,8 @@ class Node {
       const cmd = word === 'exit' ? 'quit' : word === '?' || word === 'menu' ? 'help' : word;
       const e = MENU.find(m => cmd === m.key || cmd === m.cmd);
       if (e) this.runCommand(e, arg, false);
+      else if (cmd === '.who' || cmd === '.seen') this.cmdHeard(cmd, arg);
+      else if (cmd === '.me' || cmd === '.away' || cmd === '.back') this.cmdText(cmd === '.me' ? T.CHAT : T.ALIVE, arg, cmd);
       else this.con(`[console] unknown command: ${word} (8 or help shows the menu)`);
     }
     this.sim.ui.setPrompt(this);
@@ -17979,8 +18114,10 @@ function buildNode(n) {
     <pre class="term" aria-live="polite"></pre>
     <div class="prompt"><span>${n.id}&gt;</span><input type="text" spellcheck="false" autocomplete="off"
       placeholder="${PROMPT_HINT}"></div>
-    <div class="quick" title="Menu entries: same as typing the number">
-      ${MENU.map(e => `<button data-run="${e.key}"><b>${e.key}</b> ${e.cmd}${e.ask ? '…' : ''}</button>`).join('')}</div>
+    <div class="quick">
+      ${MENU.map(e => `<button data-run="${e.key}"><b>${e.key}</b> ${e.cmd}${e.ask ? '…' : ''}</button>`).join('')}
+      <button data-run=".who" title="Last text and presence reports received this session">.who</button>
+      ${['.seen', '.away', '.back', '.me'].map(cmd => `<button data-draft="${cmd}" title="Insert ${cmd} in the prompt; press Enter to confirm">${cmd}…</button>`).join('')}</div>
     <div class="panels">
       <details class="opts"><summary>Station options: --dest, --ttl (TRANSAT-NET)</summary><div class="mrow">
         <label title="--dest ID: default destination of the message commands without @DEST (blank: not routed; * = every station)">dest
@@ -18023,6 +18160,13 @@ function buildNode(n) {
   });
   $('.quick', root).addEventListener('click', ev => {
     const b = ev.target.closest('button'); if (!b) return;
+    if (b.dataset.draft || b.dataset.run === '.who') {
+      if (!n.running || n.ask) { ui.toast(n.running ? 'Finish the current prompt first.' : `Node ${n.id} is stopped.`); return; }
+      if (b.dataset.draft) {
+        if (el.input.value.trim()) { ui.toast('Finish the current line first.'); return; }
+        el.input.value = b.dataset.draft + ' '; el.input.focus(); return;
+      }
+    }
     run(b.dataset.run);
     if (n.running) el.input.focus();
   });
@@ -18700,7 +18844,7 @@ function showVisionFrame(e) {
 }
 
 /* ---------- Frame builder ---------- */
-const C_SELFTEST = "TransatBBS V1.3 -- self-tests\n  CRC32(\"123456789\") = cbf43926                        OK\n  SHA-256(\"\")                                          OK\n  SHA-256(\"abc\") FIPS 180-4                            OK\n  SHA-256(448 bits) FIPS 180-4                         OK\n  SHA-256(1,000,000 x 'a')                             OK\n  HMAC-SHA256 RFC 4231 case 1                          OK\n  HMAC-SHA256 RFC 4231 case 2                          OK\n  ChaCha20 block RFC 8439 2.3.2                        OK\n  ChaCha20 encryption RFC 8439 2.4.2                   OK\n  LZ77 repetitive text: compressed                     OK\n  LZ77 repetitive text: round trip                     OK\n  LZ77 random data: not compressed                     OK\n  LZ77 random data: round trip                         OK\n  LZ77 lengths 1..300: round trip                      OK\n  LZ77 malformed stream rejected                       OK\n  Frame: plausible header                              OK\n  Frame: CRC then HMAC valid                           OK\n  Frame: decryption + decompression                    OK\n  reference frame (key 00..1f, nonce 00..0b, seq 1):\n  aa55110102010000000165000000000102030405060708090a0b001100197faa6d6bf35f97f38c68e6896d49e417df93fe54bb96a28cd0fd14cc46c006a5f7a3f77ffcf386abf4da528ac09d287f312144c0d0\n  Frame: flipped bit -> CRC invalid                    OK\n  Frame: tampered content + recomputed CRC -> HMAC invalid OK\n  Frame: wrong key -> HMAC invalid                     OK\n  Frame: V1 version rejected                           OK\n  CRC-16/CCITT(\"123456789\") = 29b1                     OK\n  VISION: Exp-Golomb round trip                        OK\n  VISION: 7 passes cut into chunks <= 120 B            OK\n  VISION: thumbnail 8x6 in one 29-B chunk              OK\n  VISION: progressive decode, error <= 2 grey levels   OK\n  VISION: chunks in reverse order -> same image        OK\n  VISION: 8x8 change detection (12 of 48 blocks)       OK\n  VISION: intra blocks q0-q3 decode = sender model     OK\n  VISION frame: 17-B overhead, CRC-16 then HMAC valid  OK\n  vision frame reference (key 00..1f, stream 42, seq 7, salt 01020304):\n  a55a214200071d59ba4f38bca0f5ca8f43e03eb81bd5076e748a4c1c3bdbe1a7d03a2255f4c97749c2ae30bbe97f\n  VISION frame: seq replayed 65536 later -> tag invalid OK\n  VISION frame: flipped bit -> CRC-16 invalid          OK\n  VISION frame: tampered + recomputed CRC -> tag invalid OK\n  VISION: seq16 extension across a wrap                OK\n  VISION: PGM/PPM parser (P2, 16-bit P5, P6, truncated, invalid) OK\n  VISION: centre crop 2:1 -> 1:1 and area average      OK\n  vision reference (64x48 test card, 120-B chunks): 29 chunks, 2912 B, sha256\n  0181ae69ea453ae0b0ff5563c2ca89b35c93b43c26d2c822b0366be6288b61f5\nTRANSAT-MORSE\n  MORSE-32: table, durations, byte round trips         OK\n  RS GF(32): g(x) roots a^1..a^6, g = TBJ7Y74          OK\n  RS(31,25) parity of 0..24 = 6MT2AI                   OK\n  RS n=31: 3 error(s) + 0 erasure(s) corrected         OK\n  RS n=31: 0 error(s) + 6 erasure(s) corrected         OK\n  RS n=31: 2 error(s) + 2 erasure(s) corrected         OK\n  RS n=16: 3 error(s) + 0 erasure(s) corrected         OK\n  RS n=16: 0 error(s) + 6 erasure(s) corrected         OK\n  RS n=16: 2 error(s) + 2 erasure(s) corrected         OK\n  RS n=31: 0 error(s) + 7 erasure(s) -> failure        OK\n  RS n=7: 1 error(s) + 4 erasure(s) corrected          OK\n  RS: clean block, 4 errors never give the original    OK\n  M-frame vector (mail 2a, salt 01020304, HELLO)       OK\n  M-frame opened: mail seq 2a HELLO                    OK\n  M-ACK vector (seq 2a), 21 letters                    OK\n  M-ACK opened, 1 wrong letter corrected               OK\n  key check of key 00..1f = MCXYC                      OK\n  21-byte mail: 79 letters                             OK\n  parser: dropped letter -> group of 5 erasures        OK\n  noisy line 0.5%: 195/200 frames decoded, 0 wrong     OK\n  paper key: 73 letters, 2 wrong letters corrected     OK\n  OOK decoder: 20 WPM, +-20% timing jitter             OK\nTRANSAT-NET\n  key eu -> na, TRANSAT-BBS/1.1/chiffrement            OK\n  key eu -> na, TRANSAT-BBS/1.1/authentification       OK\n  key na -> eu, TRANSAT-MORSE/1/encryption             OK\n  key na -> eu, TRANSAT-MORSE/1/authentication         OK\n  sending keys of eu = receiving keys of na; no peer: V1.2 OK\n  key check eu, na = PPX4R at both stations            OK\n  key check na, r1 = OCGQK; names in byte order        OK\n  V1.1 frame eu -> na: verified and opened by na       OK\n  V1.1 frame reflected to eu, or at a V1.2 station: HMAC OK\n  M-frame eu -> na opened by na; reflected to eu: tag  OK\n  ACK and M-ACK eu -> na: accepted by na, not by eu    OK\n  VISION data eu -> na, feedback na -> eu: no reflection OK\n  routing header eu -> na, ttl 7, HELLO (spec bytes)   OK\n  routing header: parse, broadcast, 16-byte names, ttl 0..15 OK\n  routing header: malformed headers rejected           OK\n  routed frame: flag 0x02, M-frame bit R, round trips  OK\n  routed telegram reference (key 00..1f, eu -> na, mail 2a, salt 01020304, ttl 7, @na HELLO):\n  = ANEEE ETHEN TEMTA CJHSN 3ZXD3 N7X4W R2HUQ BAG2E WWMFD YD47W 5JGJP PI +\n  routed telegram vector: opened by na; by eu: tag     OK\n  routed + LZ77: flags 0x03; flag 0x04 and routed ACKs rejected OK\n  forwarding table: listed entries, else defaults; * = all OK\n  hand-off entry vector: TBH1 00 | type | plaintext | CRC-32 OK\n  hand-off entry: round trip                           OK\n  hand-off entry: CRC, truncation, type; sealed form refused OK\n  hand-off entry names: clock-writer-counter.hof       OK\n  replay window: seqs across the 32-bit wrap, duplicates OK\n  replay window: newest - 4095 inside, newest - 4096 a replay OK\n  replay journal: write, reload, compact: same decisions OK\n  replay window: far jump forgets the past; no state: all new OK\n  sender: numbering at most 4000 ahead of the oldest unacked OK\nTRANSAT-VAULT\n  PBKDF2-HMAC-SHA256 RFC 7914: passwd, salt, 1         OK\n  PBKDF2-HMAC-SHA256 RFC 7914: Password, NaCl, 80000   OK\n  PBKDF2: long passphrase, 64-byte salt = plain HMAC chain OK\n  sealed key: master (spec vector)                     OK\n  sealed key: 100 file bytes (spec vector)             OK\n  sealed key: the spec file opens, key 00..1f recovered OK\n  sealed key: wrong passphrase rejected, nothing revealed OK\n  sealed key: damaged salt, nonce, key, tag, count, mark rejected OK\n  vault.id: 56 file bytes (spec vector)                OK\n  vault.id: opens with the passphrase, six distinct sub-keys OK\n  vault.id: wrong passphrase, damage, size, count, mark rejected OK\n  log record: bytes (spec vector, inbox.log)           OK\n  log record: round trip; other log name, other vault: tag OK\n  log record: truncated, damaged, oversized rejected   OK\n  log record: empty line, 8192-byte line; longer refused OK\n  sealed file: reference bytes (nonce 10..1b)          OK\n  sealed file: blocks written at any offset, in any order OK\n  sealed file: tag checked, content recovered; empty file OK\n  sealed file: damage, cut, no tag (.part), other vault rejected OK\n  sealed hand-off: reference bytes (eu to na, HELLO)   OK\n  sealed hand-off: keys of the target vault, round trip OK\n  sealed hand-off: damage, other passphrase, clear entry refused OK\nTRANSAT-WEB\n  page part: index, \"# Hi\", CRC-16 64d0 (spec vector)  OK\n  page part: round trip; status 1 and 2 carry no data  OK\n  page part: each malformed case rejected              OK\n  pages of 1, 512, 513 and 4096 bytes: 1, 1, 2 and 8 parts OK\n  assembler: parts in reverse order, duplicates        OK\n  assembler: another CRC or part count starts the page again OK\n  assembler: a fifth page drops the one fed least recently OK\n  assembler: CRC failure reported; a status part discards the page OK\n  page names [a-z0-9_-]{1,24}; page text: 1 to 4096 bytes of UTF-8 OK\n  markup: the 160-byte example of the spec, line by line OK\n  markup: every kind of line, link targets             OK\n  markup: console rendering of the example, control characters OK\n  HTML escaping: & < > \" ', invalid UTF-8, control characters OK\n  HTTP: GET and POST requests parsed, incomplete ones wait OK\n  HTTP: wrong Host 403, no Host 400, other methods 405, bad lengths OK\n  HTTP: a head of 8192 bytes without its end is refused (431) OK\n  form fields: percent-decoding, bounds, bad escapes, NUL, twice OK\n  gateway: GET / of an empty station, 2202 bytes, headers OK\n  gateway: POST without the token 403, unknown path 404, pieces, 8 KiB OK\n  web-get 10 (p2), web-page 11 (p3): routed M-frames, hand-off entries OK\n  web-get telegram reference (key 00..1f, eu -> na, web-get 2a, salt 01020304, ttl 7, @na index):\n  = XNEEE ETHEN TEMTA CJHSN 3ZXD6 7H6JO MY2XK YHJ6B A4XLE DE7J2 MEMUT RP +\n  web-get telegram vector: opened by na; by eu: tag    OK\n  --tg-encode web-get NAME, web-page NAME TEXT         OK\nTRANSAT-SCRIPT\n  script engine: Lua 5.4.9, script loaded, on_start called OK\n  events: on_message, on_link, on_tick, on_file, on_ack, on_page OK\n  events: on_command; on_page_request text, nil, bad values refused OK\n  bbs.send queues; bbs.status, bbs.page_get; 30 messages per minute OK\n  bbs.write, bbs.read: name rule, 64 KiB; bbs.page_publish OK\n  sandbox: no io, require, package, debug, dofile, loadfile, os.execute OK\n  sandbox: load refuses binary chunks, runs text       OK\n  instruction limit stops while true do end, also under pcall OK\n  memory limit stops a runaway table, the script stays loaded OK\n  an error is reported with its file and line, the station goes on OK\n  script reload: on_stop, a syntax error with its line, a corrected file OK\n  example scripts: autoreply.lua, beacon.lua, board.lua load and run OK\nSUCCESS: 0 failure(s)";
+const C_SELFTEST = "TransatBBS V1.3 -- self-tests\n  CRC32(\"123456789\") = cbf43926                        OK\n  SHA-256(\"\")                                          OK\n  SHA-256(\"abc\") FIPS 180-4                            OK\n  SHA-256(448 bits) FIPS 180-4                         OK\n  SHA-256(1,000,000 x 'a')                             OK\n  HMAC-SHA256 RFC 4231 case 1                          OK\n  HMAC-SHA256 RFC 4231 case 2                          OK\n  ChaCha20 block RFC 8439 2.3.2                        OK\n  ChaCha20 encryption RFC 8439 2.4.2                   OK\n  LZ77 repetitive text: compressed                     OK\n  LZ77 repetitive text: round trip                     OK\n  LZ77 random data: not compressed                     OK\n  LZ77 random data: round trip                         OK\n  LZ77 lengths 1..300: round trip                      OK\n  LZ77 malformed stream rejected                       OK\n  Frame: plausible header                              OK\n  Frame: CRC then HMAC valid                           OK\n  Frame: decryption + decompression                    OK\n  reference frame (key 00..1f, nonce 00..0b, seq 1):\n  aa55110102010000000165000000000102030405060708090a0b001100197faa6d6bf35f97f38c68e6896d49e417df93fe54bb96a28cd0fd14cc46c006a5f7a3f77ffcf386abf4da528ac09d287f312144c0d0\n  Frame: flipped bit -> CRC invalid                    OK\n  Frame: tampered content + recomputed CRC -> HMAC invalid OK\n  Frame: wrong key -> HMAC invalid                     OK\n  Frame: V1 version rejected                           OK\n  CRC-16/CCITT(\"123456789\") = 29b1                     OK\n  VISION: Exp-Golomb round trip                        OK\n  VISION: 7 passes cut into chunks <= 120 B            OK\n  VISION: thumbnail 8x6 in one 29-B chunk              OK\n  VISION: progressive decode, error <= 2 grey levels   OK\n  VISION: chunks in reverse order -> same image        OK\n  VISION: 8x8 change detection (12 of 48 blocks)       OK\n  VISION: intra blocks q0-q3 decode = sender model     OK\n  VISION frame: 17-B overhead, CRC-16 then HMAC valid  OK\n  vision frame reference (key 00..1f, stream 42, seq 7, salt 01020304):\n  a55a214200071d59ba4f38bca0f5ca8f43e03eb81bd5076e748a4c1c3bdbe1a7d03a2255f4c97749c2ae30bbe97f\n  VISION frame: seq replayed 65536 later -> tag invalid OK\n  VISION frame: flipped bit -> CRC-16 invalid          OK\n  VISION frame: tampered + recomputed CRC -> tag invalid OK\n  VISION: seq16 extension across a wrap                OK\n  VISION: PGM/PPM parser (P2, 16-bit P5, P6, truncated, invalid) OK\n  VISION: centre crop 2:1 -> 1:1 and area average      OK\n  vision reference (64x48 test card, 120-B chunks): 29 chunks, 2912 B, sha256\n  0181ae69ea453ae0b0ff5563c2ca89b35c93b43c26d2c822b0366be6288b61f5\nTRANSAT-MORSE\n  MORSE-32: table, durations, byte round trips         OK\n  RS GF(32): g(x) roots a^1..a^6, g = TBJ7Y74          OK\n  RS(31,25) parity of 0..24 = 6MT2AI                   OK\n  RS n=31: 3 error(s) + 0 erasure(s) corrected         OK\n  RS n=31: 0 error(s) + 6 erasure(s) corrected         OK\n  RS n=31: 2 error(s) + 2 erasure(s) corrected         OK\n  RS n=16: 3 error(s) + 0 erasure(s) corrected         OK\n  RS n=16: 0 error(s) + 6 erasure(s) corrected         OK\n  RS n=16: 2 error(s) + 2 erasure(s) corrected         OK\n  RS n=31: 0 error(s) + 7 erasure(s) -> failure        OK\n  RS n=7: 1 error(s) + 4 erasure(s) corrected          OK\n  RS: clean block, 4 errors never give the original    OK\n  M-frame vector (mail 2a, salt 01020304, HELLO)       OK\n  M-frame opened: mail seq 2a HELLO                    OK\n  M-ACK vector (seq 2a), 21 letters                    OK\n  M-ACK opened, 1 wrong letter corrected               OK\n  key check of key 00..1f = MCXYC                      OK\n  21-byte mail: 79 letters                             OK\n  parser: dropped letter -> group of 5 erasures        OK\n  noisy line 0.5%: 195/200 frames decoded, 0 wrong     OK\n  paper key: 73 letters, 2 wrong letters corrected     OK\n  OOK decoder: 20 WPM, +-20% timing jitter             OK\nTRANSAT-NET\n  key eu -> na, TRANSAT-BBS/1.1/chiffrement            OK\n  key eu -> na, TRANSAT-BBS/1.1/authentification       OK\n  key na -> eu, TRANSAT-MORSE/1/encryption             OK\n  key na -> eu, TRANSAT-MORSE/1/authentication         OK\n  sending keys of eu = receiving keys of na; no peer: V1.2 OK\n  key check eu, na = PPX4R at both stations            OK\n  key check na, r1 = OCGQK; names in byte order        OK\n  V1.1 frame eu -> na: verified and opened by na       OK\n  V1.1 frame reflected to eu, or at a V1.2 station: HMAC OK\n  M-frame eu -> na opened by na; reflected to eu: tag  OK\n  ACK and M-ACK eu -> na: accepted by na, not by eu    OK\n  VISION data eu -> na, feedback na -> eu: no reflection OK\n  routing header eu -> na, ttl 7, HELLO (spec bytes)   OK\n  routing header: parse, broadcast, 16-byte names, ttl 0..15 OK\n  routing header: malformed headers rejected           OK\n  routed frame: flag 0x02, M-frame bit R, round trips  OK\n  routed telegram reference (key 00..1f, eu -> na, mail 2a, salt 01020304, ttl 7, @na HELLO):\n  = ANEEE ETHEN TEMTA CJHSN 3ZXD3 N7X4W R2HUQ BAG2E WWMFD YD47W 5JGJP PI +\n  routed telegram vector: opened by na; by eu: tag     OK\n  routed + LZ77: flags 0x03; flag 0x04 and routed ACKs rejected OK\n  forwarding table: listed entries, else defaults; * = all OK\n  hand-off entry vector: TBH1 00 | type | plaintext | CRC-32 OK\n  hand-off entry: round trip                           OK\n  hand-off entry: CRC, truncation, type; sealed form refused OK\n  hand-off entry names: clock-writer-counter.hof       OK\n  replay window: seqs across the 32-bit wrap, duplicates OK\n  replay window: newest - 4095 inside, newest - 4096 a replay OK\n  replay journal: write, reload, compact: same decisions OK\n  replay window: far jump forgets the past; no state: all new OK\n  sender: numbering at most 4000 ahead of the oldest unacked OK\nTRANSAT-VAULT\n  PBKDF2-HMAC-SHA256 RFC 7914: passwd, salt, 1         OK\n  PBKDF2-HMAC-SHA256 RFC 7914: Password, NaCl, 80000   OK\n  PBKDF2: long passphrase, 64-byte salt = plain HMAC chain OK\n  sealed key: master (spec vector)                     OK\n  sealed key: 100 file bytes (spec vector)             OK\n  sealed key: the spec file opens, key 00..1f recovered OK\n  sealed key: wrong passphrase rejected, nothing revealed OK\n  sealed key: damaged salt, nonce, key, tag, count, mark rejected OK\n  vault.id: 56 file bytes (spec vector)                OK\n  vault.id: opens with the passphrase, six distinct sub-keys OK\n  vault.id: wrong passphrase, damage, size, count, mark rejected OK\n  log record: bytes (spec vector, inbox.log)           OK\n  log record: round trip; other log name, other vault: tag OK\n  log record: truncated, damaged, oversized rejected   OK\n  log record: empty line, 8192-byte line; longer refused OK\n  sealed file: reference bytes (nonce 10..1b)          OK\n  sealed file: blocks written at any offset, in any order OK\n  sealed file: tag checked, content recovered; empty file OK\n  sealed file: damage, cut, no tag (.part), other vault rejected OK\n  sealed hand-off: reference bytes (eu to na, HELLO)   OK\n  sealed hand-off: keys of the target vault, round trip OK\n  sealed hand-off: damage, other passphrase, clear entry refused OK\nTRANSAT-WEB\n  page part: index, \"# Hi\", CRC-16 64d0 (spec vector)  OK\n  page part: round trip; status 1 and 2 carry no data  OK\n  page part: each malformed case rejected              OK\n  pages of 1, 512, 513 and 4096 bytes: 1, 1, 2 and 8 parts OK\n  assembler: parts in reverse order, duplicates        OK\n  assembler: another CRC or part count starts the page again OK\n  assembler: a fifth page drops the one fed least recently OK\n  assembler: CRC failure reported; a status part discards the page OK\n  page names [a-z0-9_-]{1,24}; page text: 1 to 4096 bytes of UTF-8 OK\n  markup: the 160-byte example of the spec, line by line OK\n  markup: every kind of line, link targets             OK\n  markup: console rendering of the example, control characters OK\n  HTML escaping: & < > \" ', invalid UTF-8, control characters OK\n  HTTP: GET and POST requests parsed, incomplete ones wait OK\n  HTTP: wrong Host 403, no Host 400, other methods 405, bad lengths OK\n  HTTP: a head of 8192 bytes without its end is refused (431) OK\n  form fields: percent-decoding, bounds, bad escapes, NUL, twice OK\n  gateway: GET / of an empty station, 2349 bytes, headers OK\n  gateway: POST without the token 403, unknown path 404, pieces, 8 KiB OK\n  web-get 10 (p2), web-page 11 (p3): routed M-frames, hand-off entries OK\n  web-get telegram reference (key 00..1f, eu -> na, web-get 2a, salt 01020304, ttl 7, @na index):\n  = XNEEE ETHEN TEMTA CJHSN 3ZXD6 7H6JO MY2XK YHJ6B A4XLE DE7J2 MEMUT RP +\n  web-get telegram vector: opened by na; by eu: tag    OK\n  --tg-encode web-get NAME, web-page NAME TEXT         OK\nTRANSAT-SCRIPT\n  script engine: Lua 5.4.9, script loaded, on_start called OK\n  events: on_message, on_link, on_tick, on_file, on_ack, on_page OK\n  events: on_command; on_page_request text, nil, bad values refused OK\n  bbs.send queues; bbs.status, bbs.page_get; 30 messages per minute OK\n  bbs.write, bbs.read: name rule, 64 KiB; bbs.page_publish OK\n  sandbox: no io, require, package, debug, dofile, loadfile, os.execute OK\n  sandbox: load refuses binary chunks, runs text       OK\n  instruction limit stops while true do end, also under pcall OK\n  memory limit stops a runaway table, the script stays loaded OK\n  an error is reported with its file and line, the station goes on OK\n  script reload: on_stop, a syntax error with its line, a corrected file OK\nSUCCESS: 0 failure(s)";
 const C_REF = (C_SELFTEST.match(/\n {2}([0-9a-f]{100,})\n/) || [])[1] || '';
 const C_VREF = (C_SELFTEST.match(/vision frame reference[^\n]*:\n {2}([0-9a-f]+)\n/) || [])[1] || '';
 const C_VDIGEST = (m => m && { n: +m[1], bytes: +m[2], sha: m[3] })(C_SELFTEST.match(/vision reference \(64x48 test card, 120-B chunks\): (\d+) chunks, (\d+) B, sha256\n {2}([0-9a-f]{64})/));
@@ -19608,6 +19752,29 @@ function runTests() {
   testsRun = true;
   const res = [], ok = (name, c) => res.push([name, !!c]), H = TC.toHex, E = s => TC.utf8.encode(s);
   const t0 = performance.now();
+  {
+    const output = [], station = new Node({ wall: () => 1700000000000, dirty() {}, clock: () => '',
+      ui: { printSegs(n, segs) { output.push(segs.map(s => s[0]).join('')); }, setPrompt() {} } }, 'eu', new Disk());
+    station.heard = new Map(); station.ln = { mode: 'binary' }; station.keys = TC.deriveKeys(new Uint8Array(32)); station.seqLoad();
+    station.handleCommand('.away @na On watch'); station.handleCommand('.me checks in'); station.handleCommand('.back');
+    const sent = station.disk.logs.get('sent.log') || [];
+    ok('Party line: routed presence and chat actions use ordinary frames', station.spool.length === 3 &&
+      station.spool.map(it => it.type).join() === [T.ALIVE, T.CHAT, T.ALIVE].join() &&
+      sent[0].endsWith(' to=na AWAY On watch') && sent[1].endsWith(' * eu checks in') && sent[2].endsWith(' BACK'));
+    station.handleCommand('.me @na'); station.handleCommand('.back extra'); station.handleCommand('.away ' + 'é'.repeat(510));
+    ok('Party line: no empty action, extra back argument or oversized UTF-8 notice sent', station.spool.length === 3);
+    const rt = { origin: 'na', dest: 'eu' };
+    station.showText(T.ALIVE, 1, 0, E('AWAY On watch'), rt);
+    station.showText(T.MAIL, 2, 1, E('private body'), rt);
+    station.handleCommand('.seen na');
+    const row = output[output.length - 1];
+    ok('Party line: local lookup keeps the status but not the mail body or sender time',
+      row.includes(`[who] na | last mail ${fmtTime(1700000000)}`) && row.endsWith(': AWAY On watch') &&
+      !row.includes('private body') && station.spool.length === 3);
+    for (let i = 0; i < 16; i++) station.showText(T.CHAT, i + 3, 0, E('Hello'), { origin: 'n' + i, dest: 'eu' });
+    station.handleCommand('.seen na');
+    ok('Party line: the oldest of 17 stations expires', output[output.length - 1].endsWith('no text received this session from na'));
+  }
   ok('CRC32("123456789") = cbf43926', TC.crc32(E('123456789')) === 0xCBF43926);
   ok('SHA-256("")', H(TC.sha256(new Uint8Array(0))) === 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
   ok('SHA-256("abc") FIPS 180-4', H(TC.sha256(E('abc'))) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
@@ -20150,6 +20317,8 @@ const GUIDES = {
         async g => { g.look(ui.els.eu.term); await g.cmd(eu, '2'); await g.wait(500); await g.cmd(eu, 'Hello from Europe, eu here.'); await g.until(T(na, /Hello from Europe/), 8000); }],
       ['na answers on the presence registry (5 = alive). The line monitor in the middle lists every frame and every ACK; the ones hit by noise are marked and sent again.',
         async g => { g.look(ui.els.na.term); await g.cmd(na, '5 NA operator - QRV 14.105 MHz'); await g.until(T(eu, /NA operator/), 8000); }],
+      ['Party line: na posts .away. On eu, .who reads the last reports without sending a single byte. These are receipt times, not a live connection list. Watch na check back in.',
+        async g => { await g.cmd(na, '.away Checking the antenna'); await g.until(T(eu, /AWAY Checking the antenna/), 8000); g.look(ui.els.eu.term); await g.cmd(eu, '.who'); await g.wait(1000); await g.cmd(na, '.back'); await g.until(T(eu, /\[ALIVE\].*: BACK/), 8000); }],
       ['A routed message: “mail @na” puts the origin, the destination and a hop limit in front of the text, so na shows “from eu”. Through relay offices the same message would cross several lines.',
         async g => { await g.cmd(eu, 'mail @na Routed hello'); await g.until(T(na, /from eu sent .*Routed hello/), 8000); }],
       ['A file leaves at the lowest priority, in 256-byte blocks closed by a SHA-256. An alert has priority 0: it overtakes the blocks that are still waiting.',

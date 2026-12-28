@@ -1414,6 +1414,12 @@ typedef struct {                           /* receiving side */
     unsigned      rep_updates, rep_blocks;
 } vrx_t;
 
+#define HEARD_MAX 16
+typedef struct {
+    char id[ID_MAX + 1], last[24], reported[24], status[MAX_RAW + 1];
+    uint8_t type;
+} heard_t;
+
 typedef struct {
     char           id[17];
     char           dir[24];            /* data_ID */
@@ -1443,6 +1449,8 @@ typedef struct {
     size_t         rxlen;
     double         last_rx;
     seen_t         seen;               /* replay window of the peer's sequence numbers */
+    heard_t        heard[HEARD_MAX];   /* local text deliveries, most recent first */
+    size_t         heard_n;
     int            seen_fd;            /* journal data_ID/seen, -1 = not open */
     size_t         seen_bytes;
     rx_file_t      in;
@@ -2988,6 +2996,28 @@ static void route_words(const route_t *rt, bool log, char *out, size_t cap)
                  rt->via[0] ? " via " : "", rt->via);
 }
 
+/* Use local reception time even for delayed telegrams. Only ALIVE is public
+ * status text: never copy mail, alerts or chat bodies into the roster. */
+static void heard_update(node_t *n, const route_t *rt, uint8_t type, const char *disp)
+{
+    const char *id = rt ? rt->origin : n->peer[0] ? n->peer : "?";
+    size_t i = 0;
+    heard_t h = {0};
+    while (i < n->heard_n && strcmp(n->heard[i].id, id)) i++;
+    if (i < n->heard_n) h = n->heard[i];
+    else if (n->heard_n < HEARD_MAX) n->heard_n++;
+    else i--;
+    memmove(n->heard + 1, n->heard, i * sizeof h);
+    strcpy(h.id, id);
+    fmt_time((uint32_t)time(NULL), h.last);
+    h.type = type;
+    if (type == T_ALIVE) {
+        strcpy(h.reported, h.last);
+        strcpy(h.status, disp);
+    }
+    n->heard[0] = h;
+}
+
 static void show_text(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const uint8_t *p, size_t len,
                       const route_t *rt)
 {
@@ -3005,6 +3035,7 @@ static void show_text(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const 
         how = "received";
     }
     sanitize_display(p, len, disp, sizeof disp);
+    heard_update(n, rt, type, disp);
     log_escape(p, len, esc, sizeof esc);
     fmt_time(ts, when);
     route_words(rt, false, who, sizeof who);
@@ -3243,6 +3274,7 @@ static void cmd_help(const node_t *n)
     }
     box_rule('-');
     box_text(A_DIM, "  Type a number or a command name. A number alone asks for the text.");
+    box_text(A_DIM, "  Party line: .away [reason] | .back | .me <action> | .who | .seen ID");
     box_text(A_DIM, "  Routed: mail @na Hello | alert @* Storm | file @na F | @- = not routed");
     box_text(A_DIM, "  Pages: page publish index F.gmi | page get @na index | page show na/index");
     box_text(A_DIM, n->vault.open ? "  Vault: read inbox 5 | read sent | export guide.txt copy.txt (decrypted)"
@@ -3399,6 +3431,53 @@ static void cmd_text(node_t *n, uint8_t type, const char *text)
         return;
     }
     text_send(n, type, dest, (const uint8_t *)text, len, &err);
+}
+
+/* Party-line shortcuts use ordinary text frames, including on older peers. */
+static const char *party_format(const node_t *n, const char *cmd, const char *arg,
+                                uint8_t *type, char out[MAX_TEXT + 1])
+{
+    int len;
+    *type = T_ALIVE;
+    if (!strcmp(cmd, ".me")) {
+        if (!*arg) return "usage: .me [@DEST] <action>";
+        *type = T_CHAT;
+        len = snprintf(out, MAX_TEXT + 1, "* %s %s", n->id, arg);
+    } else if (!strcmp(cmd, ".back")) {
+        if (*arg) return "usage: .back [@DEST]";
+        len = snprintf(out, MAX_TEXT + 1, "BACK");
+    } else {
+        len = snprintf(out, MAX_TEXT + 1, "AWAY%s%s", *arg ? " " : "", arg);
+    }
+    return len < 0 || len > (int)MAX_TEXT ? "party line: formatted text exceeds 1024 bytes" : NULL;
+}
+
+static bool party_command(node_t *n, const char *cmd, const char *arg)
+{
+    if (!strcmp(cmd, ".who") || !strcmp(cmd, ".seen")) {
+        bool one = !strcmp(cmd, ".seen");
+        if ((!one && *arg) || (one && strcmp(arg, "?") && !id_valid(arg, strlen(arg)))) {
+            con("[console] usage: .who | .seen ID (use ? for an unbound peer)");
+            return true;
+        }
+        for (size_t i = 0; i < n->heard_n; i++) {
+            const heard_t *h = &n->heard[i];
+            if (one && strcmp(h->id, arg)) continue;
+            con("[who] %s | last %s %s%s%s%s%s", h->id, type_name(h->type), h->last,
+                h->reported[0] ? " | alive " : "", h->reported, h->reported[0] ? ": " : "", h->status);
+            if (one) return true;
+        }
+        if (one || !n->heard_n) con("[who] no text received this session%s%s", one ? " from " : "", arg);
+        return true;
+    }
+    if (strcmp(cmd, ".me") && strcmp(cmd, ".away") && strcmp(cmd, ".back")) return false;
+    char db[ID_MAX + 1], text[MAX_TEXT + 1];
+    uint8_t type;
+    const char *err, *dest = route_dest(n, &arg, db, &err);
+    if (!err) err = party_format(n, cmd, arg, &type, text);
+    if (!err) text_send(n, type, dest, (const uint8_t *)text, strlen(text), &err);
+    if (err) con("[console] %s", err);
+    return true;
 }
 
 /* Metadata, 256-byte blocks, then end with SHA256, all at priority 3 */
@@ -3597,6 +3676,7 @@ static void handle_command(node_t *n, char *line)
         arg = line + strlen(line);
     }
     const char *cmd = line;
+    if (*cmd == '.' && party_command(n, cmd, arg)) return;
     if (!strcmp(cmd, "exit")) cmd = "quit";
     else if (!strcmp(cmd, "?") || !strcmp(cmd, "menu")) cmd = "help";
     for (size_t i = 0; i < MENU_N && !e; i++)
@@ -11132,7 +11212,20 @@ static void web_home(node_t *n, wbuf_t *out)
     snprintf(line, sizeof line, "%zu frame(s) waiting", n->spool_n);
     web_row(&b, "Spool", line);
     web_row(&b, "Vault", n->vault.open ? "open: what is stored is encrypted" : "none: stored in clear");
-    wb_str(&b, "</table>\n<h2>Received messages</h2>\n");
+    wb_str(&b, "</table>\n<h2>Party line</h2>\n<p>Last text received this session, not live connections. "
+           "? = unbound peer.\n");
+    if (n->heard_n) wb_str(&b, "<ul>\n");
+    for (size_t i = 0; i < n->heard_n; i++) {
+        const heard_t *h = &n->heard[i];
+        wb_fmt(&b, "<li>%s | last %s %s", h->id, type_name(h->type), h->last);
+        if (h->reported[0]) {
+            wb_fmt(&b, " | alive %s: ", h->reported);
+            wb_esc_str(&b, h->status);
+        }
+        wb_str(&b, "\n");
+    }
+    if (n->heard_n) wb_str(&b, "</ul>\n");
+    wb_str(&b, "<h2>Received messages</h2>\n");
 
     size_t k = web_log_tail(n, RX, sizeof RX / sizeof RX[0], msgs, ord, WEB_MSGS);
     if (!k) wb_str(&b, "<p class=d>None yet.\n");
@@ -11142,9 +11235,10 @@ static void web_home(node_t *n, wbuf_t *out)
 
     wb_str(&b, "<h2>Send</h2>\n<form method=post action=/send>");
     web_token_field(n, &b);
-    wb_str(&b, "\n<select name=t><option>mail<option>bulletin<option>alert<option>alive<option>chat</select>\n"
+    wb_str(&b, "\n<select name=t><option>mail<option>bulletin<option>alert<option>alive<option>chat"
+           "<option>.away<option>.back<option>.me</select>\n"
            "<input name=to size=12 maxlength=16 placeholder=\"to (optional)\">\n"
-           "<input name=m maxlength=1024 required placeholder=Message>\n<button>Send</button></form>\n");
+           "<input name=m maxlength=1024 placeholder=\"Message (.back: leave blank)\">\n<button>Send</button></form>\n");
     k = web_log_tail(n, TX, 1, msgs, ord, WEB_SENT);
     if (k) wb_str(&b, "<ul class=d>\n");
     for (size_t i = k; i-- > 0;) {
@@ -11297,36 +11391,41 @@ static void web_page_view(node_t *n, const char *ref, wbuf_t *out)
     secure_zero(text, sizeof text);
 }
 
-/* POST /send: t = mail|bulletin|alert|alive|chat, to = destination (optional), m = text */
+/* POST /send: a text type or a party-line shortcut, optional destination and text */
 static void web_post_send(node_t *n, const hreq_t *r, wbuf_t *out)
 {
     static const uint8_t TYPES[] = { T_MAIL, T_BULLETIN, T_ALERT, T_ALIVE, T_CHAT };
-    char t[12], to[ID_MAX + 2], m[MAX_TEXT + 1];
+    char t[12], to[ID_MAX + 2], m[MAX_TEXT + 1], formatted[MAX_TEXT + 1];
     const char *why = NULL, *dest = n->dest[0] ? n->dest : NULL;
     uint8_t type = 0;
     long tl = form_field(r->body, r->blen, "t", t, sizeof t), dl = form_field(r->body, r->blen, "to", to, sizeof to);
     long ml = form_field(r->body, r->blen, "m", m, sizeof m);
+    bool party = tl > 0 && (!strcmp(t, ".away") || !strcmp(t, ".back") || !strcmp(t, ".me"));
     for (size_t i = 0; i < sizeof TYPES; i++)
         if (tl > 0 && !strcmp(t, type_name(TYPES[i]))) type = TYPES[i];
     while (ml > 0 && m[ml - 1] == ' ') m[--ml] = '\0';
     for (long i = 0; i < ml; i++)
         if ((uint8_t)m[i] < 0x20 || m[i] == 0x7F) m[i] = ' ';
-    if (!type)
-        why = "field t: mail, bulletin, alert, alive or chat is expected";
+    if (!type && !party)
+        why = "field t: expected mail, bulletin, alert, alive, chat, .away, .back or .me";
     else if (dl == -2 || (dl > 0 && !route_all(to) && strcmp(to, "-") != 0 && !id_valid(to, (size_t)dl)))
         why = "field to: a station name, * for every station, or nothing";
     else if (dl > 0 && !strcmp(to, n->id))
         why = "field to: the destination is this station";
-    else if (ml < 1)
+    else if (ml < 0 || (!party && !ml))
         why = ml == -2 ? "field m: malformed, or longer than 1024 bytes" : "field m: the text is missing";
+    else if (party)
+        why = party_format(n, t, m, &type, formatted);
     if (why) {
         web_error(out, 400, why);
     } else {
         if (dl > 0) dest = strcmp(to, "-") ? to : NULL;
-        if (text_send(n, type, dest, (const uint8_t *)m, (size_t)ml, &why)) web_redirect(out);
+        const char *text = party ? formatted : m;
+        if (text_send(n, type, dest, (const uint8_t *)text, strlen(text), &why)) web_redirect(out);
         else web_error(out, 503, why);
     }
     secure_zero(m, sizeof m);
+    secure_zero(formatted, sizeof formatted);
 }
 
 /* POST /get: s = station (optional), n = page name */

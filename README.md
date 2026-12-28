@@ -1,6 +1,6 @@
 <div align="center">
 
-[![TransatBBS — peer-to-peer BBS for slow and noisy links](assets/og-image.png)](https://maxdrlove.github.io/TransatBBS/)
+[![TransatBBS — Stay in touch without the Internet. Two stations linked by a relay and a party-line console.](assets/og-image.png)](https://maxdrlove.github.io/TransatBBS/)
 
 # TransatBBS
 
@@ -143,6 +143,7 @@ Two computers over a serial cable (or two USB adapters and a null-modem cable):
 |  0  quit                   stop the node (spool is kept)                   |
 +----------------------------------------------------------------------------+
 |  Type a number or a command name. A number alone asks for the text.        |
+|  Party line: .away [reason] | .back | .me <action> | .who | .seen ID       |
 |  Routed: mail @na Hello | alert @* Storm | file @na F | @- = not routed    |
 |  Pages: page publish index F.gmi | page get @na index | page show na/index |
 |  Logs: read inbox 5 | read sent | export guide.txt copy.txt                |
@@ -152,6 +153,32 @@ Two computers over a serial cable (or two USB adapters and a null-modem cable):
 Type a number or a name: `4 Gale expected tonight`, `mail Hello`, `7 guide.txt`, `1` for the status panel.
 A number alone asks for the text (Ctrl-D cancels). Received files land in `data_ID/files/`, logs in `data_ID/*.log`
 (`read inbox` shows them).
+
+### Party line
+
+Inspired by [Eggdrop's party line](https://docs.eggheads.org/using/partyline.html), these dot commands work
+in the C console and the [offline simulator](https://maxdrlove.github.io/TransatBBS/). No IRC server or new
+frame type is needed. Try this with two stations, waiting for each notice to arrive:
+
+```text
+eu> .away @na Checking the antenna
+na> .who
+eu> .me @na switches to the spare
+na> .seen eu
+eu> .back @na
+```
+
+- `.away [reason]` and `.back` queue `alive` notices (`AWAY` or `BACK`, priority 2). `.me <action>`
+  queues a `chat` line such as `* eu switches to the spare` (priority 1). Normal routing applies:
+  put `@ID`, `@*` or `@-` before the text, or use the station default. The formatted text must fit in 1024 bytes.
+- `.who` lists the last 16 distinct sources of locally delivered text, newest first. `.seen ID` looks up one.
+  Neither sends traffic. A routed message uses its reported origin; a direct line uses `--peer`, or `?`
+  when unbound (`.seen ?`). The list resets on station restart; normal logs and queued frames are unchanged.
+- The times are **local receipt times**, not proof of identity or a live connection. The last `alive` report
+  keeps its own timestamp even after a newer chat or mail. Only the report text appears in the list.
+  Notices can be delayed. There is no polling or automatic reply.
+- With `--web PORT`, refresh the station page for the roster. Choose `.away`, `.back` (empty message)
+  or `.me` in **Send** and put any destination in the separate **to** field.
 
 ## Relay offices and routed messages
 

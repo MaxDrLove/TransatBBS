@@ -168,6 +168,24 @@ check eu.log "\[CHAT\] .*Hello operator" 15
 check eu.log "\[console\] cancelled" 5
 check eu.log "unknown command: frobnicate" 5
 [ "$(grep -c 'ALERT' na.log)" = 1 ] && pass "cancelled alert was not sent" || fail "alert count"
+echo ".who" >&4
+check na.log "\[who\] \? .*alive .*: eu operator - QRV" 5
+echo ".away @na Checking line" >&3
+check na.log "\[ALIVE\] .*from eu .*: AWAY Checking line" 10
+echo ".me @na switches to backup" >&3
+check na.log "\[CHAT\] .*from eu .*: \* eu switches to backup" 10
+echo ".seen eu" >&4
+check na.log "\[who\] eu \| last chat .*alive .*: AWAY Checking line" 5
+echo ".back @na" >&3
+check na.log "\[ALIVE\] .*from eu .*: BACK" 10
+echo ".who" >&4
+check na.log "\[who\] eu \| last alive .*: BACK" 5
+echo ".me @na" >&3
+echo ".back extra" >&3
+echo ".seen missing" >&3
+check eu.log "usage: \.me" 5
+check eu.log "usage: \.back" 5
+check eu.log "no text received this session from missing" 5
 
 echo "== 2. files without noise: exact 200 KiB limit, refusal above it, text"
 echo "file toobig.bin" >&3
@@ -1030,6 +1048,18 @@ status_is h3.txt 403 "POST without the session token refused"
 http_post h4.txt "$WP" /send "t=mail&to=&m=Hello+from+the+browser&k=$TOKEN"
 status_is h4.txt 303 "POST /send with the token"
 check na.log "\[MAIL\] .*Hello from the browser" 20
+http_post away.txt "$WP" /send "t=.away&to=na&m=On+break&k=$TOKEN"
+status_is away.txt 303 "gateway party-line away"
+check na.log "\[ALIVE\] .*from eu .*: AWAY On break" 10
+http_post back.txt "$WP" /send "t=.back&m=&k=$TOKEN"
+status_is back.txt 303 "gateway party-line back without text"
+check na.log "\[ALIVE\] .*: BACK" 10
+http_post action.txt "$WP" /send "t=.me&m=&k=$TOKEN"
+status_is action.txt 400 "gateway refuses an empty action"
+echo ".away <watch>" >&4
+check eu.log "\[ALIVE\] .*: AWAY <watch>" 10
+http_get party.txt "$WP" /
+check party.txt "na \| last alive .*: AWAY &lt;watch&gt;" 2
 http_get h5.txt "$WP" /page/-/index
 status_is h5.txt 200 "GET /page/-/index"
 grep -q "Station NA" h5.txt && grep -q "<li>" h5.txt && pass "published page rendered as HTML" || fail "page not rendered"

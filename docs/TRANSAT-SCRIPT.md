@@ -99,7 +99,9 @@ files are sealed.
 - `script` shows the script file, the event functions it defines, its
   memory, and its last error.
 - `script reload` loads the file again (`on_stop`, then `on_start`).
-- A line that is not a station command is offered to `on_command`.
+- A line that is not a station command is offered to `on_command`. The built-in
+  `.who`, `.seen`, `.away`, `.back` and `.me` commands take precedence. Incoming
+  party-line notices and actions reach `on_message` as ordinary `alive` and `chat` messages.
 
 ## 6. Examples
 

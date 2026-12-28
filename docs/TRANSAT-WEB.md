@@ -154,12 +154,16 @@ station and the page name.
 
 | Request | Answer |
 | --- | --- |
-| `GET /` | the station page: status, last messages, send form, pages |
+| `GET /` | the station page: status, party-line roster (last 16 text sources this session), last messages, send form, pages |
 | `GET /page/STATION/NAME` | a received page; `GET /page/-/NAME` a published one |
-| `POST /send` | fields `t` (mail, bulletin, alert, alive, chat), `to` (optional destination), `m` (text): queues the message, then redirects to `/` |
+| `POST /send` | fields `t` (mail, bulletin, alert, alive, chat, `.away`, `.back`, `.me`), `to` (optional destination), `m` (text, empty for `.back`, optional reason for `.away`): queues the message, then redirects to `/` |
 | `POST /get` | fields `s` (optional station), `n` (page name): queues a web-get, then redirects to `/` |
 
-*Informative:* the station page is about 3 KiB of HTML and CSS, with no
+The `m` field must be present even when empty. Party-line shortcuts produce
+ordinary `alive` or `chat` frames. The roster shows local receipt times and
+the latest `alive` report, not live connections. `?` means an unbound peer.
+
+*Informative:* the station page starts at about 3 KiB of HTML and CSS, with no
 JavaScript. A link to a page that is not there yet becomes a button that
 asks for it.
 
