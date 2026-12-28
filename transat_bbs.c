@@ -3652,6 +3652,14 @@ static void vsend(node_t *n, unsigned type, unsigned flags, const uint8_t *pay, 
     }
 }
 
+/* V_STOP is not acknowledged: two copies, so that one lost frame does not
+ * leave the receiver waiting for a stream that has ended */
+static void vsend_stop(node_t *n)
+{
+    vsend(n, V_STOP, 0, NULL, 0, 0);
+    if (n->link_up) vsend(n, V_STOP, 0, NULL, 0, 0);
+}
+
 static void vrx_feed(node_t *n, unsigned stream, const uint8_t salt[4], unsigned kind, const uint8_t *extra,
                      size_t elen)
 {
@@ -3695,7 +3703,7 @@ static void vtx_new_ids(vtx_t *v)
 static void vtx_open(node_t *n, unsigned mode, const char *name)
 {
     vtx_t *v = &n->vtx;
-    if (v->active && n->link_up) vsend(n, V_STOP, 0, NULL, 0, 0);
+    if (v->active && n->link_up) vsend_stop(n);
     vtx_free(v);
     memset(v, 0, sizeof *v);
     v->fd = -1;
@@ -4215,6 +4223,7 @@ static void vision_rx_frame(node_t *n, const uint8_t *b, size_t total)
     }
     if (!r->active || r->stream != stream) {
         static const uint8_t zero[4] = { 0, 0, 0, 0 };
+        if (type == V_STOP) return;                  /* second copy, or a stream we never had */
         if (now - r->last_restart > 3.0) {
             r->last_restart = now;
             vrx_feed(n, stream, zero, VK_RESTART, NULL, 0);
@@ -4654,7 +4663,7 @@ static void vision_tick(node_t *n)
 
 static void vision_close(node_t *n)
 {
-    if (n->vtx.active && n->link_up) vsend(n, V_STOP, 0, NULL, 0, 0);
+    if (n->vtx.active && n->link_up) vsend_stop(n);
     vtx_close(n);
     if (n->vrx.dirty) pgm_save(n, "last", &n->vrx.img, false);
 }
@@ -4683,7 +4692,7 @@ static void cmd_vision(node_t *n, const char *arg)
             return;
         }
         con("[vision] %s stopped", n->vtx.name);
-        if (n->link_up) vsend(n, V_STOP, 0, NULL, 0, 0);
+        if (n->link_up) vsend_stop(n);
         vtx_close(n);
     } else if (!strcmp(word, "show")) {
         char title[96];
@@ -6127,10 +6136,8 @@ static void morse_queued(node_t *n, const spool_item_t *it)
 
 static void m_type_upper(unsigned type, char out[16])
 {
-    const char *s = type_name(type);
-    size_t i = 0;
-    for (; s[i] && i < 15; i++) out[i] = (char)toupper((unsigned char)s[i]);
-    out[i] = '\0';
+    snprintf(out, 16, "%s", type_name(type));
+    for (char *p = out; *p; p++) *p = (char)toupper((unsigned char)*p);
 }
 
 /* Writes data_ID/NAME atomically: tmp file, fsync, rename (mode 0600) */
