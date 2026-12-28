@@ -883,6 +883,7 @@ with parity, its ACK 21 letters. The same mail as a V1.1 frame (87 B, ACK 66 B) 
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <termios.h>
@@ -6592,25 +6593,68 @@ static int m_send_text(node_t *n, const char *t, size_t len)
     return 0;
 }
 
-/* Keyed line: one transition per key down / key up, no wait after the last element */
+/* Keyed line timing. Some systems oversleep by tens of milliseconds (virtual
+ * machines, timer coalescing: 40 ms on average and up to 85 ms measured on a
+ * macOS CI runner, against a 48 ms dit at 25 WPM). The key sleeps until a
+ * learnt margin before each edge, then yields until the edge itself. */
+static double g_key_slack = 0.002;
+
+static void key_slack_learn(double over)
+{
+    double s = over * 1.25 + 0.0005;
+    if (s > 0.25) s = 0.25;
+    if (s > g_key_slack) {
+        g_key_slack = s;                                /* grow at once */
+    } else {
+        g_key_slack *= 0.99;                            /* shrink slowly */
+        if (g_key_slack < s) g_key_slack = s;
+        if (g_key_slack < 0.001) g_key_slack = 0.001;
+    }
+}
+
+static void key_calibrate(void)
+{
+    g_key_slack = 0.001;
+    for (int i = 0; i < 6 && !g_quit; i++) {
+        double t0 = now_mono();
+        sleep_sec(0.01);
+        key_slack_learn(now_mono() - t0 - 0.01);
+    }
+}
+
+static void m_wait_precise(double t)
+{
+    double left = t - now_mono();
+    if (left > g_key_slack) {
+        double want = left - g_key_slack, t0 = now_mono();
+        con_wait(want);
+        key_slack_learn(now_mono() - t0 - want);
+    }
+    while (!g_quit && now_mono() < t) sched_yield();
+}
+
+/* Keyed line: one transition per key down / key up, no wait after the last
+ * element. Each element and gap is timed from the actual previous edge, so a
+ * late edge never shortens the next element. */
 static int m_send_keyed(node_t *n, const char *t, size_t len)
 {
-    double dit = morse_dit(n->wpm), at = now_mono();
+    double dit = morse_dit(n->wpm), edge = now_mono(), gap = 0.0;
     for (size_t i = 0; i < len; i++) {
         const char *code = morse_code_of((unsigned char)t[i]);
         if (!code) {
-            at += (t[i] == ' ' ? 4.0 : t[i] == '\n' ? 7.0 : 0.0) * dit;
+            gap += (t[i] == ' ' ? 4.0 : t[i] == '\n' ? 7.0 : 0.0) * dit;
             continue;
         }
         for (size_t e = 0; code[e]; e++) {
-            m_wait_until(at);
+            m_wait_precise(edge + gap);
             if (g_quit || !n->link_up || m_key(n, true) != 0) return -1;
-            at += (code[e] == '-' ? 3.0 : 1.0) * dit;
-            m_wait_until(at);
+            edge = now_mono();
+            m_wait_precise(edge + (code[e] == '-' ? 3.0 : 1.0) * dit);
             if (!n->link_up || m_key(n, false) != 0) return -1;
-            at += dit;
+            edge = now_mono();
+            gap = dit;
         }
-        at += 2.0 * dit;
+        gap = 3.0 * dit;
     }
     return 0;
 }
@@ -6917,6 +6961,7 @@ static void morse_link_up(node_t *n)
     mp_reset(&n->mp);
     ook_init(&n->ook_rx, n->wpm, now);
     n->m_last_act = now;
+    if (n->ook) key_calibrate();
     if (n->ook && n->mode == MODE_SERIAL) {
         g_key_fd = n->link_fd;
         g_key_bit = n->key_line;

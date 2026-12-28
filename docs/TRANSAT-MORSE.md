@@ -224,6 +224,11 @@ A key can travel on paper, by courier or in a sealed envelope.
     - a mark over 8 dits means an idle or stuck line and gives `?`.
   - The dit length adapts with quarter weight, kept within 0.5x to 2x of
     nominal.
+  - The sender times each element and gap from its actual previous edge, so
+    a late edge never shortens the next element. It sleeps until a learnt
+    margin before each edge, then yields until the edge (*informative*: this
+    keeps the edges within a few milliseconds on hosts whose sleeps
+    overshoot by tens of milliseconds).
   - Echo and collisions:
     - transitions received while sending are discarded;
     - the decoder is reset after each transmission.

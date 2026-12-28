@@ -16,7 +16,7 @@ before it can be trusted?
 - Throughput computed with the PARIS timing standard.
 - Each change validated with the test suites (see *Validation*).
 
-**Result.** 22 findings. 17 are fixed in **V1.2** by the new **TRANSAT-MORSE**
+**Result.** 23 findings. 18 are fixed in **V1.2** by the new **TRANSAT-MORSE**
 line encoding ([specification](TRANSAT-MORSE.md)) and by robustness fixes. 1
 is mitigated by documentation. 4 stay open on the roadmap.
 
@@ -46,6 +46,7 @@ is mitigated by documentation. 4 stay open on the roadmap.
 | 20 | Hardware | Medium | No safe way to key or sense a DC telegraph loop | Fixed |
 | 21 | Routing | Medium | No multi-hop relay between telegraph offices | Open (manual relay works) |
 | 22 | Privacy | Low | Data and logs stored in clear | Open |
+| 23 | Timing | High | Keyed elements collapse on hosts whose sleeps overshoot | Fixed |
 
 ## Details
 
@@ -255,6 +256,28 @@ senses it. See *Hardware* below.
 
 Spool, logs and received files are stored in clear on the station disk.
 
+### 23. Keying precision on coarse timers — High — fixed
+
+- **Finding.** Found during V1.2 validation. The keyed line first slept
+  until absolute deadlines. Some hosts oversleep by tens of milliseconds:
+  virtual machines, timer coalescing, a loaded field laptop. A late edge then
+  shortens the next element by the same amount. A probe on the macOS CI
+  runner measured `nanosleep(48 ms)` overshooting by 40 ms on average and up
+  to 85 ms, against 0.1 ms on Linux. At 25 WPM a dit lasts 48 ms, so gaps fell
+  to 0 ms, transitions arrived in pairs, and no frame decoded at all.
+- **Fix.**
+  - Each element and gap is timed from the actual previous edge, so a late
+    edge can lengthen an element but never shorten the next one.
+  - The key sleeps until a learnt margin before each edge, then yields until
+    the edge itself.
+  - The margin is calibrated when the line comes up. It grows at once after
+    a late wake-up and shrinks slowly.
+- **Measured.** On the same macOS runner the timing error fell from 33 ms to
+  0.4–2.5 ms on average, with no collapsed gaps. The keyed test then passed
+  with no retransmission; Reed-Solomon absorbed the one stray glitch. The
+  price is CPU time spent yielding during the last margin before each edge:
+  about 1 ms on Linux, the whole element on hosts that oversleep badly.
+
 ## Field checklist (*informative*)
 
 1. **Before.**
@@ -309,7 +332,8 @@ Measured on the V1.2 code. Every item passed.
   - section 8: two `--paper` stations. The telegrams carry 2 miscopied letters; the ACK telegrams come back
     and the spool ends empty. The section also round-trips `--tg-encode`/`--tg-decode`, rejects a wrong key,
     round-trips the paper key with a miscopied letter, and refuses to overwrite a key;
-  - section 9: a keyed (OOK) line over TCP at 25 WPM, with a mail and its ACK each way.
+  - section 9: a keyed (OOK) line over TCP at 25 WPM, with a mail and its ACK each way. It also passes on
+    the macOS runner, whose sleeps overshoot by up to 85 ms (finding 23).
 - **Fuzzing.** `tests/fuzz.c` adds the Morse text path, `copy`, the OOK decoder, the RS and paper-key
   decoders and the LZ77 inflater. It ran 30,000 iterations clean under UBSan locally; CI runs it under ASan
   and UBSan.
