@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  posix:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86-64, os: ubuntu-latest }
+          - { name: Linux ARM64 (Raspberry Pi class), os: ubuntu-24.04-arm }
+          - { name: macOS, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build (spec command, warnings are errors)
+        run: cc -std=c11 -O2 -pthread -Wall -Wextra -Werror -o transat_bbs transat_bbs.c
+      - name: Self-tests (RFC 8439, FIPS 180-4, RFC 4231, CRC, LZ77, frames, VISION)
+        run: ./transat_bbs --selftest
+      - name: End-to-end over TCP 127.0.0.1 (messages, files, noise, spool, VISION)
+        run: bash tests/loopback.sh ./transat_bbs
+      - name: Console in a pseudo-terminal
+        run: make console-test
+      - name: Interoperability with the JavaScript implementation of index.html
+        run: node tests/interop.js index.html ./transat_bbs
+
+  sanitizers:
+    name: Fuzzing with ASan + UBSan, strict warnings
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Strict warnings (gcc and clang)
+        run: |
+          for cc in gcc clang; do
+            for o in -O0 -O2 -O3 -Os; do
+              $cc -std=c11 $o -pthread -Wall -Wextra -Wshadow -Wformat=2 -Werror -o /dev/null transat_bbs.c
+            done
+          done
+      - name: Fuzz the receive path (BBS and VISION frames)
+        run: make fuzz CC=clang
+
+  windows:
+    name: Windows (Cygwin)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: C:\cygwin\bin\bash.exe --noprofile --norc -eo pipefail -o igncr '{0}'
+    steps:
+      - run: git config --global core.autocrlf false
+        shell: pwsh
+      - uses: actions/checkout@v4
+      - uses: cygwin/cygwin-install-action@v4
+        with:
+          packages: gcc-core make diffutils gawk
+      - name: Build
+        run: |
+          export PATH=/usr/bin:$PATH
+          cd "$(cygpath -u "$GITHUB_WORKSPACE")"
+          gcc -std=c11 -O2 -pthread -Wall -Wextra -Werror -o transat_bbs transat_bbs.c
+      - name: Self-tests
+        run: |
+          export PATH=/usr/bin:$PATH
+          cd "$(cygpath -u "$GITHUB_WORKSPACE")"
+          ./transat_bbs --selftest
+      - name: End-to-end over TCP 127.0.0.1
+        run: |
+          export PATH=/usr/bin:$PATH
+          cd "$(cygpath -u "$GITHUB_WORKSPACE")"
+          bash tests/loopback.sh ./transat_bbs

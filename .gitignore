@@ -1,0 +1,27 @@
+# Secrets: a pre-shared key must never be published
+*.key
+secret*
+
+# Node data (spool, received files, images, logs)
+data_*/
+
+# Build products
+transat_bbs
+transat_bbs.exe
+pty_drive
+pty_drive.exe
+fuzzer
+fuzzer.exe
+*.o
+*.obj
+*.dSYM/
+selftest.txt
+dist/
+
+# Test and editor leftovers
+*.fifo
+*.part
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

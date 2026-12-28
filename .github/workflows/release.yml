@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. v1.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  linux:
+    name: Linux static binaries (x86-64, ARM64, ARMv7)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Install zig (static musl cross-compiler) and qemu
+        run: |
+          python3 -m pip install --user ziglang==0.17.1
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user
+      - name: Build and test
+        run: |
+          set -e
+          mkdir -p dist
+          for t in x86_64:x86_64-linux-musl aarch64:aarch64-linux-musl armv7:arm-linux-musleabihf; do
+            arch=${t%%:*}; target=${t#*:}
+            python3 -m ziglang cc -target "$target" -std=c11 -O2 -pthread -Wall -Wextra -Werror \
+              -o transat_bbs transat_bbs.c
+            case $arch in
+              x86_64)  ./transat_bbs --selftest | tail -n 1 ;;
+              aarch64) qemu-aarch64 ./transat_bbs --selftest | tail -n 1 ;;
+              armv7)   qemu-arm ./transat_bbs --selftest | tail -n 1 ;;
+            esac
+            d="transat_bbs-$TAG-linux-$arch"
+            mkdir -p "$d"
+            cp transat_bbs README.md LICENSE "$d/"
+            tar -czf "dist/$d.tar.gz" "$d"
+            rm -rf "$d" transat_bbs
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+
+  macos:
+    name: macOS universal binary (Apple silicon + Intel)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Build and test
+        run: |
+          set -e
+          cc -std=c11 -O2 -pthread -Wall -Wextra -Werror -arch arm64 -arch x86_64 -o transat_bbs transat_bbs.c
+          lipo -info transat_bbs
+          ./transat_bbs --selftest | tail -n 1
+          d="transat_bbs-$TAG-macos-universal"
+          mkdir -p "$d" dist
+          cp transat_bbs README.md LICENSE "$d/"
+          tar -czf "dist/$d.tar.gz" "$d"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*
+
+  windows:
+    name: Windows x86-64 (Cygwin build, transat_bbs.exe)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: C:\cygwin\bin\bash.exe --noprofile --norc -eo pipefail -o igncr '{0}'
+    steps:
+      - run: git config --global core.autocrlf false
+        shell: pwsh
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: cygwin/cygwin-install-action@v4
+        with:
+          packages: gcc-core zip
+      - name: Build, test and assemble
+        run: |
+          export PATH=/usr/bin:$PATH
+          cd "$(cygpath -u "$GITHUB_WORKSPACE")"
+          gcc -std=c11 -O2 -pthread -Wall -Wextra -Werror -o transat_bbs.exe transat_bbs.c
+          strip transat_bbs.exe
+          ./transat_bbs.exe --selftest | tail -n 1
+          d="transat_bbs-$TAG-windows-x86_64"
+          mkdir -p "$d" dist
+          cp transat_bbs.exe /usr/bin/cygwin1.dll LICENSE "$d/"
+          cp packaging/windows/demo.cmd packaging/windows/README.txt "$d/"
+          cyg=$(uname -r | sed 's/(.*//')
+          printf '%s\r\n' \
+            "cygwin1.dll is part of Cygwin $cyg (https://cygwin.com)." \
+            "It is distributed under the GNU Lesser General Public License version 3" \
+            "(https://www.gnu.org/licenses/lgpl-3.0.html). Its complete corresponding" \
+            "source code is available from the Cygwin project:" \
+            "  https://cygwin.com/git/?p=newlib-cygwin.git (tag cygwin-$cyg)" \
+            "  https://mirrors.kernel.org/sourceware/cygwin/x86_64/release/cygwin/" \
+            "TransatBBS itself is MIT-licensed (see LICENSE)." > "$d/CYGWIN-LICENSE.txt"
+      - name: The packaged exe runs without Cygwin on the PATH
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Windows\system32;C:\Windows"
+          $d = Get-ChildItem -Directory -Filter "transat_bbs-*-windows-x86_64" | Select-Object -First 1
+          $out = & "$($d.FullName)\transat_bbs.exe" --selftest
+          $out | Select-Object -Last 1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Zip
+        run: |
+          export PATH=/usr/bin:$PATH
+          cd "$(cygpath -u "$GITHUB_WORKSPACE")"
+          d="transat_bbs-$TAG-windows-x86_64"
+          zip -r -9 "dist/$d.zip" "$d"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  publish:
+    name: Publish the GitHub release
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+          notes=$(mktemp)
+          {
+            echo "## TransatBBS $TAG"
+            echo
+            echo "Peer-to-peer BBS for slow or noisy links (C11 + POSIX), now with **TRANSAT-VISION**:"
+            echo "progressive images and 8x8 motion video down to 25 bit/s."
+            echo
+            echo "| File | Platform |"
+            echo "|---|---|"
+            echo "| \`transat_bbs-$TAG-windows-x86_64.zip\` | Windows 10/11 x64: unzip, double-click \`demo.cmd\` |"
+            echo "| \`transat_bbs-$TAG-linux-x86_64.tar.gz\` | Linux x86-64, static (any distribution, WSL) |"
+            echo "| \`transat_bbs-$TAG-linux-aarch64.tar.gz\` | Linux ARM64: Raspberry Pi 3/4/5 with a 64-bit OS |"
+            echo "| \`transat_bbs-$TAG-linux-armv7.tar.gz\` | Linux ARMv7: Raspberry Pi 2/3/4 with a 32-bit OS |"
+            echo "| \`transat_bbs-$TAG-macos-universal.tar.gz\` | macOS, Apple silicon and Intel (unsigned: right-click > Open, or \`xattr -d com.apple.quarantine transat_bbs\`) |"
+            echo
+            echo "Check the downloads with \`SHA256SUMS.txt\`. Every binary passed \`--selftest\` in CI."
+            echo "Web demonstrator: https://maxdrlove.github.io/TransatBBS/"
+            echo
+            echo "> Prototype, not certified security. Read the limits in the README before any real use."
+          } > "$notes"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "TransatBBS $TAG" --notes-file "$notes"
+          fi
