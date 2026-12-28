@@ -18809,7 +18809,7 @@ function build() {
   const step = (t, html, id) => `<div class="stage-step"${id ? ` id="${id}"` : ''}><b>${t}</b><div class="hexdump" style="margin-top:4px">${html}</div></div>`;
   let h = step(`0. Keys derived from ${ref ? 'the test key 00..1f' : `${eu.ln.keyName} (simulation): sending keys of eu`}`,
     ref ? `encryption = SHA256("TRANSAT-BBS/1.1/chiffrement" ‖ key) = ${TC.toHex(keys.enc)}\nMAC        = SHA256("TRANSAT-BBS/1.1/authentification" ‖ key) = ${TC.toHex(keys.mac)}\n` +
-      '<span class="hint">The two labels are wire constants of protocol V1.1, kept in their original French (“chiffrement” = encryption, “authentification” = authentication).</span>'
+      '<span class="hint" style="word-break:normal;overflow-wrap:break-word">The two labels are wire constants of protocol V1.1, kept in their original French (“chiffrement” = encryption, “authentification” = authentication).</span>'
       : sim.bound ? `SHA256(label ‖ key ‖ "eu" ‖ 00 ‖ "${eu.peerId}"): keys of the direction eu → ${eu.peerId} (values not shown)` : 'SHA256(label ‖ key): V1.2 keys, no --peer (values not shown)', 'bStep0');
   h += step(`1. Plaintext: ${plain.length} bytes` + (dest ? ` = routing header (${hd.length} B: ttl ${ttl}, from ${esc(origin)} to ${esc(dest)}) + ${type === T.WEB_PAGE ? 'page part' : 'text'} (${body.length} B)` : '') + webNote,
     (type === T.WEB_PAGE ? legendOf(webLayoutOf(plain, hd.length)) + hexdumpHtml(plain, (dest ? [['routing header', 0, hd.length, 'f-nonce']] : []).concat(webLayoutOf(plain, hd.length))) :
