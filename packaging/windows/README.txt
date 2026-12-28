@@ -71,6 +71,9 @@ Light pages and scripts (V1.3):
                                    run one Lua script from the scripts folder
   Network: .bots | .bottree | .botinfo [@ID] | .motd [@ID] | .uptime
   .note @na TEXT sends mail; .banner TEXT sends a bulletin to all stations.
+  More: .msg @na TEXT (chat to one station) | .whois ID | .whoami | .time
+  .ignore ID hides chat and presence | .trace [@ID] round trip | .history [N]
+  .help lists every dot command and which ones use the line.
   Other scripts: beacon.lua, board.lua, station.lua (.setmotd), handover.lua
   (.handover), remind.lua (.remind), poll.lua (.poll).
 See docs\TRANSAT-WEB.md and docs\TRANSAT-SCRIPT.md.

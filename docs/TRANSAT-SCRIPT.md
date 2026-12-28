@@ -101,9 +101,12 @@ files are sealed.
 - `script reload` loads the file again (`on_stop`, then `on_start`).
 - A line that is not a station command is offered to `on_command`. The built-in
   `.who`, `.seen`, `.away`, `.back`, `.me`, `.bots`, `.bottree`, `.botinfo`,
-  `.uptime`, `.motd`, `.note` and `.banner` commands take precedence. Incoming
-  party-line notices and actions reach `on_message` as ordinary `alive` and `chat` messages.
-  Notes and banners arrive as `mail` and `bulletin`. Remote text never triggers `on_command`.
+  `.uptime`, `.motd`, `.note`, `.banner`, `.msg`, `.whoami`, `.whois`,
+  `.ignore`, `.ignores`, `.unignore`, `.trace`, `.history`, `.time` and `.help`
+  commands take precedence (`.help` lists them). Incoming
+  party-line notices and actions reach `on_message` as ordinary `alive` and `chat` messages,
+  even from a station hidden with `.ignore`.
+  Notes, banners and `.msg` lines arrive as `mail`, `bulletin` and `chat`. Remote text never triggers `on_command`.
 
 ## 6. Examples
 

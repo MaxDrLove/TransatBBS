@@ -146,6 +146,7 @@ Two computers over a serial cable (or two USB adapters and a null-modem cable):
 |  Party line: .away [reason] | .back | .me <action> | .who | .seen ID       |
 |  Network: .bots | .bottree | .botinfo [@ID] | .uptime | .motd [@ID]        |
 |  Messages: .note @ID <text> | .banner <text> (all stations)                |
+|  More: .msg @ID <text> | .whois ID | .ignore ID | .trace [@ID] | .help     |
 |  Routed: mail @na Hello | alert @* Storm | file @na F | @- = not routed    |
 |  Pages: page publish index F.gmi | page get @na index | page show na/index |
 |  Logs: read inbox 5 | read sent | export guide.txt copy.txt                |
@@ -181,6 +182,34 @@ eu> .back @na
   Notices can be delayed. There is no polling or automatic reply.
 - With `--web PORT`, refresh the station page for the roster. Choose `.away`, `.back` (empty message)
   or `.me` in **Send** and put any destination in the separate **to** field.
+
+#### More party-line commands
+
+```text
+eu> .msg @na Are you on the spare antenna?
+na> .whois eu
+na> .ignore eu
+eu> .trace @na
+[trace] na answered in 41.3 s (routed, ttl 5 left)
+na> .history 5
+eu> .help
+```
+
+| Command | Sends | Effect |
+| --- | --- | --- |
+| `.msg @ID <text>` | chat, prio 1 | A chat line for exactly one station. A missing address, `@*` and `@-` are refused. Relays can read it, like `.note`. |
+| `.whoami` | nothing | Station name, peer and link state, key check, default destination and hop limit. |
+| `.whois ID` | nothing | What this station knows: direct peer or not, last text and `alive` report, pages kept in `data_ID/web/ID`, ignore count. `.whois ?` for an unbound peer. |
+| `.ignore ID` / `.unignore ID` | nothing | Hide `chat` and `alive` lines from up to 16 stations in this console, for this session. They are still acknowledged, logged (the `--web` page lists them), listed by `.who` and passed to scripts. Mail, bulletins, alerts and files are always shown. |
+| `.ignore` / `.ignores` | nothing | List ignored stations with the number of hidden lines. |
+| `.trace [@ID]` | one web-get, prio 2 | Asks for a page named `trace` and prints the round trip when any answer arrives, even "no such page". Without `@ID`, it tests the station at the other end of the line. Works with older v1.3 stations. |
+| `.history [N]` | nothing | Last N received chat lines (default 10, 1 to 100), like `read chat N`. `.unignore` points here for hidden lines. |
+| `.time` | nothing | Local and UTC time, to agree on schedules read over a voice line. |
+| `.help` | nothing | Every dot command, and which ones use the line. |
+
+`.ignore` is a display filter, not a block or a security control: it never refuses or deletes traffic and
+resets when the station restarts. The `.trace` time includes waiting behind other queued frames, noise
+retransmissions and relay hand-off delays, so it measures the service actually delivered, not the wire alone.
 
 ### Station network commands
 

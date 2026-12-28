@@ -202,6 +202,44 @@ check eu.log "usage: \.banner" 5
 check eu.log "usage: \.botinfo" 5
 check na.log "\[BULLETIN\] .*from eu to all .*: Watch change" 10
 if grep -q "Not a private note" data_eu/sent.log; then fail "note broadcast"; else pass "note rejected before queueing"; fi
+echo ".msg @na Private word" >&3
+echo ".msg Missing address" >&3
+echo ".msg @* Everyone" >&3
+check na.log "\[CHAT\] .*from eu .*: Private word" 10
+check_n eu.log "usage: \.msg @ID <text>" 2 5
+if grep -q "Everyone" data_eu/sent.log; then fail ".msg broadcast"; else pass ".msg broadcast rejected before queueing"; fi
+echo ".ignore ?" >&4
+echo ".ignore na" >&4
+check na.log "\[ignore\] chat and presence from \? hidden here" 5
+check na.log "\[ignore\] na is this station" 5
+echo "6 Hidden chat line" >&3
+echo "mail Mail while ignored" >&3
+check data_na/chat.log "Hidden chat line" 15
+check na.log "\[MAIL\] .*Mail while ignored" 15
+if grep -q "Hidden chat line" na.log; then fail "ignored chat shown"; else pass "ignored chat logged, not shown"; fi
+echo ".ignores" >&4
+echo ".whois ?" >&4
+check na.log "\[ignore\] \? \| 1 chat/alive line\(s\) hidden" 5
+check na.log "\[whois\] \? \| direct peer, link up" 5
+check na.log "\[whois\] \? \| last mail " 5
+check na.log "\[whois\] \? \| pages here: none" 5
+check na.log "\[whois\] \? \| ignored: 1 chat/alive line\(s\) hidden" 5
+echo ".unignore ?" >&4
+echo ".history 2" >&4
+check na.log "\[ignore\] \? shown again: 1 line\(s\) were hidden" 5
+check na.log "\[read\] chat: last 2 of 3 entries" 5
+check na.log "^  .*Hidden chat line" 5
+echo ".whoami" >&3
+echo ".time" >&3
+echo ".help" >&3
+echo ".trace na" >&3
+check eu.log "\[whoami\] eu \| peer none \(link up\) \| key check [^ ]+ \| dest none \| ttl 7" 5
+check eu.log "\[time\] [0-9-]+ [0-9:]+ local \| [0-9-]+ [0-9:]+ UTC" 5
+check eu.log "\[help\] Sent on the line: " 5
+check eu.log "usage: \.trace \[@ID\]" 5
+echo ".trace" >&3
+check eu.log "\[trace\] waiting for peer" 5
+check eu.log "\[trace\] peer answered in [0-9.]+ s \(direct line\)" 15
 
 echo "== 2. files without noise: exact 200 KiB limit, refusal above it, text"
 echo "file toobig.bin" >&3
@@ -462,6 +500,8 @@ say 6 ".bottree"
 check r1.log "hand-off default -> data_r2" 5
 say 5 ".note @na Pass the watch log"
 check na.log "\[MAIL\] .*from eu sent .*: Pass the watch log" 15
+say 5 ".trace @na"
+check eu.log "\[trace\] na answered in [0-9.]+ s \(routed, ttl [0-9]+ left\)" 30
 say 5 "mail @na Routed mail from eu"
 check r1.log "\[relay\] seq=[0-9a-f]{8} mail from eu to na: handed to data_r2/outbox, ttl 6" 15
 check r2.log "\[relay\] mail from eu to na taken from the outbox \(written by r1\): queued seq=[0-9a-f]{8}, ttl 6" 15

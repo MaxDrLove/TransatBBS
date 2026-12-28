@@ -801,6 +801,7 @@ eu&gt; page get</pre>
 <li>Network: <code>.bots</code> lists the local station, its peer and other recent sources. <code>.bottree</code> shows the local line and configured hand-offs, not a map of distant links. <code>.uptime</code> measures this session.</li>
 <li><code>.botinfo</code> summarizes this station. <code>.motd</code> reads a locally available message of the day. Add <code>@na</code> to request the corresponding light page from one station. Try <code>.botinfo @na</code> in a new simulator session, then <code>page show na/botinfo</code>.</li>
 <li><code>.note @na Shift starts at 18:00</code> sends routed mail to one station (relays can read it). <code>.banner Net opens at 18:00</code> sends a bulletin to <strong>all reachable stations</strong>.</li>
+<li>More: <code>.msg @na Are you on the spare?</code> sends a chat line to one station. <code>.whois na</code> and <code>.whoami</code> summarize what this station knows, locally. <code>.ignore na</code> hides chat and presence from na for this session (still acknowledged and logged; <code>.history</code> shows the chat, <code>.unignore na</code> undoes it). <code>.trace @na</code> asks na for a page named <code>trace</code> and prints the round trip of any answer. <code>.time</code> shows local and UTC time; <code>.help</code> lists every dot command.</li>
 <li><code>file guide.txt</code> (max 200 KiB)</li>
 <li><code>vision image photo.pgm</code>, <code>vision video SRC</code>, <code>vision test</code>, <code>vision show</code>, <code>vision stop</code>, <code>vision size 64x48</code> (TRANSAT-VISION, see below)</li>
 <li><code>telegram [seq]</code>, <code>copy</code> (paper telegrams, TRANSAT-MORSE)</li>
@@ -2746,6 +2747,11 @@ typedef struct {
     seen_t         seen;               /* replay window of the peer's sequence numbers */
     heard_t        heard[HEARD_MAX];   /* local text deliveries, most recent first */
     size_t         heard_n;
+    char           ignored[HEARD_MAX][ID_MAX + 1];  /* .ignore: chat and alive not shown */
+    unsigned long  ignored_hidden[HEARD_MAX];
+    size_t         ignored_n;
+    char           trace_to[ID_MAX + 1];  /* .trace: station whose answer is awaited, "" = none */
+    double         trace_at;
     double         started_at;
     int            seen_fd;            /* journal data_ID/seen, -1 = not open */
     size_t         seen_bytes;
@@ -2837,6 +2843,7 @@ static void pass_wipe(void);
 static void web_get_in(node_t *n, uint32_t seq, const uint8_t *p, size_t len, const route_t *rt);
 static void web_page_in(node_t *n, uint32_t seq, const uint8_t *p, size_t len, const route_t *rt);
 static void cmd_page(node_t *n, const char *arg);
+static bool operator_command(node_t *n, const char *cmd, const char *arg);
 static void web_status(const node_t *n);
 static void web_start(node_t *n);
 static void web_stop(node_t *n);
@@ -4292,11 +4299,24 @@ static void route_words(const route_t *rt, bool log, char *out, size_t cap)
                  rt->via[0] ? " via " : "", rt->via);
 }
 
+/* Origin of delivered text: routed origin, else the bound peer, else "?" */
+static const char *text_origin(const node_t *n, const route_t *rt)
+{
+    return rt ? rt->origin : n->peer[0] ? n->peer : "?";
+}
+
+static int ignore_find(const node_t *n, const char *id)
+{
+    for (size_t i = 0; i < n->ignored_n; i++)
+        if (!strcmp(n->ignored[i], id)) return (int)i;
+    return -1;
+}
+
 /* Use local reception time even for delayed telegrams. Only ALIVE is public
  * status text: never copy mail, alerts or chat bodies into the roster. */
 static void heard_update(node_t *n, const route_t *rt, uint8_t type, const char *disp)
 {
-    const char *id = rt ? rt->origin : n->peer[0] ? n->peer : "?";
+    const char *id = text_origin(n, rt);
     size_t i = 0;
     heard_t h = {0};
     while (i < n->heard_n && strcmp(n->heard[i].id, id)) i++;
@@ -4332,11 +4352,14 @@ static void show_text(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const 
     }
     sanitize_display(p, len, disp, sizeof disp);
     heard_update(n, rt, type, disp);
+    int ig = type == T_CHAT || type == T_ALIVE ? ignore_find(n, text_origin(n, rt)) : -1;
     log_escape(p, len, esc, sizeof esc);
     fmt_time(ts, when);
     route_words(rt, false, who, sizeof who);
     route_words(rt, true, wlog, sizeof wlog);
-    if (type == T_ALERT)
+    if (ig >= 0)                        /* .ignore: logged and acknowledged, not shown */
+        n->ignored_hidden[ig]++;
+    else if (type == T_ALERT)
         con("\a!!! ALERT !!! seq=%08" PRIx32 "%s %s %s: %s", seq, who, how, when, disp);
     else
         con("[%s] seq=%08" PRIx32 "%s %s %s: %s", label, seq, who, how, when, disp);
@@ -4573,6 +4596,7 @@ static void cmd_help(const node_t *n)
     box_text(A_DIM, "  Party line: .away [reason] | .back | .me <action> | .who | .seen ID");
     box_text(A_DIM, "  Network: .bots | .bottree | .botinfo [@ID] | .uptime | .motd [@ID]");
     box_text(A_DIM, "  Messages: .note @ID <text> | .banner <text> (all stations)");
+    box_text(A_DIM, "  More: .msg @ID <text> | .whois ID | .ignore ID | .trace [@ID] | .help");
     box_text(A_DIM, "  Routed: mail @na Hello | alert @* Storm | file @na F | @- = not routed");
     box_text(A_DIM, "  Pages: page publish index F.gmi | page get @na index | page show na/index");
     box_text(A_DIM, n->vault.open ? "  Vault: read inbox 5 | read sent | export guide.txt copy.txt (decrypted)"
@@ -4750,6 +4774,11 @@ static const char *party_format(const node_t *n, const char *cmd, const char *ar
     return len < 0 || len > (int)MAX_TEXT ? "party line: formatted text exceeds 1024 bytes" : NULL;
 }
 
+static const char *link_word(const node_t *n)
+{
+    return n->mode == MODE_PAPER ? "paper" : n->link_up ? "up" : "down";
+}
+
 static bool network_command(node_t *n, const char *cmd, const char *arg)
 {
     if (!strcmp(cmd, ".note") || !strcmp(cmd, ".banner")) {
@@ -4774,8 +4803,7 @@ static bool network_command(node_t *n, const char *cmd, const char *arg)
         } else con("[console] usage: %s%s", cmd, page ? " [@ID]" : "");
         return true;
     }
-    const char *peer = n->peer[0] ? n->peer : "?";
-    const char *link = n->mode == MODE_PAPER ? "paper" : n->link_up ? "up" : "down";
+    const char *peer = n->peer[0] ? n->peer : "?", *link = link_word(n);
     if (!strcmp(cmd, ".motd")) {
         cmd_page(n, "show motd");
     } else if (!strcmp(cmd, ".uptime")) {
@@ -5022,7 +5050,8 @@ static void handle_command(node_t *n, char *line)
         arg = line + strlen(line);
     }
     const char *cmd = line;
-    if (*cmd == '.' && (party_command(n, cmd, arg) || network_command(n, cmd, arg))) return;
+    if (*cmd == '.' && (party_command(n, cmd, arg) || network_command(n, cmd, arg) ||
+                        operator_command(n, cmd, arg))) return;
     if (!strcmp(cmd, "exit")) cmd = "quit";
     else if (!strcmp(cmd, "?") || !strcmp(cmd, "menu")) cmd = "help";
     for (size_t i = 0; i < MENU_N && !e; i++)
@@ -11850,6 +11879,12 @@ static void web_page_in(node_t *n, uint32_t seq, const uint8_t *p, size_t len, c
         return;
     }
     int rc = wasm_feed(n->wasm, &n->wasm_clock, station, &w, page, &plen, dropped);
+    if (rc != WA_MORE && n->trace_to[0] && !strcmp(w.name, "trace") && !strcmp(station, n->trace_to)) {
+        char how[40] = "direct line";
+        if (rt) snprintf(how, sizeof how, "routed, ttl %u left", (unsigned)rt->ttl);
+        con("[trace] %s answered in %.1f s (%s)", station, now_mono() - n->trace_at, how);
+        n->trace_to[0] = '\0';
+    }
     if (dropped[0])
         con("[page] %s: unfinished page dropped, four other pages are being received (ask again)", dropped);
     if (rc == WA_STATUS) {
@@ -12085,6 +12120,157 @@ static void cmd_page(node_t *n, const char *arg)
             "page show [STATION/]NAME | page remove [STATION/]NAME");
         break;
     }
+}
+
+/* --- Operator dot commands (Eggdrop-inspired): .msg .whoami .whois .ignore
+ *     .unignore .trace .history .time .help. Only .msg and .trace use the line. --- */
+
+static const char *const DOT_HELP[] = {
+    "Party line: .away [@ID] [reason] | .back [@ID] | .me [@ID] <action> | .msg @ID <text>",
+    "Presence: .who | .seen ID | .whois ID | .whoami | .ignore [ID] | .unignore ID",
+    "Network: .bots | .bottree | .botinfo [@ID] | .motd [@ID] | .trace [@ID] | .uptime | .time",
+    "Messages: .note @ID <text> | .banner <text> (all stations) | .history [N]",
+    "Sent on the line: .away .back .me .msg .note .banner, and the @ID requests; the rest is local.",
+};
+
+static void whois_station(const node_t *n, const char *id)
+{
+    static pent_t list[WEB_LIST_MAX];
+    const char *peer = n->peer[0] ? n->peer : "?", *pst = strcmp(id, "?") ? id : "peer";
+    char pages[480] = "";
+    uint64_t bytes = 0;
+    size_t used = 0, shown = 0;
+    if (!strcmp(id, n->id)) {
+        con("[whois] %s | this station (.whoami)", id);
+        return;
+    }
+    if (!strcmp(id, peer)) con("[whois] %s | direct peer, link %s", id, link_word(n));
+    else con("[whois] %s | not on this line: reached through relay offices, if any", id);
+    size_t i = 0;
+    while (i < n->heard_n && strcmp(n->heard[i].id, id)) i++;
+    if (i == n->heard_n) {
+        con("[whois] %s | not heard this session", id);
+    } else {
+        const heard_t *h = &n->heard[i];
+        con("[whois] %s | last %s %s%s%s%s%s", id, type_name(h->type), h->last, h->reported[0] ? " | alive " : "",
+            h->reported, h->reported[0] ? ": " : "", h->status);
+    }
+    size_t count = page_list(n, true, list, WEB_LIST_MAX, &bytes);
+    for (size_t k = 0; k < count && k < WEB_LIST_MAX; k++) {
+        if (strcmp(list[k].station, pst)) continue;
+        int w = snprintf(pages + used, sizeof pages - used, "%s%s (%" PRIu32 " B)", shown ? ", " : "",
+                         list[k].name, list[k].size);
+        if (w < 0 || (size_t)w >= sizeof pages - used) {
+            pages[used] = '\0';
+            snprintf(pages + used, sizeof pages - used, ", ...");
+            break;
+        }
+        used += (size_t)w;
+        shown++;
+    }
+    con("[whois] %s | pages here: %s", id, shown ? pages : "none");
+    int ig = ignore_find(n, id);
+    if (ig >= 0) con("[whois] %s | ignored: %lu chat/alive line(s) hidden", id, n->ignored_hidden[ig]);
+}
+
+static void ignore_command(node_t *n, const char *cmd, const char *arg)
+{
+    bool list = !strcmp(cmd, ".ignores") || (!strcmp(cmd, ".ignore") && !*arg), del = !strcmp(cmd, ".unignore");
+    if ((list && *arg) || (!list && strcmp(arg, "?") && !id_valid(arg, strlen(arg)))) {
+        con("[console] usage: .ignore [ID] | .unignore ID (use ? for an unbound peer)");
+        return;
+    }
+    if (list) {
+        if (!n->ignored_n) con("[ignore] nobody is ignored");
+        for (size_t i = 0; i < n->ignored_n; i++)
+            con("[ignore] %s | %lu chat/alive line(s) hidden", n->ignored[i], n->ignored_hidden[i]);
+        return;
+    }
+    int i = ignore_find(n, arg);
+    if (del) {
+        if (i < 0) {
+            con("[ignore] %s is not ignored", arg);
+            return;
+        }
+        con("[ignore] %s shown again: %lu line(s) were hidden (.history shows the chat)", arg, n->ignored_hidden[i]);
+        n->ignored_n--;
+        memmove(n->ignored[i], n->ignored[i + 1], (n->ignored_n - (size_t)i) * sizeof n->ignored[0]);
+        memmove(&n->ignored_hidden[i], &n->ignored_hidden[i + 1], (n->ignored_n - (size_t)i) * sizeof n->ignored_hidden[0]);
+    } else if (!strcmp(arg, n->id)) {
+        con("[ignore] %s is this station", arg);
+    } else if (i >= 0) {
+        con("[ignore] %s is already ignored", arg);
+    } else if (n->ignored_n == HEARD_MAX) {
+        con("[ignore] the list is full (%d stations): .unignore one first", HEARD_MAX);
+    } else {
+        strcpy(n->ignored[n->ignored_n], arg);
+        n->ignored_hidden[n->ignored_n++] = 0;
+        con("[ignore] chat and presence from %s hidden here, still acknowledged and logged; mail, bulletins, "
+            "alerts and files are always shown", arg);
+    }
+}
+
+static bool operator_command(node_t *n, const char *cmd, const char *arg)
+{
+    if (!strcmp(cmd, ".msg")) {
+        char db[ID_MAX + 1];
+        const char *err = NULL, *dest = *arg == '@' ? route_dest(n, &arg, db, &err) : NULL;
+        if (!err && (!dest || route_all(dest) || !*arg)) err = "usage: .msg @ID <text> (chat to one station)";
+        if (!err) text_send(n, T_CHAT, dest, (const uint8_t *)arg, strlen(arg), &err);
+        if (err) con("[console] %s", err);
+    } else if (!strcmp(cmd, ".whoami")) {
+        if (*arg) con("[console] usage: .whoami");
+        else con("[whoami] %s | peer %s (link %s) | key check %s | dest %s | ttl %u", n->id,
+                 n->peer[0] ? n->peer : "none", link_word(n), n->ktx.kc, n->dest[0] ? n->dest : "none", n->ttl);
+    } else if (!strcmp(cmd, ".whois")) {
+        if (strcmp(arg, "?") && !id_valid(arg, strlen(arg))) con("[console] usage: .whois ID (use ? for an unbound peer)");
+        else whois_station(n, arg);
+    } else if (!strcmp(cmd, ".ignore") || !strcmp(cmd, ".ignores") || !strcmp(cmd, ".unignore")) {
+        ignore_command(n, cmd, arg);
+    } else if (!strcmp(cmd, ".trace")) {
+        size_t before = n->spool_n;
+        char request[40];
+        if (*arg && (arg[0] != '@' || !strcmp(arg, "@-") || !id_valid(arg + 1, strlen(arg + 1)))) {
+            con("[console] usage: .trace [@ID] (no ID: the station at the other end of the line)");
+            return true;
+        }
+        snprintf(request, sizeof request, "get %.17s%strace", arg, *arg ? " " : "");
+        cmd_page(n, request);
+        if (n->spool_n > before) {
+            snprintf(n->trace_to, sizeof n->trace_to, "%s", *arg ? arg + 1 : page_line_station(n));
+            n->trace_at = now_mono();
+            con("[trace] waiting for %s: any answer to this page request, even \"no such page\", gives the round trip",
+                n->trace_to);
+        }
+    } else if (!strcmp(cmd, ".history")) {
+        char box[24];
+        size_t al = strlen(arg);
+        unsigned long count = al ? strtoul(arg, NULL, 10) : 10;
+        if (al && (al > 3 || strspn(arg, "0123456789") != al || count < 1 || count > 100)) {
+            con("[console] usage: .history [N] (last N chat lines, 1 to 100, default 10)");
+            return true;
+        }
+        snprintf(box, sizeof box, "chat %lu", count);
+        cmd_read(n, box);
+    } else if (!strcmp(cmd, ".time")) {
+        time_t t = time(NULL);
+        struct tm lt, ut;
+        char local[24], utc[24];
+        if (*arg) {
+            con("[console] usage: .time");
+            return true;
+        }
+        localtime_r(&t, &lt);
+        gmtime_r(&t, &ut);
+        strftime(local, sizeof local, "%Y-%m-%d %H:%M:%S", &lt);
+        strftime(utc, sizeof utc, "%Y-%m-%d %H:%M:%S", &ut);
+        con("[time] %s local | %s UTC", local, utc);
+    } else if (!strcmp(cmd, ".help")) {
+        for (size_t i = 0; i < sizeof DOT_HELP / sizeof DOT_HELP[0]; i++) con("[help] %s", DOT_HELP[i]);
+    } else {
+        return false;
+    }
+    return true;
 }
 
 /* --- Local web gateway (spec section 5): --web PORT, HTTP/1.1 on 127.0.0.1 only.
@@ -16768,6 +16954,15 @@ const MENU = [
   { key: 'p', cmd: 'page',     args: '[get|send|…]',  desc: 'light pages: list, get, send, show', prio: 'p2, p3', ask: null },
   { key: '0', cmd: 'quit',     args: '',              desc: 'stop the node (spool is kept)',  prio: '',       ask: null }
 ];
+/* operator_command(): Eggdrop-inspired dot commands; .help prints DOT_HELP like the C program */
+const OPERATOR_CMDS = ['.msg', '.whoami', '.whois', '.ignore', '.ignores', '.unignore', '.trace', '.history', '.time', '.help'];
+const DOT_HELP = [
+  'Party line: .away [@ID] [reason] | .back [@ID] | .me [@ID] <action> | .msg @ID <text>',
+  'Presence: .who | .seen ID | .whois ID | .whoami | .ignore [ID] | .unignore ID',
+  'Network: .bots | .bottree | .botinfo [@ID] | .motd [@ID] | .trace [@ID] | .uptime | .time',
+  'Messages: .note @ID <text> | .banner <text> (all stations) | .history [N]',
+  'Sent on the line: .away .back .me .msg .note .banner, and the @ID requests; the rest is local.'
+];
 const MSG_COLORS = [['!!! ALERT', 'm-alert'], ['[MAIL]', 'm-mail'], ['[BULLETIN]', 'm-bulletin'], ['[CHAT]', 'm-chat'],
   ['[ALIVE]', 'm-alive'], ['[file]', 'm-file'], ['[ack]', 'm-ack'], ['[spool]', 'm-spool'], ['[link] lost', 'm-err'],
   ['[link]', 'm-link'], ['[retrans]', 'm-warn'], ['[rx] HMAC', 'm-err'], ['[rx]', 'm-warn'], ['[error]', 'm-err'],
@@ -16920,7 +17115,7 @@ class Node {
   start() {
     Object.assign(this, {
       running: true, startedAt: this.sim.now, linkUp: false, spool: [], rx: new Uint8Array(2 * TC.MAX_FRAME), rxlen: 0, lastRx: 0, inFile: null,
-      seen: TC.seenNew(), heard: new Map(), hofCount: 0, outboxAt: 0, outboxHeld: false, relayBlocks: 0, webAsm: new TC.WebAssembler(),
+      seen: TC.seenNew(), heard: new Map(), ignored: new Map(), traceTo: '', traceAt: 0, hofCount: 0, outboxAt: 0, outboxHeld: false, relayBlocks: 0, webAsm: new TC.WebAssembler(),
       txQueue: [], tx: null, txBudget: 0, nextConnect: 0, connectWarned: false,
       st: { txFrames: 0, txRetrans: 0, txAcks: 0, txBytes: 0, rxFrames: 0, rxBytes: 0, rxAcks: 0,
         rxCrc: 0, rxMac: 0, rxMalformed: 0, rxDup: 0, rxOrphans: 0, rxVframes: 0, rxReplay: 0,
@@ -17415,7 +17610,9 @@ class Node {
     if (type === T.ALIVE) { h.status = disp; h.reported = received; }
     this.heard.delete(id); this.heard.set(id, h);
     if (this.heard.size > 16) this.heard.delete(this.heard.keys().next().value);
-    if (type === T.ALERT) this.con(`!!! ALERT !!! seq=${hex8(seq)}${who} ${how} ${when}: ${disp}`);
+    const ig = (type === T.CHAT || type === T.ALIVE) && this.ignored.has(id);
+    if (ig) this.ignored.set(id, this.ignored.get(id) + 1);   /* .ignore: logged and acknowledged, not shown */
+    else if (type === T.ALERT) this.con(`!!! ALERT !!! seq=${hex8(seq)}${who} ${how} ${when}: ${disp}`);
     else this.con(`[${label}] seq=${hex8(seq)}${who} ${how} ${when}: ${disp}`);
     this.disk.appendLog(file, `${received} seq=${hex8(seq)}${routeWords(rt, true)} ${how}=${when} ${text}`);
     this.sim.dirty();
@@ -17568,6 +17765,10 @@ class Node {
     const p = TC.webPageParse(plain), s = this.st;
     if (!p) { s.rxMalformed++; this.con(`[page] seq=${hex8(seq)}: malformed web-page, dropped`); return; }
     const station = TC.webStation(rt, this.bound ? this.peerId : ''), key = `${station}/${p.name}`, r = this.webAsm.push(station, p);
+    if (r.st !== 'more' && this.traceTo && p.name === 'trace' && station === this.traceTo) {
+      this.con(`[trace] ${station} answered in ${(this.sim.now - this.traceAt).toFixed(1)} s (${rt ? `routed, ttl ${rt.ttl} left` : 'direct line'})`);
+      this.traceTo = '';
+    }
     if (r.restarted) this.con(`[page] ${p.name} from ${station}: another version arrives, the assembly starts again`);
     if (r.evicted) this.con(`[page] assembly of ${r.evicted} dropped: ${TC.WEB_SLOTS} pages at a time`);
     if (r.st === 'status') this.con(p.status === 1 ? `[page] ${station} has no page ${p.name}` : `[page] ${station} refused the request (${p.name})`);
@@ -17672,6 +17873,7 @@ class Node {
     this.box(boxText('a-dim', '  Party line: .away [reason] | .back | .me <action> | .who | .seen ID'));
     this.box(boxText('a-dim', '  Network: .bots | .bottree | .botinfo [@ID] | .uptime | .motd [@ID]'));
     this.box(boxText('a-dim', '  Messages: .note @ID <text> | .banner <text> (all stations)'));
+    this.box(boxText('a-dim', '  More: .msg @ID <text> | .whois ID | .ignore ID | .trace [@ID] | .help'));
     this.box(boxText('a-dim', '  Routed: mail @na Hello | alert @* Storm | file @na F | @- = not routed'));
     this.box(boxText('a-dim', '  Pages: page get [@na] [NAME] | page send [@na] NAME | page show na/NAME'));
     this.box(boxRule('='));
@@ -17749,6 +17951,66 @@ class Node {
       if (one && id !== arg) continue;
       this.con(`[who] ${id} | last ${typeName(h.type)} ${h.last}` + (h.reported ? ` | alive ${h.reported}: ${h.status}` : ''));
     }
+  }
+  /* operator_command(): .msg .whoami .whois .ignore .ignores .unignore .trace .history .time .help; only .msg and .trace use the line */
+  cmdOperator(cmd, arg) {
+    const peer = this.bound ? this.peerId : '?', link = this.linkUp ? 'up' : 'down', idOk = a => a === '?' || TC.idValid(a);
+    if (cmd === '.msg') {
+      if (!/^@[^ ]+ +.+/.test(arg) || /^@[*-] /.test(arg)) this.con('[console] usage: .msg @ID <text> (chat to one station)');
+      else this.cmdText(T.CHAT, arg);
+    } else if (cmd === '.whoami') {
+      if (arg) this.con('[console] usage: .whoami');
+      else this.con(`[whoami] ${this.id} | peer ${this.bound ? this.peerId : 'none'} (link ${link}) | key check ${this.kc} | dest ${this.dest || 'none'} | ttl ${this.ttl}`);
+    } else if (cmd === '.whois') {
+      if (!idOk(arg)) { this.con('[console] usage: .whois ID (use ? for an unbound peer)'); return; }
+      if (arg === this.id) { this.con(`[whois] ${arg} | this station (.whoami)`); return; }
+      this.con(arg === peer ? `[whois] ${arg} | direct peer, link ${link}` : `[whois] ${arg} | not on this line: reached through relay offices, if any`);
+      const h = this.heard.get(arg), pre = `${arg === '?' ? 'peer' : arg}/`;
+      this.con(h ? `[whois] ${arg} | last ${typeName(h.type)} ${h.last}` + (h.reported ? ` | alive ${h.reported}: ${h.status}` : '') : `[whois] ${arg} | not heard this session`);
+      const pages = [...this.disk.web].filter(([k]) => k.startsWith(pre)).map(([k, v]) => [k.slice(pre.length), v.length])
+        .sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+      this.con(`[whois] ${arg} | pages here: ${pages.length ? pages.map(([k, l]) => `${k} (${l} B)`).join(', ') : 'none'}`);
+      if (this.ignored.has(arg)) this.con(`[whois] ${arg} | ignored: ${this.ignored.get(arg)} chat/alive line(s) hidden`);
+    } else if (cmd === '.ignore' || cmd === '.ignores' || cmd === '.unignore') {
+      const list = cmd === '.ignores' || (cmd === '.ignore' && !arg);
+      if (list ? arg : !idOk(arg)) { this.con('[console] usage: .ignore [ID] | .unignore ID (use ? for an unbound peer)'); return; }
+      if (list) {
+        if (!this.ignored.size) this.con('[ignore] nobody is ignored');
+        for (const [id, c] of this.ignored) this.con(`[ignore] ${id} | ${c} chat/alive line(s) hidden`);
+      } else if (cmd === '.unignore') {
+        if (!this.ignored.has(arg)) { this.con(`[ignore] ${arg} is not ignored`); return; }
+        this.con(`[ignore] ${arg} shown again: ${this.ignored.get(arg)} line(s) were hidden (.history shows the chat)`);
+        this.ignored.delete(arg);
+      } else if (arg === this.id) this.con(`[ignore] ${arg} is this station`);
+      else if (this.ignored.has(arg)) this.con(`[ignore] ${arg} is already ignored`);
+      else if (this.ignored.size >= 16) this.con('[ignore] the list is full (16 stations): .unignore one first');
+      else {
+        this.ignored.set(arg, 0);
+        this.con(`[ignore] chat and presence from ${arg} hidden here, still acknowledged and logged; mail, bulletins, alerts and files are always shown`);
+      }
+    } else if (cmd === '.trace') {
+      if (arg && (arg[0] !== '@' || arg === '@-' || !TC.idValid(arg.slice(1)))) {
+        this.con('[console] usage: .trace [@ID] (no ID: the station at the other end of the line)'); return;
+      }
+      const before = this.spool.length;
+      this.cmdPage(`get ${arg ? arg + ' ' : ''}trace`);
+      if (this.spool.length > before) {
+        this.traceTo = arg ? arg.slice(1) : this.bound ? this.peerId : 'peer';
+        this.traceAt = this.sim.now;
+        this.con(`[trace] waiting for ${this.traceTo}: any answer to this page request, even "no such page", gives the round trip`);
+      }
+    } else if (cmd === '.history') {
+      const count = arg ? Number(arg) : 10, lines = this.disk.logs.get('chat.log') || [], path = `${this.dir}/chat.log`;
+      if ((arg && !/^[0-9]{1,3}$/.test(arg)) || count < 1 || count > 100) { this.con('[console] usage: .history [N] (last N chat lines, 1 to 100, default 10)'); return; }
+      if (!lines.length) { this.con(`[read] chat: no entry yet (${path} does not exist)`); return; }
+      const skip = Math.max(0, lines.length - count);
+      this.con(`[read] chat: ${skip ? 'last ' : ''}${lines.length - skip} of ${lines.length} entr${lines.length === 1 ? 'y' : 'ies'} (${path})`);
+      for (const l of lines.slice(skip)) this.sim.ui.print(this, '  ' + sanitizeDisplay(l));
+    } else if (cmd === '.time') {
+      const w = this.sim.wall();
+      if (arg) this.con('[console] usage: .time');
+      else this.con(`[time] ${fmtTime(w / 1000)} local | ${new Date(w).toISOString().slice(0, 19).replace('T', ' ')} UTC`);
+    } else for (const l of DOT_HELP) this.con('[help] ' + l);
   }
   cmdText(type, arg, party = '') {
     const rd = TC.routeDest(arg, this.id, this.dest), dest = rd.dest;
@@ -17842,6 +18104,7 @@ class Node {
       }
       else if (cmd === '.who' || cmd === '.seen') this.cmdHeard(cmd, arg);
       else if (cmd === '.me' || cmd === '.away' || cmd === '.back') this.cmdText(cmd === '.me' ? T.CHAT : T.ALIVE, arg, cmd);
+      else if (OPERATOR_CMDS.includes(cmd)) this.cmdOperator(cmd, arg);
       else this.con(`[console] unknown command: ${word} (8 or help shows the menu)`);
     }
     this.sim.ui.setPrompt(this);
@@ -18220,9 +18483,11 @@ function buildNode(n) {
     <div class="quick">
       ${MENU.map(e => `<button data-run="${e.key}"><b>${e.key}</b> ${e.cmd}${e.ask ? '…' : ''}</button>`).join('')}
       <button data-run=".who" title="Last text and presence reports received this session">.who</button>
-      ${['.seen', '.away', '.back', '.me', '.note'].map(cmd => `<button data-draft="${cmd}" title="Insert ${cmd} in the prompt; press Enter to confirm">${cmd}…</button>`).join('')}
-      ${['.bots', '.bottree', '.botinfo', '.uptime', '.motd'].map(cmd => `<button data-run="${cmd}">${cmd}</button>`).join('')}
-      <button data-draft=".banner" title="Draft a bulletin to all reachable stations">.banner (all)…</button></div>
+      ${['.seen', '.whois', '.away', '.back', '.me', '.msg', '.note', '.ignore'].map(cmd => `<button data-draft="${cmd}" title="Insert ${cmd} in the prompt; press Enter to confirm">${cmd}…</button>`).join('')}
+      ${['.bots', '.bottree', '.botinfo', '.uptime', '.motd', '.whoami', '.history', '.time'].map(cmd => `<button data-run="${cmd}">${cmd}</button>`).join('')}
+      <button data-draft=".trace" title="Draft a round-trip test: .trace alone for the station at the other end of the line, .trace @ID through relays">.trace…</button>
+      <button data-draft=".banner" title="Draft a bulletin to all reachable stations">.banner (all)…</button>
+      <button data-run=".help" title="Every dot command, and which ones use the line">.help</button></div>
     <div class="panels">
       <details class="opts"><summary>Station options: --dest, --ttl (TRANSAT-NET)</summary><div class="mrow">
         <label title="--dest ID: default destination of the message commands without @DEST (blank: not routed; * = every station)">dest
@@ -19859,8 +20124,8 @@ function runTests() {
   const t0 = performance.now();
   {
     const output = [], station = new Node({ wall: () => 1700000000000, dirty() {}, clock: () => '',
-      ui: { printSegs(n, segs) { output.push(segs.map(s => s[0]).join('')); }, setPrompt() {} } }, 'eu', new Disk());
-    station.heard = new Map(); station.ln = { mode: 'binary' }; station.keys = TC.deriveKeys(new Uint8Array(32)); station.seqLoad();
+      ui: { printSegs(n, segs) { output.push(segs.map(s => s[0]).join('').replace(/^\[\] /, '')); }, print(n, t) { output.push(t); }, setPrompt() {} } }, 'eu', new Disk());
+    station.heard = new Map(); station.ignored = new Map(); station.ln = { mode: 'binary' }; station.keys = TC.deriveKeys(new Uint8Array(32)); station.seqLoad();
     station.handleCommand('.away @na On watch'); station.handleCommand('.me checks in'); station.handleCommand('.back');
     const sent = station.disk.logs.get('sent.log') || [];
     ok('Party line: routed presence and chat actions use ordinary frames', station.spool.length === 3 &&
@@ -19891,6 +20156,49 @@ function runTests() {
     ok('Network: note overrides a broadcast default, banner uses a bulletin',
       station.spool[3]?.type === T.MAIL && sent[3].endsWith(' to=na Hello') &&
       station.spool[4]?.type === T.BULLETIN && sent[4].endsWith(' to=* All hands'));
+    station.webAsm = new TC.WebAssembler();
+    for (const cmd of ['.msg', '.msg hello', '.msg @* all', '.msg @- direct', '.msg @na']) station.handleCommand(cmd);
+    station.handleCommand('.msg @na Private word');
+    ok('Operator: .msg is a chat line for exactly one station', station.spool.length === 6 && station.spool[5].type === T.CHAT &&
+      sent[5].endsWith(' to=na Private word') && output.filter(s => s.endsWith('usage: .msg @ID <text> (chat to one station)')).length === 5);
+    const n3 = { origin: 'n3', dest: 'eu' };
+    station.handleCommand('.ignore n3'); station.handleCommand('.ignore eu');
+    station.showText(T.CHAT, 100, 0, E('hidden chat'), n3); station.showText(T.ALIVE, 101, 0, E('hidden alive'), n3);
+    station.showText(T.MAIL, 102, 0, E('visible mail'), n3); station.showText(T.ALERT, 103, 0, E('visible alert'), n3);
+    station.handleCommand('.ignores');
+    ok('Operator: .ignore hides chat and presence only; they stay logged, mail and alerts are shown',
+      !output.some(s => s.includes('hidden chat') || s.includes('hidden alive')) && output.some(s => s.includes('[MAIL]') && s.endsWith('visible mail')) &&
+      output.some(s => s.includes('ALERT') && s.endsWith('visible alert')) && station.disk.logs.get('chat.log').at(-1).endsWith('hidden chat') &&
+      output.includes('[ignore] eu is this station') && output.at(-1) === '[ignore] n3 | 2 chat/alive line(s) hidden');
+    station.disk.web.set('n3/zeta', E('z')); station.disk.web.set('n3/alpha', E('aa')); station.disk.web.set('n31/beta', E('b'));
+    let mark = output.length;
+    station.handleCommand('.whois n3'); station.handleCommand('.whois eu'); station.handleCommand('.whoami');
+    const said = () => output.slice(mark).filter(s => !s.startsWith('eu> '));
+    ok('Operator: .whois and .whoami read local state only', said().join('\n') === [
+      '[whois] n3 | not on this line: reached through relay offices, if any',
+      `[whois] n3 | last alert ${fmtTime(1700000000)} | alive ${fmtTime(1700000000)}: hidden alive`,
+      '[whois] n3 | pages here: alpha (2 B), zeta (1 B)', '[whois] n3 | ignored: 2 chat/alive line(s) hidden', '[whois] eu | this station (.whoami)',
+      `[whoami] eu | peer none (link down) | key check ----- | dest * | ttl ${station.ttl}`].join('\n') && station.spool.length === 6);
+    station.handleCommand('.unignore n3'); station.showText(T.CHAT, 104, 0, E('shown again'), n3);
+    ok('Operator: .unignore shows the station again', output.at(-2) === '[ignore] n3 shown again: 2 line(s) were hidden (.history shows the chat)' &&
+      output.at(-1).endsWith('shown again') && !station.ignored.size);
+    mark = output.length;
+    for (const cmd of ['.trace na', '.trace @*', '.trace @-', '.trace @eu']) station.handleCommand(cmd);
+    station.sim.now = 4000; station.handleCommand('.trace @na');
+    station.sim.now = 4012.5; station.webPageIn(1, TC.webPageStatus('trace', 1), { origin: 'na', dest: 'eu', ttl: 5, hlen: 0 });
+    const routedTrace = output.includes('[trace] na answered in 12.5 s (routed, ttl 5 left)') && !station.traceTo;
+    station.handleCommand('.trace'); station.sim.now = 4014; station.webPageIn(2, TC.webPageStatus('trace', 1), null);
+    ok('Operator: .trace times any answer to a page request, routed or direct', routedTrace && station.spool.length === 8 &&
+      output.includes('[trace] peer answered in 1.5 s (direct line)') &&
+      output.slice(mark).filter(s => s.startsWith('[console] usage: .trace')).length === 3);
+    mark = output.length;
+    for (const cmd of ['.history 0', '.history 101', '.history x', '.time now']) station.handleCommand(cmd);
+    station.handleCommand('.history 2'); station.handleCommand('.time'); station.handleCommand('.help');
+    const log = station.disk.logs.get('chat.log'), tail = said();
+    ok('Operator: .history, .time and .help print locally', tail.filter(s => s.startsWith('[console] usage:')).length === 4 &&
+      tail[4] === `[read] chat: last 2 of ${log.length} entries (data_eu/chat.log)` && tail[5] === '  ' + log.at(-2) && tail[6] === '  ' + log.at(-1) &&
+      tail[7] === `[time] ${fmtTime(1700000000)} local | 2023-11-14 22:13:20 UTC` &&
+      tail.slice(8).join('\n') === DOT_HELP.map(l => '[help] ' + l).join('\n') && station.spool.length === 8);
   }
   ok('CRC32("123456789") = cbf43926', TC.crc32(E('123456789')) === 0xCBF43926);
   ok('SHA-256("")', H(TC.sha256(new Uint8Array(0))) === 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
@@ -20438,6 +20746,8 @@ const GUIDES = {
         async g => { await g.cmd(na, '.away Checking the antenna'); await g.until(T(eu, /AWAY Checking the antenna/), 8000); g.look(ui.els.eu.term); await g.cmd(eu, '.who'); await g.wait(1000); await g.cmd(na, '.back'); await g.until(T(eu, /\[ALIVE\].*: BACK/), 8000); }],
       ['.bots lists the peer and recently heard stations locally. Then .note @na sends routed mail to just one station, so na shows “from eu”. A relay can read this mail too.',
         async g => { await g.cmd(eu, '.bots'); await g.wait(800); await g.cmd(eu, '.note @na Routed hello'); await g.until(T(na, /from eu sent .*Routed hello/), 8000); }],
+      ['.msg @na is a chat line for one station. Then .whois na sums up what eu knows locally (line, last report, kept pages) and .help lists every dot command and which ones use the line.',
+        async g => { await g.cmd(eu, '.msg @na Private word'); await g.until(T(na, /\[CHAT\].*from eu .*Private word/), 8000); g.look(ui.els.eu.term); await g.cmd(eu, '.whois na'); await g.wait(800); await g.cmd(eu, '.help'); }],
       ['A file leaves at the lowest priority, in 256-byte blocks closed by a SHA-256. An alert has priority 0: it overtakes the blocks that are still waiting.',
         async g => { g.look(ui.els.eu.term); await g.cmd(eu, 'file guide.txt'); await g.wait(1200); await g.cmd(eu, 'alert Gale expected in the area'); await g.until(T(na, /ALERT !!!.*Gale expected/), 10000); }],
       ['A wiretapper recorded a frame of eu and now sends it again, unchanged. na knows its sequence number: it acknowledges once more and delivers nothing twice (replay window).',
@@ -20452,6 +20762,8 @@ const GUIDES = {
         async g => { start(); g.look('#office'); await g.until(() => sim.east.up && sim.west.up, 8000); await g.cmd(eu, 'mail @na Hello across the office'); await g.until(T(na, /from eu sent .*Hello across the office/), 15000); }],
       ['.bottree at r1 shows its line to eu and the local hand-off to data_r2. It does not poll the network or assume that a distant station is online.',
         async g => { g.look(ui.els.r1.term); await g.cmd(r1, '.bottree'); }],
+      ['.trace @na asks na for a page named trace, through the office. Any answer, even “no such page”, gives the round trip and the hops left.',
+        async g => { g.look(ui.els.eu.term); await g.cmd(eu, '.trace @na'); await g.until(T(eu, /\[trace\] na answered/), 20000); }],
       ['A broadcast: “alert @*” is shown by every station it reaches, here r1 and na, and never comes back to its origin.',
         async g => { await g.cmd(eu, 'alert @* Storm warning for all'); await g.until(T(na, /ALERT !!!.*to all.*Storm warning/), 15000); }],
       ['na answers eu with a routed chat: the office forwards in both directions.',

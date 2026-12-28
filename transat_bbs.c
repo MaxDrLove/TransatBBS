@@ -1451,6 +1451,11 @@ typedef struct {
     seen_t         seen;               /* replay window of the peer's sequence numbers */
     heard_t        heard[HEARD_MAX];   /* local text deliveries, most recent first */
     size_t         heard_n;
+    char           ignored[HEARD_MAX][ID_MAX + 1];  /* .ignore: chat and alive not shown */
+    unsigned long  ignored_hidden[HEARD_MAX];
+    size_t         ignored_n;
+    char           trace_to[ID_MAX + 1];  /* .trace: station whose answer is awaited, "" = none */
+    double         trace_at;
     double         started_at;
     int            seen_fd;            /* journal data_ID/seen, -1 = not open */
     size_t         seen_bytes;
@@ -1542,6 +1547,7 @@ static void pass_wipe(void);
 static void web_get_in(node_t *n, uint32_t seq, const uint8_t *p, size_t len, const route_t *rt);
 static void web_page_in(node_t *n, uint32_t seq, const uint8_t *p, size_t len, const route_t *rt);
 static void cmd_page(node_t *n, const char *arg);
+static bool operator_command(node_t *n, const char *cmd, const char *arg);
 static void web_status(const node_t *n);
 static void web_start(node_t *n);
 static void web_stop(node_t *n);
@@ -2997,11 +3003,24 @@ static void route_words(const route_t *rt, bool log, char *out, size_t cap)
                  rt->via[0] ? " via " : "", rt->via);
 }
 
+/* Origin of delivered text: routed origin, else the bound peer, else "?" */
+static const char *text_origin(const node_t *n, const route_t *rt)
+{
+    return rt ? rt->origin : n->peer[0] ? n->peer : "?";
+}
+
+static int ignore_find(const node_t *n, const char *id)
+{
+    for (size_t i = 0; i < n->ignored_n; i++)
+        if (!strcmp(n->ignored[i], id)) return (int)i;
+    return -1;
+}
+
 /* Use local reception time even for delayed telegrams. Only ALIVE is public
  * status text: never copy mail, alerts or chat bodies into the roster. */
 static void heard_update(node_t *n, const route_t *rt, uint8_t type, const char *disp)
 {
-    const char *id = rt ? rt->origin : n->peer[0] ? n->peer : "?";
+    const char *id = text_origin(n, rt);
     size_t i = 0;
     heard_t h = {0};
     while (i < n->heard_n && strcmp(n->heard[i].id, id)) i++;
@@ -3037,11 +3056,14 @@ static void show_text(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const 
     }
     sanitize_display(p, len, disp, sizeof disp);
     heard_update(n, rt, type, disp);
+    int ig = type == T_CHAT || type == T_ALIVE ? ignore_find(n, text_origin(n, rt)) : -1;
     log_escape(p, len, esc, sizeof esc);
     fmt_time(ts, when);
     route_words(rt, false, who, sizeof who);
     route_words(rt, true, wlog, sizeof wlog);
-    if (type == T_ALERT)
+    if (ig >= 0)                        /* .ignore: logged and acknowledged, not shown */
+        n->ignored_hidden[ig]++;
+    else if (type == T_ALERT)
         con("\a!!! ALERT !!! seq=%08" PRIx32 "%s %s %s: %s", seq, who, how, when, disp);
     else
         con("[%s] seq=%08" PRIx32 "%s %s %s: %s", label, seq, who, how, when, disp);
@@ -3278,6 +3300,7 @@ static void cmd_help(const node_t *n)
     box_text(A_DIM, "  Party line: .away [reason] | .back | .me <action> | .who | .seen ID");
     box_text(A_DIM, "  Network: .bots | .bottree | .botinfo [@ID] | .uptime | .motd [@ID]");
     box_text(A_DIM, "  Messages: .note @ID <text> | .banner <text> (all stations)");
+    box_text(A_DIM, "  More: .msg @ID <text> | .whois ID | .ignore ID | .trace [@ID] | .help");
     box_text(A_DIM, "  Routed: mail @na Hello | alert @* Storm | file @na F | @- = not routed");
     box_text(A_DIM, "  Pages: page publish index F.gmi | page get @na index | page show na/index");
     box_text(A_DIM, n->vault.open ? "  Vault: read inbox 5 | read sent | export guide.txt copy.txt (decrypted)"
@@ -3455,6 +3478,11 @@ static const char *party_format(const node_t *n, const char *cmd, const char *ar
     return len < 0 || len > (int)MAX_TEXT ? "party line: formatted text exceeds 1024 bytes" : NULL;
 }
 
+static const char *link_word(const node_t *n)
+{
+    return n->mode == MODE_PAPER ? "paper" : n->link_up ? "up" : "down";
+}
+
 static bool network_command(node_t *n, const char *cmd, const char *arg)
 {
     if (!strcmp(cmd, ".note") || !strcmp(cmd, ".banner")) {
@@ -3479,8 +3507,7 @@ static bool network_command(node_t *n, const char *cmd, const char *arg)
         } else con("[console] usage: %s%s", cmd, page ? " [@ID]" : "");
         return true;
     }
-    const char *peer = n->peer[0] ? n->peer : "?";
-    const char *link = n->mode == MODE_PAPER ? "paper" : n->link_up ? "up" : "down";
+    const char *peer = n->peer[0] ? n->peer : "?", *link = link_word(n);
     if (!strcmp(cmd, ".motd")) {
         cmd_page(n, "show motd");
     } else if (!strcmp(cmd, ".uptime")) {
@@ -3727,7 +3754,8 @@ static void handle_command(node_t *n, char *line)
         arg = line + strlen(line);
     }
     const char *cmd = line;
-    if (*cmd == '.' && (party_command(n, cmd, arg) || network_command(n, cmd, arg))) return;
+    if (*cmd == '.' && (party_command(n, cmd, arg) || network_command(n, cmd, arg) ||
+                        operator_command(n, cmd, arg))) return;
     if (!strcmp(cmd, "exit")) cmd = "quit";
     else if (!strcmp(cmd, "?") || !strcmp(cmd, "menu")) cmd = "help";
     for (size_t i = 0; i < MENU_N && !e; i++)
@@ -10555,6 +10583,12 @@ static void web_page_in(node_t *n, uint32_t seq, const uint8_t *p, size_t len, c
         return;
     }
     int rc = wasm_feed(n->wasm, &n->wasm_clock, station, &w, page, &plen, dropped);
+    if (rc != WA_MORE && n->trace_to[0] && !strcmp(w.name, "trace") && !strcmp(station, n->trace_to)) {
+        char how[40] = "direct line";
+        if (rt) snprintf(how, sizeof how, "routed, ttl %u left", (unsigned)rt->ttl);
+        con("[trace] %s answered in %.1f s (%s)", station, now_mono() - n->trace_at, how);
+        n->trace_to[0] = '\0';
+    }
     if (dropped[0])
         con("[page] %s: unfinished page dropped, four other pages are being received (ask again)", dropped);
     if (rc == WA_STATUS) {
@@ -10790,6 +10824,157 @@ static void cmd_page(node_t *n, const char *arg)
             "page show [STATION/]NAME | page remove [STATION/]NAME");
         break;
     }
+}
+
+/* --- Operator dot commands (Eggdrop-inspired): .msg .whoami .whois .ignore
+ *     .unignore .trace .history .time .help. Only .msg and .trace use the line. --- */
+
+static const char *const DOT_HELP[] = {
+    "Party line: .away [@ID] [reason] | .back [@ID] | .me [@ID] <action> | .msg @ID <text>",
+    "Presence: .who | .seen ID | .whois ID | .whoami | .ignore [ID] | .unignore ID",
+    "Network: .bots | .bottree | .botinfo [@ID] | .motd [@ID] | .trace [@ID] | .uptime | .time",
+    "Messages: .note @ID <text> | .banner <text> (all stations) | .history [N]",
+    "Sent on the line: .away .back .me .msg .note .banner, and the @ID requests; the rest is local.",
+};
+
+static void whois_station(const node_t *n, const char *id)
+{
+    static pent_t list[WEB_LIST_MAX];
+    const char *peer = n->peer[0] ? n->peer : "?", *pst = strcmp(id, "?") ? id : "peer";
+    char pages[480] = "";
+    uint64_t bytes = 0;
+    size_t used = 0, shown = 0;
+    if (!strcmp(id, n->id)) {
+        con("[whois] %s | this station (.whoami)", id);
+        return;
+    }
+    if (!strcmp(id, peer)) con("[whois] %s | direct peer, link %s", id, link_word(n));
+    else con("[whois] %s | not on this line: reached through relay offices, if any", id);
+    size_t i = 0;
+    while (i < n->heard_n && strcmp(n->heard[i].id, id)) i++;
+    if (i == n->heard_n) {
+        con("[whois] %s | not heard this session", id);
+    } else {
+        const heard_t *h = &n->heard[i];
+        con("[whois] %s | last %s %s%s%s%s%s", id, type_name(h->type), h->last, h->reported[0] ? " | alive " : "",
+            h->reported, h->reported[0] ? ": " : "", h->status);
+    }
+    size_t count = page_list(n, true, list, WEB_LIST_MAX, &bytes);
+    for (size_t k = 0; k < count && k < WEB_LIST_MAX; k++) {
+        if (strcmp(list[k].station, pst)) continue;
+        int w = snprintf(pages + used, sizeof pages - used, "%s%s (%" PRIu32 " B)", shown ? ", " : "",
+                         list[k].name, list[k].size);
+        if (w < 0 || (size_t)w >= sizeof pages - used) {
+            pages[used] = '\0';
+            snprintf(pages + used, sizeof pages - used, ", ...");
+            break;
+        }
+        used += (size_t)w;
+        shown++;
+    }
+    con("[whois] %s | pages here: %s", id, shown ? pages : "none");
+    int ig = ignore_find(n, id);
+    if (ig >= 0) con("[whois] %s | ignored: %lu chat/alive line(s) hidden", id, n->ignored_hidden[ig]);
+}
+
+static void ignore_command(node_t *n, const char *cmd, const char *arg)
+{
+    bool list = !strcmp(cmd, ".ignores") || (!strcmp(cmd, ".ignore") && !*arg), del = !strcmp(cmd, ".unignore");
+    if ((list && *arg) || (!list && strcmp(arg, "?") && !id_valid(arg, strlen(arg)))) {
+        con("[console] usage: .ignore [ID] | .unignore ID (use ? for an unbound peer)");
+        return;
+    }
+    if (list) {
+        if (!n->ignored_n) con("[ignore] nobody is ignored");
+        for (size_t i = 0; i < n->ignored_n; i++)
+            con("[ignore] %s | %lu chat/alive line(s) hidden", n->ignored[i], n->ignored_hidden[i]);
+        return;
+    }
+    int i = ignore_find(n, arg);
+    if (del) {
+        if (i < 0) {
+            con("[ignore] %s is not ignored", arg);
+            return;
+        }
+        con("[ignore] %s shown again: %lu line(s) were hidden (.history shows the chat)", arg, n->ignored_hidden[i]);
+        n->ignored_n--;
+        memmove(n->ignored[i], n->ignored[i + 1], (n->ignored_n - (size_t)i) * sizeof n->ignored[0]);
+        memmove(&n->ignored_hidden[i], &n->ignored_hidden[i + 1], (n->ignored_n - (size_t)i) * sizeof n->ignored_hidden[0]);
+    } else if (!strcmp(arg, n->id)) {
+        con("[ignore] %s is this station", arg);
+    } else if (i >= 0) {
+        con("[ignore] %s is already ignored", arg);
+    } else if (n->ignored_n == HEARD_MAX) {
+        con("[ignore] the list is full (%d stations): .unignore one first", HEARD_MAX);
+    } else {
+        strcpy(n->ignored[n->ignored_n], arg);
+        n->ignored_hidden[n->ignored_n++] = 0;
+        con("[ignore] chat and presence from %s hidden here, still acknowledged and logged; mail, bulletins, "
+            "alerts and files are always shown", arg);
+    }
+}
+
+static bool operator_command(node_t *n, const char *cmd, const char *arg)
+{
+    if (!strcmp(cmd, ".msg")) {
+        char db[ID_MAX + 1];
+        const char *err = NULL, *dest = *arg == '@' ? route_dest(n, &arg, db, &err) : NULL;
+        if (!err && (!dest || route_all(dest) || !*arg)) err = "usage: .msg @ID <text> (chat to one station)";
+        if (!err) text_send(n, T_CHAT, dest, (const uint8_t *)arg, strlen(arg), &err);
+        if (err) con("[console] %s", err);
+    } else if (!strcmp(cmd, ".whoami")) {
+        if (*arg) con("[console] usage: .whoami");
+        else con("[whoami] %s | peer %s (link %s) | key check %s | dest %s | ttl %u", n->id,
+                 n->peer[0] ? n->peer : "none", link_word(n), n->ktx.kc, n->dest[0] ? n->dest : "none", n->ttl);
+    } else if (!strcmp(cmd, ".whois")) {
+        if (strcmp(arg, "?") && !id_valid(arg, strlen(arg))) con("[console] usage: .whois ID (use ? for an unbound peer)");
+        else whois_station(n, arg);
+    } else if (!strcmp(cmd, ".ignore") || !strcmp(cmd, ".ignores") || !strcmp(cmd, ".unignore")) {
+        ignore_command(n, cmd, arg);
+    } else if (!strcmp(cmd, ".trace")) {
+        size_t before = n->spool_n;
+        char request[40];
+        if (*arg && (arg[0] != '@' || !strcmp(arg, "@-") || !id_valid(arg + 1, strlen(arg + 1)))) {
+            con("[console] usage: .trace [@ID] (no ID: the station at the other end of the line)");
+            return true;
+        }
+        snprintf(request, sizeof request, "get %.17s%strace", arg, *arg ? " " : "");
+        cmd_page(n, request);
+        if (n->spool_n > before) {
+            snprintf(n->trace_to, sizeof n->trace_to, "%s", *arg ? arg + 1 : page_line_station(n));
+            n->trace_at = now_mono();
+            con("[trace] waiting for %s: any answer to this page request, even \"no such page\", gives the round trip",
+                n->trace_to);
+        }
+    } else if (!strcmp(cmd, ".history")) {
+        char box[24];
+        size_t al = strlen(arg);
+        unsigned long count = al ? strtoul(arg, NULL, 10) : 10;
+        if (al && (al > 3 || strspn(arg, "0123456789") != al || count < 1 || count > 100)) {
+            con("[console] usage: .history [N] (last N chat lines, 1 to 100, default 10)");
+            return true;
+        }
+        snprintf(box, sizeof box, "chat %lu", count);
+        cmd_read(n, box);
+    } else if (!strcmp(cmd, ".time")) {
+        time_t t = time(NULL);
+        struct tm lt, ut;
+        char local[24], utc[24];
+        if (*arg) {
+            con("[console] usage: .time");
+            return true;
+        }
+        localtime_r(&t, &lt);
+        gmtime_r(&t, &ut);
+        strftime(local, sizeof local, "%Y-%m-%d %H:%M:%S", &lt);
+        strftime(utc, sizeof utc, "%Y-%m-%d %H:%M:%S", &ut);
+        con("[time] %s local | %s UTC", local, utc);
+    } else if (!strcmp(cmd, ".help")) {
+        for (size_t i = 0; i < sizeof DOT_HELP / sizeof DOT_HELP[0]; i++) con("[help] %s", DOT_HELP[i]);
+    } else {
+        return false;
+    }
+    return true;
 }
 
 /* --- Local web gateway (spec section 5): --web PORT, HTTP/1.1 on 127.0.0.1 only.
