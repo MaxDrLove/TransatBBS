@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TransatBBS V1.3 — store-and-forward BBS for slow, noisy or Morse links</title>
-<meta name="description" content="TransatBBS: peer-to-peer BBS in C11 + POSIX for slow, noisy links, from 115200 baud down to a hand-keyed Morse line. Encrypted mail, alerts, chat and files, relay offices with store-and-forward routing, light pages (a tiny web over slow links), Lua scripts, sealed keys and encrypted storage.">
-<meta name="keywords" content="TransatBBS, TRANSAT-MORSE, TRANSAT-NET, TRANSAT-VAULT, TRANSAT-WEB, TRANSAT-SCRIPT, light pages, tiny web over slow links, small web, gemtext, local web gateway, Lua scripts, Lua 5.4, auto-responder, Morse code, telegraph, CW, hand key, telegram, radiogram, 5-letter groups, Reed-Solomon, forward error correction, GF(32), relay office, store and forward, routing, multi-hop, custody transfer, replay protection, sealed key, passphrase, PBKDF2, encrypted storage, data at rest, off-grid, no Internet, emergency communication, military telegraph, field telephone line, paper key, offline, BBS, peer-to-peer, slow link, noisy link, low bandwidth, serial, 8N1, HF radio, packet radio, ChaCha20, HMAC-SHA256, LZ77, CRC32, progressive image, motion video, webcam, C11, POSIX, Raspberry Pi">
+<title>TransatBBS V1.4 — store-and-forward BBS for slow, noisy or Morse links and G7 hubs</title>
+<meta name="description" content="TransatBBS: peer-to-peer BBS in C11 + POSIX for slow, noisy links, from 115200 baud down to a hand-keyed Morse line. Encrypted mail, alerts, chat and files, relay offices with store-and-forward routing, multi-country hubs (a G7 network of seven countries), light pages (a tiny web over slow links), Lua scripts, sealed keys and encrypted storage.">
+<meta name="keywords" content="TransatBBS, G7, G7 hub network, multi-country, international network, hub, Canada, United States, United Kingdom, France, Germany, Italy, Japan, world clock, time zones, UTF-8, multilingual, TRANSAT-MORSE, TRANSAT-NET, TRANSAT-VAULT, TRANSAT-WEB, TRANSAT-SCRIPT, light pages, tiny web over slow links, small web, gemtext, local web gateway, Lua scripts, Lua 5.4, auto-responder, Morse code, telegraph, CW, hand key, telegram, radiogram, 5-letter groups, Reed-Solomon, forward error correction, GF(32), relay office, store and forward, routing, multi-hop, custody transfer, replay protection, sealed key, passphrase, PBKDF2, encrypted storage, data at rest, off-grid, no Internet, emergency communication, military telegraph, field telephone line, paper key, offline, BBS, peer-to-peer, slow link, noisy link, low bandwidth, serial, 8N1, HF radio, packet radio, ChaCha20, HMAC-SHA256, LZ77, CRC32, progressive image, motion video, webcam, C11, POSIX, Raspberry Pi">
 <meta name="author" content="MaxDrLove">
 <link rel="canonical" href="https://maxdrlove.github.io/TransatBBS/">
 <meta name="theme-color" content="#0a0e13">
@@ -13,19 +13,19 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="TransatBBS">
 <meta property="og:title" content="TransatBBS — Stay in touch without the Internet">
-<meta property="og:description" content="Send mail, share small web pages and check operator status over serial or Morse lines. Try two stations and a relay office in the offline simulator, or run the C11 BBS.">
+<meta property="og:description" content="Send mail, share small web pages and check operator status over serial or Morse lines, across a seven-country G7 hub network. Try it in the offline simulator, or run the C11 BBS.">
 <meta property="og:url" content="https://maxdrlove.github.io/TransatBBS/">
-<meta property="og:image" content="https://maxdrlove.github.io/TransatBBS/assets/og-image.png?v=party-line">
+<meta property="og:image" content="https://maxdrlove.github.io/TransatBBS/assets/og-image.png?v=g7">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="TransatBBS: two stations linked by a relay, with a Morse signal and a party-line console showing an operator back on duty.">
+<meta property="og:image:alt" content="TransatBBS V1.4: map of the G7 hub network (Ottawa, Washington, London, Paris, Berlin, Rome, Tokyo) and the Paris hub console showing the local time of the seven capitals.">
 <meta property="og:locale" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="TransatBBS — Stay in touch without the Internet">
-<meta name="twitter:description" content="Send mail, share small web pages and check operator status over serial or Morse lines. Try the offline simulator or run the C11 BBS.">
-<meta name="twitter:image" content="https://maxdrlove.github.io/TransatBBS/assets/og-image.png?v=party-line">
-<meta name="twitter:image:alt" content="TransatBBS: two stations linked by a relay, with a Morse signal and a party-line console showing an operator back on duty.">
+<meta name="twitter:description" content="Mail, small web pages and operator status over serial or Morse lines, across a seven-country G7 hub network. Try the offline simulator or run the C11 BBS.">
+<meta name="twitter:image" content="https://maxdrlove.github.io/TransatBBS/assets/og-image.png?v=g7">
+<meta name="twitter:image:alt" content="TransatBBS V1.4: map of the G7 hub network (Ottawa, Washington, London, Paris, Berlin, Rome, Tokyo) and the Paris hub console showing the local time of the seven capitals.">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
 <link rel="icon" href="assets/icon-512.png" type="image/png" sizes="512x512">
@@ -34,17 +34,17 @@
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "TransatBBS",
-  "description": "Peer-to-peer BBS in C11 + POSIX for slow and noisy links (TCP, 8N1 serial or Morse telegraph line), with encrypted and authenticated frames, a persistent spool, relay offices with store-and-forward routing, replay protection, sealed keys and encrypted storage, light pages (a tiny web over slow links), station scripts in Lua, TRANSAT-VISION progressive images and motion video, and TRANSAT-MORSE telegrams in 5-letter Morse groups with Reed-Solomon error correction for off-grid and emergency communication without Internet.",
+  "description": "Peer-to-peer BBS in C11 + POSIX for slow and noisy links (TCP, 8N1 serial or Morse telegraph line), with encrypted and authenticated frames, a persistent spool, relay offices with store-and-forward routing, multi-country hubs (a seven-country G7 reference network), replay protection, sealed keys and encrypted storage, light pages (a tiny web over slow links), station scripts in Lua, TRANSAT-VISION progressive images and motion video, and TRANSAT-MORSE telegrams in 5-letter Morse groups with Reed-Solomon error correction for off-grid and emergency communication without Internet.",
   "url": "https://maxdrlove.github.io/TransatBBS/",
   "operatingSystem": "Linux, macOS, Windows (Cygwin build), Raspberry Pi",
   "applicationCategory": "CommunicationApplication",
-  "softwareVersion": "1.3.4",
+  "softwareVersion": "1.4.0",
   "programmingLanguage": "C",
   "license": "https://opensource.org/licenses/MIT",
   "codeRepository": "https://github.com/MaxDrLove/TransatBBS",
   "downloadUrl": "https://github.com/MaxDrLove/TransatBBS/releases/latest",
-  "image": "https://maxdrlove.github.io/TransatBBS/assets/og-image.png?v=party-line",
-  "keywords": "Morse code, telegraph, CW, telegram, radiogram, Reed-Solomon, off-grid, no Internet, emergency communication, military telegraph, BBS, slow link, HF radio, relay office, store and forward, routing, replay protection, sealed key, encrypted storage, light pages, tiny web over slow links, gemtext, Lua scripts, ChaCha20, HMAC-SHA256",
+  "image": "https://maxdrlove.github.io/TransatBBS/assets/og-image.png?v=g7",
+  "keywords": "G7, multi-country hub network, international, Morse code, telegraph, CW, telegram, radiogram, Reed-Solomon, off-grid, no Internet, emergency communication, military telegraph, BBS, slow link, HF radio, relay office, store and forward, routing, replay protection, sealed key, encrypted storage, light pages, tiny web over slow links, gemtext, Lua scripts, ChaCha20, HMAC-SHA256",
   "featureList": [
     "Mail, bulletins, alerts, presence and chat over links from 25 bit/s to 115200 baud",
     "Party line: away and back notices, chat actions and local last-heard reports",
@@ -56,11 +56,12 @@
     "Reed-Solomon RS(31,25) over GF(32): 3 wrong or 6 unreadable letters repaired per block",
     "Paper telegrams and paper keys for a hand key, a radiogram or a courier",
     "TRANSAT-NET: station names, keys bound to each direction of a line, routed messages and relay offices (store-and-forward, custody transfer)",
+    "Multi-country hubs: one station name per country, one process per line; the G7 reference network joins Ottawa, Washington, London, Paris, Berlin, Rome and Tokyo, with a G7 world clock",
     "Persistent replay protection: a window of 4096 sequence numbers kept across restarts",
     "TRANSAT-VAULT: key files sealed with a passphrase (PBKDF2), encrypted and authenticated storage",
     "TRANSAT-WEB: light pages of at most 4096 bytes in a ten-line markup, a tiny web over slow links, Morse lines and relay offices, with a local web gateway",
     "TRANSAT-SCRIPT: station scripts in Lua 5.4 (auto-responder, beacon, message board) run in a sandbox",
-    "Web demonstrator with simulator (two stations or a relay office), light page viewer, Morse sidetone and telegram decoder, guided demos and a full tour, working offline"
+    "Web demonstrator with simulator (two stations, a relay office or the twelve processes of the G7 hub network), light page viewer, Morse sidetone and telegram decoder, guided demos and a full tour, working offline"
   ],
   "author": { "@type": "Person", "name": "MaxDrLove", "url": "https://github.com/MaxDrLove" },
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
@@ -335,23 +336,52 @@ body.guiding main{padding-bottom:190px}body.guiding .toast{bottom:190px}
 .brand .links a:hover{border-color:var(--eu);color:var(--eu)}
 footer.site{border-top:1px solid var(--line);padding:12px 16px 20px;color:var(--dim);font-size:12.5px;display:flex;flex-wrap:wrap;gap:6px 16px;justify-content:space-between}
 footer.site nav{display:flex;flex-wrap:wrap;gap:12px}
+/* G7 hub network (TRANSAT-NET 4.5) */
+.g7-top{display:grid;grid-template-columns:minmax(0,1fr) 310px;gap:10px;margin-bottom:10px}
+@media (max-width:860px){.g7-top{grid-template-columns:minmax(0,1fr)}}
+#g7Map{width:100%;height:auto;background:var(--panel);border:1px solid var(--line);border-radius:8px;display:block}
+#g7Map .ln{stroke:#2a3b4d;stroke-width:3;stroke-dasharray:6 5;transition:stroke .25s}
+#g7Map .ln.up{stroke:#2e7d4f;stroke-dasharray:none}
+#g7Map .ln.hot{stroke:var(--warn)}
+#g7Map .hub{cursor:pointer}
+#g7Map .hub circle{fill:#0d141c;stroke:var(--eu);stroke-width:2}
+#g7Map .hub.sel circle{fill:#173042;stroke:var(--warn);stroke-width:3}
+#g7Map .hub.off circle{stroke:var(--err);stroke-dasharray:4 3}
+#g7Map .hub:focus{outline:none}#g7Map .hub:focus-visible circle{stroke:#fff}
+#g7Map text{fill:var(--txt);font:12px system-ui,sans-serif;text-anchor:middle;pointer-events:none}
+#g7Map .hub .id{font:bold 14px var(--mono)}
+#g7Map .city{fill:var(--dim);font-size:11.5px}
+#g7Map .lnl{fill:var(--dim);font:11px var(--mono)}
+#g7Map .sea{fill:#0b1520}
+.g7-clocks{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-size:13px;display:grid;gap:3px;align-content:start}
+.g7-clocks div{display:grid;grid-template-columns:24px 82px minmax(0,1fr);gap:6px;font-family:var(--mono);font-size:12.5px;white-space:nowrap}
+.g7-clocks b{color:var(--eu)}.g7-clocks .h{display:block;color:var(--dim);font-family:inherit;font-size:12px;white-space:normal}
+.g7-hubs{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px}
+.g7-hubs button b{font-family:var(--mono);color:var(--eu)}
+.g7-hubs button.sel{border-color:var(--warn);background:#1d2a36}
+.g7-hubs button i{font-style:normal;font-size:11px;color:#000;background:var(--warn);border-radius:8px;padding:0 5px;margin-left:4px}
+.g7-hubs button i:empty{display:none}
+.g7-node pre.term{height:360px}
+.g7-node .node-head label{font-size:12.5px;color:var(--dim)}
+.g7-tag{color:var(--dim)}
 </style>
 </head>
 <body>
 <header class="top">
-  <div class="brand"><b>TransatBBS</b><span class="ver">V1.3</span>
+  <div class="brand"><b>TransatBBS</b><span class="ver">V1.4</span>
     <span class="sub">Peer-to-peer BBS over a slow or noisy link — web demonstrator of the C11 + POSIX code</span>
     <span class="links"><a href="https://github.com/MaxDrLove/TransatBBS" target="_blank" rel="noopener">GitHub</a>
       <a href="https://github.com/MaxDrLove/TransatBBS/releases/latest" target="_blank" rel="noopener">⬇ Download</a></span></div>
   <nav class="tabs" id="tabs">
     <button data-tab="sim" class="active">Simulator</button>
+    <button data-tab="g7" title="Seven hubs, one per G7 country, joined by six international lines">G7 hubs</button>
     <button data-tab="vision">Vision</button>
     <button data-tab="morse">Morse</button>
     <button data-tab="frames">Frames</button>
     <button data-tab="code">C code</button>
     <button data-tab="plan">Technical plan</button>
     <button data-tab="tests">Self-tests</button>
-    <button id="btnTour" class="tour" title="Runs the guided demos of the Simulator, Vision, Morse and Frames tabs in turn, then the self-tests. Choosing a tab stops it.">▶ Full tour</button>
+    <button id="btnTour" class="tour" title="Runs the guided demos of the Simulator, G7 hubs, Vision, Morse and Frames tabs in turn, then the self-tests. Choosing a tab stops it.">▶ Full tour</button>
   </nav>
 </header>
 
@@ -415,6 +445,43 @@ footer.site nav{display:flex;flex-wrap:wrap;gap:12px}
     (<code>localStorage</code>), the same replay window, routing rules and hand-off entries (TRANSAT-NET) and the same console messages.
     <span id="simHint">The TCP link 127.0.0.1:9000 is simulated</span> with the selected baud rate and noise.
     Type <code>help</code> in a terminal.</p>
+</section>
+
+<!-- ===================== G7 HUBS ===================== -->
+<section class="tab" id="tab-g7">
+  <div class="controls">
+    <b class="ctl-title" title="TRANSAT-NET 4.5: one hub per G7 country, six international lines in a tree without loops">G7 hub network</b>
+    <label title="--baud of the six simulated international lines">Baud rate
+      <select id="g7Baud"><option>300</option><option>1200</option><option selected>2400</option><option>9600</option></select> baud</label>
+    <label title="--noise of the six lines: bytes out of 10,000 hit on transmission">Noise
+      <input type="range" id="g7Noise" min="0" max="200" value="20"><output id="g7NoiseOut" class="mono">20</output>/10000</label>
+    <label title="Speeds up simulated time; the clocks below follow it">Speed
+      <select id="g7Speed"><option value="5">×5</option><option value="20" selected>×20</option><option value="100">×100</option></select></label>
+    <button id="g7Power" title="Stops or starts the twelve line processes of the seven hubs">■ Stop the hubs</button>
+    <button id="g7Guide" title="Mail from Tokyo to Rome, a broadcast from Ottawa, greetings in six languages, the G7 clocks and a round trip">▶ Guided demo</button>
+    <span class="clock" id="g7SimClock"></span>
+  </div>
+  <div class="g7-top">
+    <svg id="g7Map" viewBox="0 0 640 250" role="group" aria-label="G7 hub network: Ottawa and Tokyo are joined to Washington, Washington to London, London to Paris, Paris to Berlin and to Rome"></svg>
+    <div class="g7-clocks" id="g7Clocks"></div>
+  </div>
+  <div class="g7-hubs" id="g7Hubs" aria-label="Hubs"></div>
+  <div class="node g7-node">
+    <div class="node-head"><span class="name" id="g7Name"></span><span class="role" id="g7Role"></span><span class="state" id="g7State"></span><span class="sp"></span>
+      <label title="One process per international line, each with its own data directory (--dir). A command typed in any of them reaches every country: the hub hands it to the line that leads there.">type at
+        <select id="g7Proc"></select></label></div>
+    <div class="cmdline" id="g7Cmd"></div>
+    <div id="g7Terms"></div>
+    <div class="prompt"><span id="g7Prompt"></span><input type="text" id="g7Input" spellcheck="false" autocomplete="off" aria-label="Command for the selected hub"
+      placeholder="mail @jp Hello Tokyo | alert @* Storm warning | .time g7 | .trace @it | page get @de"></div>
+    <div class="quick" id="g7Quick"></div>
+  </div>
+  <p class="hint">Seven hubs, one per G7 country: Ottawa (<code>ca</code>), Washington (<code>us</code>), London (<code>uk</code>), Paris (<code>fr</code>),
+    Berlin (<code>de</code>), Rome (<code>it</code>) and Tokyo (<code>jp</code>). Six international lines join them in a tree, so a message has exactly one
+    way to go and a broadcast reaches every hub once. Each line has its own key. A hub runs one <code>transat_bbs</code> process per line, all with the same
+    <code>--node</code>, each with its own <code>--dir</code>; the <code>--forward</code> tables hand traffic between them. Messages may be written in any language (UTF-8).
+    Here the lines are simulated TCP links; in the field each one is a serial line, a radio modem or a Morse circuit (<code>--serial</code>, <code>--morse</code>).
+    Console times are UTC; the network pauses while another tab is shown.</p>
 </section>
 
 <!-- ===================== VISION ===================== -->
@@ -723,7 +790,7 @@ footer.site nav{display:flex;flex-wrap:wrap;gap:12px}
 <!-- ===================== PLAN ===================== -->
 <section class="tab doc" id="tab-plan">
 <div class="card">
-<h2>TransatBBS V1.3: technical plan and usage</h2>
+<h2>TransatBBS V1.4: technical plan and usage</h2>
 <p class="hint">Reference document. The “→ code” links open the matching section of <code>transat_bbs.c</code>. Specifications:
 <a href="https://github.com/MaxDrLove/TransatBBS/blob/main/docs/TRANSAT-MORSE.md" target="_blank" rel="noopener">docs/TRANSAT-MORSE.md</a>,
 <a href="https://github.com/MaxDrLove/TransatBBS/blob/main/docs/TRANSAT-NET.md" target="_blank" rel="noopener">docs/TRANSAT-NET.md</a>,
@@ -732,7 +799,7 @@ footer.site nav{display:flex;flex-wrap:wrap;gap:12px}
 <a href="https://github.com/MaxDrLove/TransatBBS/blob/main/docs/TRANSAT-SCRIPT.md" target="_blank" rel="noopener">docs/TRANSAT-SCRIPT.md</a>.</p>
 
 <h3>Objective</h3>
-<p>Peer-to-peer BBS prototype in C11 + POSIX for exchanges over a slow or noisy link. A line joins two nodes, over a local TCP test link, an 8N1 serial line or a Morse telegraph line; since V1.3 a <b>relay office</b> joins several lines and forwards routed messages from one to the next (TRANSAT-NET), stations publish and fetch <b>light pages</b> (TRANSAT-WEB) and a station can run a <b>Lua script</b> (TRANSAT-SCRIPT). No third-party package is required to build on Linux or POSIX macOS. Protocol V1.1 is <b>not compatible</b> with the V1 draft; without <code>--peer</code> and without routed messages, V1.3 is bit-exact with V1.2 on the wire.</p>
+<p>Peer-to-peer BBS prototype in C11 + POSIX for exchanges over a slow or noisy link. A line joins two nodes, over a local TCP test link, an 8N1 serial line or a Morse telegraph line; since V1.3 a <b>relay office</b> joins several lines and forwards routed messages from one to the next (TRANSAT-NET), stations publish and fetch <b>light pages</b> (TRANSAT-WEB) and a station can run a <b>Lua script</b> (TRANSAT-SCRIPT). Since V1.4 a <b>hub</b> is one station name served by one process per line, so that a country is a single address whatever line a message comes in on; the reference network joins the seven <b>G7</b> countries. No third-party package is required to build on Linux or POSIX macOS. Protocol V1.1 is <b>not compatible</b> with the V1 draft; without <code>--peer</code> and without routed messages, V1.4 is bit-exact with V1.2 on the wire, and V1.4 changes nothing on the wire compared with V1.3.</p>
 
 <h3>Architecture</h3>
 <ol>
@@ -745,7 +812,7 @@ footer.site nav{display:flex;flex-wrap:wrap;gap:12px}
 <li>Files: metadata then 256-byte blocks, final SHA256 hash, 200 KiB limit, one active incoming transfer. <a class="goto" href="#" data-goto="13">→ §13 receiving</a> <a class="goto" href="#" data-goto="14">§14 sending</a></li>
 <li>Images and video: TRANSAT-VISION compact frames (A5 5A), interleaved with priorities 2 and 3 after the priority 0 and 1 spool frames. See the TRANSAT-VISION section below. <a class="goto" href="#" data-goto="16">→ §16 codec</a> <a class="goto" href="#" data-goto="17">§17 streams</a></li>
 <li>Morse telegraph lines and paper: TRANSAT-MORSE M-frames in 5-letter groups with Reed-Solomon FEC (<code>--morse WPM</code>, <code>telegram</code>, <code>copy</code>, paper keys). See the TRANSAT-MORSE section below. <a class="goto" href="#" data-goto="18">→ §18 codec</a> <a class="goto" href="#" data-goto="19">§19 line</a></li>
-<li>Station names and relay offices: TRANSAT-NET binds the keys of a line to its two stations and to the direction (<code>--peer</code>), routes messages (<code>@DEST</code>, hop limit) and forwards them from line to line through relay offices, with a persistent replay window. See the TRANSAT-NET section below. <a class="goto" href="#" data-goto="20">→ §20 relay office</a> <a class="goto" href="#" data-goto="7">§7 keys, routing header, replay window</a></li>
+<li>Station names and relay offices: TRANSAT-NET binds the keys of a line to its two stations and to the direction (<code>--peer</code>), routes messages (<code>@DEST</code>, hop limit) and forwards them from line to line through relay offices, with a persistent replay window. A hub runs one process per line under one station name (<code>--dir</code>): what is typed at any of them leaves on the line that leads to its destination. See the TRANSAT-NET section and “G7 hub network” below. <a class="goto" href="#" data-goto="20">→ §20 relay office</a> <a class="goto" href="#" data-goto="7">§7 keys, routing header, replay window</a></li>
 <li>Keys and storage: TRANSAT-VAULT seals the key file under a passphrase; a station started with a sealed key encrypts and authenticates its logs, received files, images and relay hand-offs. See the TRANSAT-VAULT section below.</li>
 <li>Light pages: TRANSAT-WEB adds two frame types, web-get (10) and web-page (11): a station publishes short text pages, another asks for one or receives it unasked; <code>--web PORT</code> serves a small local web gateway. See the TRANSAT-WEB section below.</li>
 <li>Scripts: TRANSAT-SCRIPT runs one sandboxed Lua 5.4 script in the station (<code>--script FILE</code>): events for messages, files, pages and console lines. See the TRANSAT-SCRIPT section below.</li>
@@ -781,6 +848,21 @@ eu&gt; mail @na Hello across the office</pre>
 <p>The office runs one process per line (<code>r1</code>, <code>r2</code>), each with its own key and data directory; they hand messages to each other through <code>data_r2/outbox</code> and <code>data_r1/outbox</code>.
 Choose <b>Topology: relay office</b> in the simulator to run these four stations in the page. <a class="goto" href="#" data-goto="20">→ §20</a></p>
 
+<h3>G7 hub network (twelve terminals)</h3>
+<pre>   ca Ottawa ─┐                 ┌─ de Berlin
+              us Washington ─── uk London ─── fr Paris
+   jp Tokyo ──┘                 └─ it Rome</pre>
+<p>A <b>hub</b> is a relay office whose processes share one station name: one process per international line, all started with the same <code>--node</code>, each with its own data directory (<code>--dir</code>). Six lines in a tree join the seven countries, so there is exactly one way between two hubs and a broadcast reaches every hub once. Paris has three lines, so three processes; each <code>--forward</code> names the sibling that leads to a country, and the entry without a list is the default route:</p>
+<pre>./transat_bbs --node fr --peer uk --dir data_fr-uk --client 127.0.0.1:9103 --key-file uk-fr.key --forward de=data_fr-de --forward it=data_fr-it
+./transat_bbs --node fr --peer de --dir data_fr-de --server 9104 --key-file fr-de.key --forward it=data_fr-it --forward data_fr-uk
+./transat_bbs --node fr --peer it --dir data_fr-it --server 9105 --key-file fr-it.key --forward de=data_fr-de --forward data_fr-uk
+tools/g7.sh keys     # the six line keys
+tools/g7.sh tmux     # the whole network on one computer (Windows: demo-g7.cmd)
+fr&gt; mail @jp Sent from the Berlin line
+[relay] mail for jp handed to data_fr-uk/outbox (the line that leads there), ttl 7</pre>
+<p>A routed message typed at any process of a hub leaves on the line that leads to its destination, with the full hop limit; <code>@*</code> goes on every line of the hub. Answers to <code>page get @ID</code> and <code>.trace @ID</code> come back on the line the request left on, to that process. <code>.time g7</code> shows the local time of the seven capitals, with the daylight-saving rules of North America, the EU and the UK. Text is UTF-8 end to end, in any language.
+Open the <b>G7 hubs</b> tab to run the twelve processes in the page. <a class="goto" href="#" data-goto="20">→ §20</a></p>
+
 <h3>Light pages, web gateway and script (options)</h3>
 <pre>mkdir -p data_na/www &amp;&amp; printf '# Station NA\nOpen 06:00-22:00 UTC.\n' &gt; data_na/www/index.gmi
 ./transat_bbs --node na --peer eu --client 127.0.0.1:9000 --baud 1200 --key-file secret.key --web 8080 --script scripts/autoreply.lua
@@ -801,7 +883,7 @@ eu&gt; page get</pre>
 <li>Network: <code>.bots</code> lists the local station, its peer and other recent sources. <code>.bottree</code> shows the local line and configured hand-offs, not a map of distant links. <code>.uptime</code> measures this session.</li>
 <li><code>.botinfo</code> summarizes this station. <code>.motd</code> reads a locally available message of the day. Add <code>@na</code> to request the corresponding light page from one station. Try <code>.botinfo @na</code> in a new simulator session, then <code>page show na/botinfo</code>.</li>
 <li><code>.note @na Shift starts at 18:00</code> sends routed mail to one station (relays can read it). <code>.banner Net opens at 18:00</code> sends a bulletin to <strong>all reachable stations</strong>.</li>
-<li>More: <code>.msg @na Are you on the spare?</code> sends a chat line to one station. <code>.whois na</code> and <code>.whoami</code> summarize what this station knows, locally. <code>.ignore na</code> hides chat and presence from na for this session (still acknowledged and logged; <code>.history</code> shows the chat, <code>.unignore na</code> undoes it). <code>.trace @na</code> asks na for a page named <code>trace</code> and prints the round trip of any answer. <code>.time</code> shows local and UTC time; <code>.help</code> lists every dot command.</li>
+<li>More: <code>.msg @na Are you on the spare?</code> sends a chat line to one station. <code>.whois na</code> and <code>.whoami</code> summarize what this station knows, locally. <code>.ignore na</code> hides chat and presence from na for this session (still acknowledged and logged; <code>.history</code> shows the chat, <code>.unignore na</code> undoes it). <code>.trace @na</code> asks na for a page named <code>trace</code> and prints the round trip of any answer. <code>.time</code> shows local and UTC time, <code>.time g7</code> the time of the seven G7 capitals; <code>.help</code> lists every dot command.</li>
 <li><code>file guide.txt</code> (max 200 KiB)</li>
 <li><code>vision image photo.pgm</code>, <code>vision video SRC</code>, <code>vision test</code>, <code>vision show</code>, <code>vision stop</code>, <code>vision size 64x48</code> (TRANSAT-VISION, see below)</li>
 <li><code>telegram [seq]</code>, <code>copy</code> (paper telegrams, TRANSAT-MORSE)</li>
@@ -836,7 +918,7 @@ on a second prompt (an empty line cancels). On a terminal, messages are coloured
 <li>A frame is acknowledged after its durable writes (log, file block, hand-off entry, replay journal). Replay protection is persistent since V1.3: each station keeps, across restarts, a window of 4096 sequence numbers of the station at the other end of its line, and with <code>--peer</code> frames and ACKs are bound to their direction (no reflection). Delivery is at least once: a crash between two durable writes can deliver or forward a message twice. No exactly-once guarantee.</li>
 <li>If the receiver crashes, the state of partial blocks is not restored; blocks already acknowledged will not be retransmitted. File resumption is unreliable.</li>
 <li>ACK processing is synchronous and the loop is single-threaded; a slow write can delay reading. Non-blocking serial writes can fail with EAGAIN.</li>
-<li>Multi-hop exists through relay offices only (TRANSAT-NET): static forwarding tables, hop-by-hop keys and custody transfer at each hop. A relay office decrypts and re-encrypts, so it <b>sees the plaintext</b>; there is no end-to-end encryption across an office, no dynamic routing, no public Internet connectivity, no account management and no asymmetric signatures. A station name is an identifier bound to the keys of a line, not the authenticated identity of a person.</li>
+<li>Multi-hop exists through relay offices only (TRANSAT-NET): static forwarding tables, hop-by-hop keys and custody transfer at each hop. A relay office decrypts and re-encrypts, so it <b>sees the plaintext</b>; there is no end-to-end encryption across an office, no dynamic routing, no public Internet connectivity, no account management and no asymmetric signatures. A station name is an identifier bound to the keys of a line, not the authenticated identity of a person. The processes of a hub share a station name but not their data: each keeps its own logs and replay window, and an answer reaches the process whose line the request left on.</li>
 <li>Data at rest is encrypted and authenticated when the station is started with a sealed key (TRANSAT-VAULT: logs, received files, images, relay hand-offs); with a clear 32-byte key file it is stored in plaintext, as in V1.2. The vault protects a station that is switched off: a running station holds its keys in memory, and file names, sizes and write times stay visible. Obtain consent before distributing the people registry.</li>
 <li>Light pages are text only: at most 4096 bytes, no images, no forms, no links to the outside. A page is not signed by its author: it is protected hop by hop like any message, and a relay office sees it. The web gateway listens on 127.0.0.1 only and has no accounts: whoever can open a browser on the station's machine is the operator.</li>
 <li>A script runs with the rights of the station operator inside a sandbox (no files outside <code>data_ID/script/</code>, no programs, bounded time and memory); it can still send messages and publish pages, so read a script before you run it. This page does not run scripts.</li>
@@ -845,6 +927,12 @@ on a second prompt (an empty line cancels). On a terminal, messages are coloured
 </ul>
 
 <h3>Development plan</h3>
+<p><b>V1.4: multi-country hubs (done)</b></p>
+<ul>
+<li>Hubs: one station name, one process per line (<code>--dir</code>); a message typed at any process leaves on the line that leads to its destination.</li>
+<li>The G7 reference network (Ottawa, Washington, London, Paris, Berlin, Rome, Tokyo), its launchers (<code>tools/g7.sh</code>, <code>demo-g7.cmd</code>) and a 12-process loopback test.</li>
+<li><code>.time g7</code> with the daylight-saving rules of North America, the EU and the UK; the <b>G7 hubs</b> tab of this page.</li>
+</ul>
 <p><b>V1.3: station names, relay offices and storage (done)</b></p>
 <ul>
 <li>Keys bound to the two stations of a line and to the direction (<code>--peer</code>): ACKs and frames can no longer be reflected or replayed the other way.</li>
@@ -1087,7 +1175,7 @@ received files, partial files and VISION images are sealed files that can be wri
 The web page implements sections 1 to 4 bit-exactly (pages, markup, the two frame types, the assembler): try <code>page get</code> in the <b>Simulator</b> tab (panel “Light pages”) and types 10 and 11 in the <b>Frames</b> tab.
 The local web gateway (section 5) exists in the C program only.</p>
 <p>A station publishes a few short pages. Another station asks for one, or receives it unasked, and reads it. A page is a text file of at most 4096 bytes in a ten-line markup,
-so it can cross a 50-baud link, a Morse line or a chain of relay offices. Both stations must run V1.3: an older station rejects the two new frame types as malformed and never acknowledges them.</p>
+so it can cross a 50-baud link, a Morse line or a chain of relay offices. Both stations must run V1.3 or later: an older station rejects the two new frame types as malformed and never acknowledges them.</p>
 <h3>Pages</h3>
 <ul>
 <li>A page name matches <code>[a-z0-9_-]{1,24}</code>; the default page is <code>index</code>. A page is 1 to 4096 bytes of UTF-8 text.</li>
@@ -1249,6 +1337,8 @@ writes a hand-off entry that the C station delivers and reads one written by a C
 the assembler (restart, eviction, CRC failure, status answers), the 1 MiB limit and the markup parser with its two renderers (console text, escaped HTML with links to pages only).
 <code>tests/interop.js</code> exchanges web-get and web-page telegrams with the C binary, fetches a page published by a C station and pushes one to it, when the binary has <code>--web</code>.</td></tr>
 <tr><td>TRANSAT-VISION interop</td><td><code>tests/interop.js</code>: a progressive image sent by the JavaScript core is saved by the C node as a PGM byte-identical to the JavaScript reconstruction; the motion test card of the C node is decoded by the JavaScript core (CRC-16 and tags valid, no malformed data); the JavaScript chunking of the 64x48 test card matches the C self-test digest.</td></tr>
+<tr><td>G7 hub network (V1.4)</td><td><code>tests/loopback.sh</code> section 16 runs the twelve C processes of the G7 network on 127.0.0.1:9100-9105: UTF-8 mail from Tokyo to Rome across four hubs, messages typed at a process whose line does not lead to the destination, a broadcast that reaches every hub exactly once, <code>page get</code> and <code>.trace</code> answered on the line the request left on, <code>.time g7</code>, empty hand-off outboxes and a clean exit of all twelve processes; it also checks the command lines written by <code>tools/g7.sh</code>.
+The in-page self-tests check the hub routing rule, the G7 clock against the browser's time zone database for 2024-2030 and a headless run of the twelve processes of the <b>G7 hubs</b> tab.</td></tr>
 </table>
 </div>
 </section>
@@ -1271,7 +1361,7 @@ the assembler (restart, eviction, CRC failure, status answers), the 1 MiB limit 
 </main>
 
 <footer class="site">
-  <span>TransatBBS V1.3 · © 2026 MaxDrLove · <a href="https://github.com/MaxDrLove/TransatBBS/blob/HEAD/LICENSE" target="_blank" rel="noopener">MIT license</a> ·
+  <span>TransatBBS V1.4 · © 2026 MaxDrLove · <a href="https://github.com/MaxDrLove/TransatBBS/blob/HEAD/LICENSE" target="_blank" rel="noopener">MIT license</a> ·
     prototype — not certified security · <span class="offline-note" title="All the demonstrator code runs in your browser">works fully offline once loaded or saved (File → Save page)</span></span>
   <nav><a href="https://github.com/MaxDrLove/TransatBBS" target="_blank" rel="noopener">GitHub repository</a>
     <a href="https://github.com/MaxDrLove/TransatBBS/releases/latest" target="_blank" rel="noopener">Download the latest release</a>
@@ -1295,7 +1385,7 @@ the assembler (restart, eviction, CRC failure, status answers), the 1 MiB limit 
 <!-- Embedded C source (identical to transat_bbs.c) -->
 <script type="text/plain" id="c-source">
 /*
- * TransatBBS V1.3 -- peer-to-peer BBS prototype for slow or noisy links
+ * TransatBBS V1.4 -- peer-to-peer BBS prototype for slow or noisy links
  *
  * C11 + POSIX, no third-party package. Two stations per line, local TCP test
  * link, 8N1 serial line, Morse telegraph line or paper telegrams. The V1.1
@@ -2375,7 +2465,7 @@ static int selftest(void)
     uint8_t out[1200], buf[1200], key[64], msg[256];
     size_t n;
 
-    printf("TransatBBS V1.3 -- self-tests\n");
+    printf("TransatBBS V1.4 -- self-tests\n");
 
     fail += check("CRC32(\"123456789\") = cbf43926",
                   crc32_ieee((const uint8_t *)"123456789", 9) == 0xCBF43926u);
@@ -2822,6 +2912,10 @@ static void relay_start(node_t *n);
 static void relay_tick(node_t *n);
 static void relay_status(const node_t *n);
 static void fwd_add(node_t *n, char *arg);
+static unsigned route_plan(const node_t *n, const char *dest, unsigned sel[FWD_MAX], bool *line);
+static bool route_handoff(node_t *n, const unsigned *sel, unsigned k, uint8_t type, const uint8_t *pl, size_t len,
+                          const char **why);
+static void g7_clock(size_t i, time_t t, char out[32]);
 
 /* TRANSAT-VAULT entry points (section 21) */
 static void vault_log_append(const node_t *n, const char *name, const char *line, size_t len);
@@ -4566,7 +4660,7 @@ static void cmd_help(const node_t *n)
     mode_desc(n, desc, sizeof desc);
     prompt_hide();
     box_rule('=');
-    box_text(A_TITLE, "  TransatBBS V1.3  -  peer-to-peer BBS for slow or noisy links");
+    box_text(A_TITLE, "  TransatBBS V1.4  -  peer-to-peer BBS for slow or noisy links");
     if (n->morse || n->mode == MODE_PAPER) {
         snprintf(line, sizeof line, "  node %s  |  %s  |  key check %s", n->id, desc, n->ktx.kc);
         box_text(A_BOLD, line);
@@ -4702,37 +4796,55 @@ static const char *route_dest(const node_t *n, const char **text, char buf[ID_MA
 
 /* Queues a message of a text type for dest (NULL: not routed), shows it and
  * logs it in sent.log: the console, the web gateway and the scripts send
- * through here. Returns the item, or NULL with *why. */
-static spool_item_t *text_send(node_t *n, uint8_t type, const char *dest, const uint8_t *text, size_t len,
-                               const char **why)
+ * through here. On a hub, a message for a station behind another line is
+ * handed to that line (spec 4.5). Returns false with *why; *seq (optional):
+ * the sequence number on the own line, 0 when only handed over. */
+static bool text_send(node_t *n, uint8_t type, const char *dest, const uint8_t *text, size_t len, uint32_t *seq,
+                      const char **why)
 {
     uint8_t pl[ROUTE_HDR_MAX + MAX_TEXT];
+    unsigned sel[FWD_MAX], k = 0;
+    bool line = true;
     char to[32] = "";
     size_t hl = 0;
+    spool_item_t *it = NULL;
     *why = NULL;
+    if (seq) *seq = 0;
     if (len == 0) *why = "missing text";
     else if (len > MAX_TEXT) *why = "text too long (1024 bytes at most)";
     else if (dest && !(hl = route_put(pl, n->ttl, n->id, dest))) *why = "invalid destination";
-    if (*why) return NULL;
+    if (*why) return false;
     if (dest) snprintf(to, sizeof to, " to=%s", dest);
     memcpy(pl + hl, text, len);
-    spool_item_t *it = spool_add(n, type, dest ? FLAG_ROUTED : 0, pl, hl + len);
-    secure_zero(pl, sizeof pl);
-    if (!it) {
+    k = route_plan(n, dest, sel, &line);
+    if (line && (it = spool_add(n, type, dest ? FLAG_ROUTED : 0, pl, hl + len)) == NULL) {
+        secure_zero(pl, sizeof pl);
         *why = "spool full, or the frame could not be stored";
-        return NULL;
+        return false;
     }
-    if (it->frame[OFF_FLAGS] & FLAG_LZ77)
+    bool handed = k && route_handoff(n, sel, k, type, pl, hl + len, why);
+    secure_zero(pl, sizeof pl);
+    if (k && !handed) {
+        if (!it) return false;
+        con("[relay] %s for %s: %s, the other lines of this station do not have it", type_name(type), dest, *why);
+        *why = NULL;
+    }
+    if (it && (it->frame[OFF_FLAGS] & FLAG_LZ77))
         con("[spool] %s seq=%08" PRIx32 " p%u queued%s%s: %zu B -> %u B LZ77, frame %u B", type_name(type), it->seq,
             it->prio, dest ? " for " : "", dest ? dest : "", hl + len, get_be16(it->frame + OFF_CLEN), it->len);
-    else
+    else if (it)
         con("[spool] %s seq=%08" PRIx32 " p%u queued%s%s: %zu B, frame %u B", type_name(type), it->seq, it->prio,
             dest ? " for " : "", dest ? dest : "", hl + len, it->len);
+    if (handed)
+        con("[relay] %s for %s handed to %s/outbox%s (%s), ttl %u", type_name(type), dest, n->fwd[sel[0]].dir,
+            k > 1 ? " and others" : "", line ? "the other lines of this station" : "the line that leads there", n->ttl);
     char esc[4 * MAX_TEXT + 1];
     log_escape(text, len, esc, sizeof esc);
-    log_line(n, "sent.log", "%s seq=%08" PRIx32 "%s %s", type_name(type), it->seq, to, esc);
-    if (n->morse || n->mode == MODE_PAPER) morse_queued(n, it);
-    return it;
+    if (it) log_line(n, "sent.log", "%s seq=%08" PRIx32 "%s %s", type_name(type), it->seq, to, esc);
+    else log_line(n, "sent.log", "%s via=%s%s %s", type_name(type), n->fwd[sel[0]].dir, to, esc);
+    if (it && (n->morse || n->mode == MODE_PAPER)) morse_queued(n, it);
+    if (seq && it) *seq = it->seq;
+    return true;
 }
 
 static void cmd_text(node_t *n, uint8_t type, const char *text)
@@ -4752,7 +4864,7 @@ static void cmd_text(node_t *n, uint8_t type, const char *text)
         con("[console] text too long (%zu B, max %u)", len, MAX_TEXT);
         return;
     }
-    text_send(n, type, dest, (const uint8_t *)text, len, &err);
+    text_send(n, type, dest, (const uint8_t *)text, len, NULL, &err);
 }
 
 /* Party-line shortcuts use ordinary text frames, including on older peers. */
@@ -4788,7 +4900,7 @@ static bool network_command(node_t *n, const char *cmd, const char *arg)
         if (note) dest = *arg == '@' ? route_dest(n, &arg, db, &err) : NULL;
         if (!err && (!*arg || (note ? !dest || route_all(dest) : *arg == '@')))
             err = note ? "usage: .note @ID <text>" : "usage: .banner <text> (all stations)";
-        if (!err) text_send(n, note ? T_MAIL : T_BULLETIN, dest, (const uint8_t *)arg, strlen(arg), &err);
+        if (!err) text_send(n, note ? T_MAIL : T_BULLETIN, dest, (const uint8_t *)arg, strlen(arg), NULL, &err);
         if (err) con("[console] %s", err);
         return true;
     }
@@ -4810,7 +4922,7 @@ static bool network_command(node_t *n, const char *cmd, const char *arg)
         unsigned long s = (unsigned long)(now_mono() - n->started_at);
         con("[uptime] %s | %luh %02lum %02lus", n->id, s / 3600, s / 60 % 60, s % 60);
     } else if (!strcmp(cmd, ".botinfo")) {
-        con("[botinfo] %s | TransatBBS 1.3 | %s | link %s | spool %zu | routes %u", n->id,
+        con("[botinfo] %s | TransatBBS 1.4 | %s | link %s | spool %zu | routes %u", n->id,
             n->mode == MODE_PAPER ? "paper" : n->morse ? "morse" : "binary", link, n->spool_n, n->nfwd);
     } else if (!strcmp(cmd, ".bots")) {
         con("[bots] local %s | peer %s (%s)", n->id, peer, link);
@@ -4849,8 +4961,22 @@ static bool party_command(node_t *n, const char *cmd, const char *arg)
     uint8_t type;
     const char *err, *dest = route_dest(n, &arg, db, &err);
     if (!err) err = party_format(n, cmd, arg, &type, text);
-    if (!err) text_send(n, type, dest, (const uint8_t *)text, strlen(text), &err);
+    if (!err) text_send(n, type, dest, (const uint8_t *)text, strlen(text), NULL, &err);
     if (err) con("[console] %s", err);
+    return true;
+}
+
+/* One frame of a transfer that starts here: the own line and/or the siblings (route_plan) */
+static bool file_out(node_t *n, const unsigned *sel, unsigned k, bool line, uint8_t type, uint8_t fl, const uint8_t *pl,
+                     size_t len, spool_item_t **it)
+{
+    const char *why = NULL;
+    *it = NULL;
+    if (line && (*it = spool_add(n, type, fl, pl, len)) == NULL) return false;
+    if (k && !route_handoff(n, sel, k, type, pl, len, &why)) {
+        con("[relay] %s", why);
+        return false;
+    }
     return true;
 }
 
@@ -4866,7 +4992,9 @@ static void cmd_file(node_t *n, const char *path)
     uint8_t *bd = pl + hl;                              /* body, after the routing header */
     uint32_t id;
     size_t got = 0;
-    unsigned queued = 0;
+    unsigned queued = 0, sel[FWD_MAX];
+    bool line = true;
+    unsigned ns = err ? 0 : route_plan(n, dest, sel, &line);
 
     if (err) {
         con("[console] %s", err);
@@ -4918,21 +5046,21 @@ static void cmd_file(node_t *n, const char *path)
     size_t nl = strlen(name);
     size_t need = (size_t)nb * (FRAME_OVERHEAD + 6 + FILE_BLOCK) + 2 * FRAME_OVERHEAD + 11 + nl + 36 +
                   (nb + 2u) * hl;
-    if (!spool_room(n, nb + 2u, need)) {               /* all or nothing */
+    if (line && !spool_room(n, nb + 2u, need)) {       /* all or nothing */
         con("[file] %s: spool quota exceeded (needs %u frames, up to %zu B; spool holds %zu frame(s), "
             "%zu B; limits %u frames, %u B)", name, nb + 2u, need, n->spool_n, n->spool_bytes,
             SPOOL_MAX_FRAMES, SPOOL_MAX_BYTES);
         free(data);
         return;
     }
-    if (!spool_window(n, nb + 2u)) {                   /* all or nothing here too */
+    if (line && !spool_window(n, nb + 2u)) {           /* all or nothing here too */
         con("[file] %s: needs %u frames, but the oldest queued frame is not acknowledged yet and the "
             "numbering may not run more than %u ahead of it: retry once the spool has drained", name, nb + 2u,
             SEQ_AHEAD_MAX);
         free(data);
         return;
     }
-    bool est = n->morse || n->mode == MODE_PAPER;
+    bool est = line && (n->morse || n->mode == MODE_PAPER);
     double air = 0;
     size_t letters = 0;
     spool_item_t *it;
@@ -4942,7 +5070,7 @@ static void cmd_file(node_t *n, const char *path)
     put_be16(bd + 8, (uint16_t)nb);
     bd[10] = (uint8_t)nl;
     memcpy(bd + 11, name, nl);
-    bool ok = (it = spool_add(n, T_FILE_META, fl, pl, hl + 11 + nl)) != NULL;
+    bool ok = file_out(n, sel, ns, line, T_FILE_META, fl, pl, hl + 11 + nl, &it);
     if (ok && est) air += morse_item_air(n, it, &letters);
     for (unsigned i = 0; ok && i < nb; i++) {
         size_t off = (size_t)i * FILE_BLOCK;
@@ -4950,17 +5078,18 @@ static void cmd_file(node_t *n, const char *path)
         put_be32(bd, id);
         put_be16(bd + 4, (uint16_t)i);
         memcpy(bd + 6, data + off, dl);
-        ok = (it = spool_add(n, T_FILE_BLOCK, fl, pl, hl + 6 + dl)) != NULL;
+        ok = file_out(n, sel, ns, line, T_FILE_BLOCK, fl, pl, hl + 6 + dl, &it);
         if (ok) queued++;
         if (ok && est) air += morse_item_air(n, it, &letters);
     }
     if (ok) {
         put_be32(bd, id);
         memcpy(bd + 4, digest, 32);
-        ok = (it = spool_add(n, T_FILE_END, fl, pl, hl + 36)) != NULL;
+        ok = file_out(n, sel, ns, line, T_FILE_END, fl, pl, hl + 36, &it);
         if (ok && est) air += morse_item_air(n, it, &letters);
     }
     free(data);
+    secure_zero(pl, sizeof pl);
     if (!ok) {
         con("[file] %s: incomplete spool (%u/%u blocks queued), partial entries kept",
             name, queued, nb);
@@ -4968,7 +5097,12 @@ static void cmd_file(node_t *n, const char *path)
     }
     if (dest) {
         snprintf(to, sizeof to, " to=%s", dest);
-        con("[file] %s: %zu B, meta + %u block(s) + end queued (p3) for %s", name, size, nb, dest);
+        if (line)
+            con("[file] %s: %zu B, meta + %u block(s) + end queued (p3) for %s", name, size, nb, dest);
+        if (ns)
+            con("[file] %s: %zu B, meta + %u block(s) + end handed to %s/outbox%s for %s (%s)", name, size, nb,
+                n->fwd[sel[0]].dir, ns > 1 ? " and others" : "", dest,
+                line ? "the other lines of this station" : "the line that leads there");
     } else {
         con("[file] %s: %zu B, meta + %u block(s) + end queued (p3)", name, size, nb);
     }
@@ -5094,13 +5228,13 @@ static void con_service(node_t *n)
 
 static void usage(void)
 {
-    fputs("TransatBBS V1.3 -- peer-to-peer BBS for slow or noisy links\n"
+    fputs("TransatBBS V1.4 -- peer-to-peer BBS for slow or noisy links\n"
           "Usage:\n"
           "  transat_bbs --node ID (--server PORT | --client HOST:PORT | --serial DEVICE | --paper)\n"
           "              --key-file secret.key [--baud N] [--noise N] [--vision-size WxH] [--no-color]\n"
           "              [--morse WPM [--ook | --keying rts|dtr [--sense cts|dsr|dcd] [--sense-invert]]]\n"
-          "              [--peer ID] [--dest ID] [--ttl N] [--forward [ID[,ID...]=]DIR]... [--pass-file FILE]\n"
-          "              [--web PORT] [--script FILE.lua]\n"
+          "              [--peer ID] [--dest ID] [--ttl N] [--forward [ID[,ID...]=]DIR]... [--dir DIR]\n"
+          "              [--pass-file FILE] [--web PORT] [--script FILE.lua]\n"
           "  transat_bbs [--node ID --peer ID] --gen-key secret.key [--seal]\n"
           "  transat_bbs --vision-encode IN.pgm OUT.pgm [--baud N] [--noise N] [--vision-size WxH]\n"
           "  transat_bbs [--node ID --peer ID [--ttl N]] --key-file F --tg-encode TYPE SEQ SALT TEXT | --tg-decode\n"
@@ -5112,15 +5246,18 @@ static void usage(void)
           "  transat_bbs --selftest\n"
           "Options:\n"
           "  --node ID        identifier [A-Za-z0-9_-]{1,16}, data in data_ID/\n"
+          "  --dir DIR        data directory instead of data_ID ([A-Za-z0-9_-]{1,21}): a hub runs\n"
+          "                   one process per line, all with the same --node, e.g. data_fr-uk\n"
           "  --peer ID        station at the other end of the line: each direction gets its own\n"
           "                   keys (no reflection, no replay the other way); both stations\n"
           "                   must name each other. Without it: V1.2 keys, same both ways\n"
           "  --dest ID        default destination of the messages (routed); a command may start\n"
           "                   with @ID, @* (every station) or @- (not routed)\n"
           "  --ttl N          hop limit of the routed messages sent from here, 1..15, default 7\n"
-          "  --forward [ID[,ID...]=]DIR  relay office, up to 8 times: routed messages for the\n"
-          "                   listed stations (no list: default route) are handed to the sibling\n"
-          "                   process whose data directory is DIR (files in DIR/outbox/)\n"
+          "  --forward [ID[,ID...]=]DIR  relay office or hub, up to 8 times: routed messages for\n"
+          "                   the listed stations (no list: default route) are handed to the\n"
+          "                   sibling process whose data directory is DIR (files in DIR/outbox/);\n"
+          "                   messages typed here for those stations leave through it too\n"
           "  --server PORT    TCP listen on 127.0.0.1 only\n"
           "  --client H:P     TCP connection to the server\n"
           "  --serial DEVICE  8N1 serial port, e.g. /dev/ttyUSB0\n"
@@ -5286,6 +5423,15 @@ static void parse_id(const char *opt, const char *v, bool star, char out[ID_MAX 
     memcpy(out, v, l + 1);
 }
 
+/* --dir NAME: a data directory of the working directory, as long as data_ID at most */
+static void parse_dir(const char *v, char out[24])
+{
+    size_t l = strlen(v);
+    if (l < 1 || l > 5 + ID_MAX || strspn(v, ID_ALPHABET) != l)
+        die("--dir: a directory name [A-Za-z0-9_-]{1,21} of the working directory expected, e.g. data_fr-uk");
+    memcpy(out, v, l + 1);
+}
+
 static void make_dir(const char *p)
 {
     if (mkdir(p, 0700) != 0 && errno != EEXIST) die("mkdir %s: %s", p, strerror(errno));
@@ -5413,6 +5559,8 @@ int main(int argc, char **argv)
         const char *v = argv[++i];
         if (!strcmp(a, "--node")) {
             parse_id(a, v, false, n->id);
+        } else if (!strcmp(a, "--dir")) {
+            parse_dir(v, n->dir);
         } else if (!strcmp(a, "--peer")) {
             parse_id(a, v, false, n->peer);
         } else if (!strcmp(a, "--dest")) {
@@ -5521,7 +5669,7 @@ int main(int argc, char **argv)
     if (n->mode == MODE_SERIAL && baud_to_speed(n->baud) == B0)
         die("--baud %u: unsupported serial speed (50, 75, 110, 150, 200, 300, 1200, 9600...)", n->baud);
 
-    snprintf(n->dir, sizeof n->dir, "data_%.16s", n->id);
+    if (!n->dir[0]) snprintf(n->dir, sizeof n->dir, "data_%.16s", n->id);
     for (unsigned i = 0; i < n->nfwd; i++)
         if (!strcmp(n->fwd[i].dir, n->dir)) die("--forward %s: this is the station's own data directory", n->dir);
     bool sealed = load_keys(key_file, n->id, n->peer, &n->ktx, &n->krx);
@@ -9129,6 +9277,19 @@ static unsigned fwd_select(const fwd_t *tab, unsigned nf, const char *dest, unsi
     return k;
 }
 
+/* Hubs (spec 4.5): a routed message that starts here leaves through the
+ * sibling line that leads to dest. The own line takes it when dest is the
+ * peer or no entry is selected; "*" takes the own line and every entry.
+ * Returns the number of entries written to sel; *line: the own line too. */
+static unsigned route_plan(const node_t *n, const char *dest, unsigned sel[FWD_MAX], bool *line)
+{
+    *line = true;
+    if (!dest || !n->nfwd || (n->peer[0] && !strcmp(dest, n->peer))) return 0;
+    unsigned k = fwd_select(n->fwd, n->nfwd, dest, sel);
+    if (k && !route_all(dest)) *line = false;
+    return k;
+}
+
 /* --- Hand-off entries (spec 4.2) --- */
 
 enum { HO_OK = 0, HO_FORMAT, HO_CRC, HO_SEALED, HO_ROUTE, HO_TAG, HO_CLEAR };
@@ -9227,6 +9388,20 @@ static int handoff_store(node_t *n, const fwd_t *to, uint8_t type, const uint8_t
         close(dfd);
     }
     return 0;
+}
+
+/* A message that starts here, for the selected siblings (route_plan); full ttl */
+static bool route_handoff(node_t *n, const unsigned *sel, unsigned k, uint8_t type, const uint8_t *pl, size_t len,
+                          const char **why)
+{
+    static char msg[FWD_DIR_MAX + 96];
+    for (unsigned i = 0; i < k; i++) {
+        if (handoff_store(n, &n->fwd[sel[i]], type, pl, len) == 0) continue;
+        snprintf(msg, sizeof msg, "cannot write to %s/outbox (%s)", n->fwd[sel[i]].dir, strerror(errno));
+        *why = msg;
+        return false;
+    }
+    return true;
 }
 
 /* --- Reception of a routed frame (spec 3.4) --- */
@@ -9659,6 +9834,43 @@ static int net_selftest(void)
         ok = ok && fwd_ids_valid("na,zz") && !fwd_ids_valid("na,") && !fwd_ids_valid("") &&
              !fwd_ids_valid("na,*");
         fail += check("forwarding table: listed entries, else defaults; * = all", ok);
+    }
+    {                                                   /* hub fr, process of its line to de (spec 4.5) */
+        static node_t hub;
+        unsigned sel[FWD_MAX];
+        bool line = false;
+        strcpy(hub.id, "fr");
+        strcpy(hub.peer, "de");
+        hub.fwd[0] = (fwd_t){ .ids = "it", .dir = "data_fr-it" };
+        hub.fwd[1] = (fwd_t){ .ids = NULL, .dir = "data_fr-uk" };
+        hub.nfwd = 2;
+        ok = route_plan(&hub, "de", sel, &line) == 0 && line;
+        ok = ok && route_plan(&hub, "it", sel, &line) == 1 && sel[0] == 0 && !line;
+        ok = ok && route_plan(&hub, "jp", sel, &line) == 1 && sel[0] == 1 && !line;
+        ok = ok && route_plan(&hub, "*", sel, &line) == 2 && line && route_plan(&hub, NULL, sel, &line) == 0 && line;
+        hub.nfwd = 0;
+        ok = ok && route_plan(&hub, "jp", sel, &line) == 0 && line;
+        fail += check("hub: a message that starts here leaves on the line that leads to dest; * on every line", ok);
+    }
+    {                                                   /* .time g7 at the daylight saving changes of 2026 */
+        static const struct { size_t hub; time_t t; const char *want; } CLOCK[] = {
+            { 1, 1772953199, "Sun 2026-03-08 01:59 EST" }, { 1, 1772953200, "Sun 2026-03-08 03:00 EDT" },
+            { 0, 1793512799, "Sun 2026-11-01 01:59 EDT" }, { 0, 1793512800, "Sun 2026-11-01 01:00 EST" },
+            { 3, 1774745999, "Sun 2026-03-29 01:59 CET" }, { 3, 1774746000, "Sun 2026-03-29 03:00 CEST" },
+            { 2, 1792889999, "Sun 2026-10-25 01:59 BST" }, { 2, 1792890000, "Sun 2026-10-25 01:00 GMT" },
+            { 6, 1792890000, "Sun 2026-10-25 10:00 JST" },
+        };
+        char clock[32];
+        ok = true;
+        for (size_t i = 0; i < sizeof CLOCK / sizeof CLOCK[0]; i++) {
+            g7_clock(CLOCK[i].hub, CLOCK[i].t, clock);
+            if (strcmp(clock, CLOCK[i].want) != 0) {
+                printf("  G7 clock %zu at %lld: %s, expected %s\n", CLOCK[i].hub, (long long)CLOCK[i].t, clock,
+                       CLOCK[i].want);
+                ok = false;
+            }
+        }
+        fail += check("G7 clock: daylight saving of the United States and Canada, the EU and the UK", ok);
     }
     hl = route_put(pl, 6, "eu", "na");
     memcpy(pl + hl, "HELLO", 5);
@@ -10775,7 +10987,7 @@ static int tool_vault(node_t *n, const char *key_file, const char *box, const ch
     keys_t tx, rx;
     struct stat st;
     int rc = 0;
-    snprintf(n->dir, sizeof n->dir, "data_%.16s", n->id);
+    if (!n->dir[0]) snprintf(n->dir, sizeof n->dir, "data_%.16s", n->id);
     if (stat(n->dir, &st) != 0 || !S_ISDIR(st.st_mode)) die("%s: no such data directory here", n->dir);
     bool sealed = load_keys(key_file, n->id, n->peer, &tx, &rx);       /* a sealed key checks the passphrase */
     secure_zero(&tx, sizeof tx);
@@ -11727,31 +11939,47 @@ static const char *page_line_station(const node_t *n)
 }
 
 /* Queues a web-get for the page name of station (NULL: not routed, the
- * station at the other end of the line answers). Returns the item, or NULL
- * with *why. */
-static spool_item_t *page_ask(node_t *n, const char *station, const char *name, const char **why)
+ * station at the other end of the line answers); on a hub, hands it to the
+ * line that leads to station (spec 4.5). Returns false with *why; *seq
+ * (optional): the sequence number, 0 when handed over. */
+static bool page_ask(node_t *n, const char *station, const char *name, uint32_t *seq, const char **why)
 {
     uint8_t pl[ROUTE_HDR_MAX + WEB_NAME_MAX];
     char to[32] = "";
     size_t nl = strlen(name), hl = 0;
+    unsigned sel[FWD_MAX], k;
+    bool line = true;
     *why = NULL;
+    if (seq) *seq = 0;
     if (!page_name_valid(name, nl)) *why = "invalid page name: [a-z0-9_-]{1,24}";
     else if (station && route_all(station)) *why = "a page is asked from one station: * is refused";
     else if (station && !strcmp(station, n->id)) *why = "the station asked is this station";
     else if (station && !(hl = route_put(pl, n->ttl, n->id, station))) *why = "invalid station name";
-    if (*why) return NULL;
+    if (*why) return false;
     memcpy(pl + hl, name, nl);
+    if (station) snprintf(to, sizeof to, " to=%s", station);
+    k = route_plan(n, station, sel, &line);
+    if (!line) {
+        bool ok = route_handoff(n, sel, k, T_WEB_GET, pl, hl + nl, why);
+        secure_zero(pl, sizeof pl);
+        if (!ok) return false;
+        con("[page] %s/%s asked: web-get handed to %s/outbox (the line that leads there), ttl %u; the answer arrives "
+            "at that process", station, name, n->fwd[sel[0]].dir, n->ttl);
+        log_line(n, "sent.log", "web-get via=%s%s %s", n->fwd[sel[0]].dir, to, name);
+        return true;
+    }
     spool_item_t *it = spool_add(n, T_WEB_GET, station ? FLAG_ROUTED : 0, pl, hl + nl);
+    secure_zero(pl, sizeof pl);
     if (!it) {
         *why = "spool full, or the frame could not be stored";
-        return NULL;
+        return false;
     }
-    if (station) snprintf(to, sizeof to, " to=%s", station);
     con("[page] %s/%s asked: web-get seq=%08" PRIx32 " p%u queued%s%s, frame %u B", station ? station :
         page_line_station(n), name, it->seq, it->prio, station ? " for " : "", station ? station : "", it->len);
     log_line(n, "sent.log", "web-get seq=%08" PRIx32 "%s %s", it->seq, to, name);
     if (n->morse || n->mode == MODE_PAPER) morse_queued(n, it);
-    return it;
+    if (seq) *seq = it->seq;
+    return true;
 }
 
 /* True while a web-page frame of this station for the page name and the
@@ -11780,23 +12008,28 @@ static bool page_in_spool(const node_t *n, const char *name, const char *dest)
 }
 
 /* Queues a page as web-page frames: its parts (status 0), or one frame
- * without data (status 1 or 2). dest NULL: not routed. office: an answer to
- * a request a sibling process handed over goes back through the relay
- * office when the forwarding table has an entry for dest. All or nothing in
- * the spool. Returns the number of frames, 0 when nothing could be queued. */
-static unsigned page_queue(node_t *n, const char *dest, bool office, unsigned status, const char *name,
+ * without data (status 1 or 2). dest NULL: not routed. how: PQ_LINE, the own
+ * line; PQ_OFFICE, an answer to a request a sibling process handed over goes
+ * back through the relay office when the forwarding table has an entry for
+ * dest; PQ_START, a page pushed from here leaves like any message that
+ * starts here (route_plan). All or nothing in the spool. Returns the number
+ * of frames, 0 when nothing could be queued. */
+enum { PQ_LINE, PQ_OFFICE, PQ_START };
+static unsigned page_queue(node_t *n, const char *dest, int how, unsigned status, const char *name,
                            const uint8_t *text, size_t len)
 {
     uint8_t pl[ROUTE_HDR_MAX + WEB_PART_LEN];
     unsigned parts = status ? 1u : (unsigned)((len + WEB_PART - 1u) / WEB_PART), sel[FWD_MAX], ns = 0, done = 0;
     uint16_t crc = status ? 0 : crc16_ccitt(text, len);
     size_t hl = dest ? route_put(pl, n->ttl, n->id, dest) : 0, letters = 0;
-    bool est = n->morse || n->mode == MODE_PAPER;
-    double air = 0;
+    bool line = true;
     if ((dest && !hl) || parts < 1 || parts > WEB_PARTS_MAX) return 0;
-    if (office && dest) ns = fwd_select(n->fwd, n->nfwd, dest, sel);
-    if (!ns && (!spool_room(n, parts, (size_t)parts * (FRAME_OVERHEAD + hl + 6u + WEB_NAME_MAX) + len) ||
-                !spool_window(n, parts)))
+    if (how == PQ_START) ns = route_plan(n, dest, sel, &line);
+    else if (how == PQ_OFFICE && dest && (ns = fwd_select(n->fwd, n->nfwd, dest, sel)) != 0) line = false;
+    bool est = line && (n->morse || n->mode == MODE_PAPER);
+    double air = 0;
+    if (line && (!spool_room(n, parts, (size_t)parts * (FRAME_OVERHEAD + hl + 6u + WEB_NAME_MAX) + len) ||
+                 !spool_window(n, parts)))
         return 0;
     for (unsigned i = 0; i < parts; i++) {
         size_t off = (size_t)i * WEB_PART, dl = status ? 0 : len - off < WEB_PART ? len - off : WEB_PART;
@@ -11804,7 +12037,7 @@ static unsigned page_queue(node_t *n, const char *dest, bool office, unsigned st
         bool ok = bl != 0;
         for (unsigned k = 0; k < ns && ok; k++)
             ok = handoff_store(n, &n->fwd[sel[k]], T_WEB_PAGE, pl, hl + bl) == 0;
-        if (ok && !ns) {
+        if (ok && line) {
             spool_item_t *it = spool_add(n, T_WEB_PAGE, dest ? FLAG_ROUTED : 0, pl, hl + bl);
             ok = it != NULL;
             if (ok && est) air += morse_item_air(n, it, &letters);
@@ -11814,7 +12047,7 @@ static unsigned page_queue(node_t *n, const char *dest, bool office, unsigned st
     }
     secure_zero(pl, sizeof pl);
     if (done != parts) return 0;
-    if (est && !ns)
+    if (est)
         con("[morse] page %s: %u frame(s), %zu letters, about %.0f s at %u WPM", name, parts, letters, air, n->wpm);
     return parts;
 }
@@ -11844,14 +12077,14 @@ static void web_get_in(node_t *n, uint32_t seq, const uint8_t *p, size_t len, co
     }
     if (!valid) {
         n->st.w_dropped++;
-        q = page_queue(n, dest, office, 2, name, NULL, 0);
+        q = page_queue(n, dest, office ? PQ_OFFICE : PQ_LINE, 2, name, NULL, 0);
         con("[page] seq=%08" PRIx32 " web-get from %s: invalid page name%s", seq, from,
             q ? ", refusal queued (status 2)" : ", and no room in the spool: no answer");
         return;
     }
     bool scripted = script_on_page_request(n, name, rt || n->peer[0] ? from : NULL, text, &tl);
     if (!scripted) tl = page_load(n, NULL, name, text);
-    q = page_queue(n, dest, office, tl ? 0 : 1, name, text, tl);
+    q = page_queue(n, dest, office ? PQ_OFFICE : PQ_LINE, tl ? 0 : 1, name, text, tl);
     if (!q)
         con("[page] %s asked by %s: the answer cannot be queued (spool full): no answer, the operator asks again",
             name, from);
@@ -12025,7 +12258,7 @@ static void page_cmd_get(node_t *n, const char *arg)
         arg += 1 + l;
         while (*arg == ' ') arg++;
     }
-    if (!page_ask(n, station, *arg ? arg : "index", &why)) con("[page] %s", why);
+    if (!page_ask(n, station, *arg ? arg : "index", NULL, &why)) con("[page] %s", why);
 }
 
 static void page_cmd_send(node_t *n, const char *arg)
@@ -12046,13 +12279,20 @@ static void page_cmd_send(node_t *n, const char *arg)
         con("[page] %s: no such published page in %s/www (page publish %s FILE)", arg, n->dir, arg);
         return;
     }
-    unsigned q = page_queue(n, dest, false, 0, arg, text, len);
+    unsigned q = page_queue(n, dest, PQ_START, 0, arg, text, len);
     if (!q) {
         con("[page] %s: cannot be queued (spool full, or an old frame is not acknowledged yet)", arg);
     } else {
+        unsigned sel[FWD_MAX];
+        bool line = true;
+        unsigned ns = route_plan(n, dest, sel, &line);
         if (dest) snprintf(to, sizeof to, " to=%s", dest);
         n->st.w_served++;
-        con("[page] %s: %zu B, %u part(s) queued (p3)%s%s", arg, len, q, dest ? " for " : "", dest ? dest : "");
+        if (line)
+            con("[page] %s: %zu B, %u part(s) queued (p3)%s%s", arg, len, q, dest ? " for " : "", dest ? dest : "");
+        if (ns)
+            con("[page] %s: %zu B, %u part(s) handed to %s/outbox%s for %s (%s)", arg, len, q, n->fwd[sel[0]].dir,
+                ns > 1 ? " and others" : "", dest, line ? "the other lines of this station" : "the line that leads there");
         log_line(n, "sent.log", "page %s %zu B crc=%04x%s", arg, len, crc16_ccitt(text, len), to);
     }
     secure_zero(text, sizeof text);
@@ -12125,10 +12365,70 @@ static void cmd_page(node_t *n, const char *arg)
 /* --- Operator dot commands (Eggdrop-inspired): .msg .whoami .whois .ignore
  *     .unignore .trace .history .time .help. Only .msg and .trace use the line. --- */
 
+/* The G7 hub network of TRANSAT-NET section 4.5, west to east: identifier,
+ * capital, standard UTC offset in hours, daylight saving rule (0 none, 1 United
+ * States and Canada, 2 European Union and United Kingdom) */
+static const struct {
+    const char *id, *city, *std, *dst;
+    int off, rule;
+} G7_HUBS[] = {
+    { "ca", "Ottawa", "EST", "EDT", -5, 1 }, { "us", "Washington", "EST", "EDT", -5, 1 },
+    { "uk", "London", "GMT", "BST", 0, 2 },  { "fr", "Paris", "CET", "CEST", 1, 2 },
+    { "de", "Berlin", "CET", "CEST", 1, 2 }, { "it", "Rome", "CET", "CEST", 1, 2 },
+    { "jp", "Tokyo", "JST", "JST", 9, 0 },
+};
+
+/* Days since 1970-01-01 of a date of the proleptic Gregorian calendar */
+static int64_t days_civil(int64_t y, unsigned m, unsigned d)
+{
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400), doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    return era * 146097 + (int64_t)(yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719468;
+}
+
+/* Day of the month of the nth Sunday (nth >= 1) or of the last one (nth = 0); m is 3, 10 or 11 */
+static unsigned sunday_of(int64_t y, unsigned m, unsigned nth)
+{
+    unsigned day = nth ? 1 : m == 11 ? 30 : 31;
+    unsigned w = (unsigned)(((days_civil(y, m, day) + 4) % 7 + 7) % 7);      /* 0 = Sunday */
+    return nth ? 1 + (7 - w) % 7 + 7 * (nth - 1) : day - w;
+}
+
+/* UTC offset in seconds of hub i at time t; *dst: daylight saving time */
+static long g7_offset(size_t i, time_t t, bool *dst)
+{
+    struct tm u;
+    gmtime_r(&t, &u);
+    int64_t y = u.tm_year + 1900, s = (int64_t)t, off = G7_HUBS[i].off, a = 0, b = 0;
+    if (G7_HUBS[i].rule == 1) {         /* 02:00 standard, second Sunday of March; 02:00 daylight, first Sunday of November */
+        a = days_civil(y, 3, sunday_of(y, 3, 2)) * 86400 + (2 - off) * 3600;
+        b = days_civil(y, 11, sunday_of(y, 11, 1)) * 86400 + (1 - off) * 3600;
+    } else if (G7_HUBS[i].rule == 2) {  /* 01:00 UTC, last Sunday of March to last Sunday of October */
+        a = days_civil(y, 3, sunday_of(y, 3, 0)) * 86400 + 3600;
+        b = days_civil(y, 10, sunday_of(y, 10, 0)) * 86400 + 3600;
+    }
+    *dst = s >= a && s < b;
+    return (long)(off + (*dst ? 1 : 0)) * 3600L;
+}
+
+/* "Mon 2026-12-28 14:31 EST": the local time of hub i */
+static void g7_clock(size_t i, time_t t, char out[32])
+{
+    static const char *const WD[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    bool dst;
+    time_t lt = t + (time_t)g7_offset(i, t, &dst);
+    struct tm l;
+    char date[24];
+    gmtime_r(&lt, &l);
+    if (!strftime(date, sizeof date, "%Y-%m-%d %H:%M", &l)) date[0] = '\0';
+    snprintf(out, 32, "%s %.16s %s", WD[l.tm_wday % 7], date, dst ? G7_HUBS[i].dst : G7_HUBS[i].std);
+}
+
 static const char *const DOT_HELP[] = {
     "Party line: .away [@ID] [reason] | .back [@ID] | .me [@ID] <action> | .msg @ID <text>",
     "Presence: .who | .seen ID | .whois ID | .whoami | .ignore [ID] | .unignore ID",
-    "Network: .bots | .bottree | .botinfo [@ID] | .motd [@ID] | .trace [@ID] | .uptime | .time",
+    "Network: .bots | .bottree | .botinfo [@ID] | .motd [@ID] | .trace [@ID] | .uptime | .time [g7]",
     "Messages: .note @ID <text> | .banner <text> (all stations) | .history [N]",
     "Sent on the line: .away .back .me .msg .note .banner, and the @ID requests; the rest is local.",
 };
@@ -12216,7 +12516,7 @@ static bool operator_command(node_t *n, const char *cmd, const char *arg)
         char db[ID_MAX + 1];
         const char *err = NULL, *dest = *arg == '@' ? route_dest(n, &arg, db, &err) : NULL;
         if (!err && (!dest || route_all(dest) || !*arg)) err = "usage: .msg @ID <text> (chat to one station)";
-        if (!err) text_send(n, T_CHAT, dest, (const uint8_t *)arg, strlen(arg), &err);
+        if (!err) text_send(n, T_CHAT, dest, (const uint8_t *)arg, strlen(arg), NULL, &err);
         if (err) con("[console] %s", err);
     } else if (!strcmp(cmd, ".whoami")) {
         if (*arg) con("[console] usage: .whoami");
@@ -12228,20 +12528,28 @@ static bool operator_command(node_t *n, const char *cmd, const char *arg)
     } else if (!strcmp(cmd, ".ignore") || !strcmp(cmd, ".ignores") || !strcmp(cmd, ".unignore")) {
         ignore_command(n, cmd, arg);
     } else if (!strcmp(cmd, ".trace")) {
-        size_t before = n->spool_n;
-        char request[40];
+        const char *why = NULL;
         if (*arg && (arg[0] != '@' || !strcmp(arg, "@-") || !id_valid(arg + 1, strlen(arg + 1)))) {
             con("[console] usage: .trace [@ID] (no ID: the station at the other end of the line)");
             return true;
         }
-        snprintf(request, sizeof request, "get %.17s%strace", arg, *arg ? " " : "");
-        cmd_page(n, request);
-        if (n->spool_n > before) {
-            snprintf(n->trace_to, sizeof n->trace_to, "%s", *arg ? arg + 1 : page_line_station(n));
-            n->trace_at = now_mono();
-            con("[trace] waiting for %s: any answer to this page request, even \"no such page\", gives the round trip",
-                n->trace_to);
+        if (*arg && strcmp(arg + 1, n->id) != 0) {
+            unsigned sel[FWD_MAX];
+            bool line = true;
+            if (route_plan(n, arg + 1, sel, &line) && !line) {
+                con("[trace] %s is reached through %s: type .trace %s in the console of that process, the answer comes "
+                    "back on its line", arg + 1, n->fwd[sel[0]].dir, arg);
+                return true;
+            }
         }
+        if (!page_ask(n, *arg ? arg + 1 : NULL, "trace", NULL, &why)) {
+            con("[page] %s", why);
+            return true;
+        }
+        snprintf(n->trace_to, sizeof n->trace_to, "%s", *arg ? arg + 1 : page_line_station(n));
+        n->trace_at = now_mono();
+        con("[trace] waiting for %s: any answer to this page request, even \"no such page\", gives the round trip",
+            n->trace_to);
     } else if (!strcmp(cmd, ".history")) {
         char box[24];
         size_t al = strlen(arg);
@@ -12255,9 +12563,19 @@ static bool operator_command(node_t *n, const char *cmd, const char *arg)
     } else if (!strcmp(cmd, ".time")) {
         time_t t = time(NULL);
         struct tm lt, ut;
-        char local[24], utc[24];
+        char local[24], utc[24], clock[32];
+        if (!strcmp(arg, "g7")) {
+            gmtime_r(&t, &ut);
+            strftime(utc, sizeof utc, "%Y-%m-%d %H:%M", &ut);
+            con("[time] G7 hubs at %s UTC", utc);
+            for (size_t i = 0; i < sizeof G7_HUBS / sizeof G7_HUBS[0]; i++) {
+                g7_clock(i, t, clock);
+                con("[time] %s %-10s %s", G7_HUBS[i].id, G7_HUBS[i].city, clock);
+            }
+            return true;
+        }
         if (*arg) {
-            con("[console] usage: .time");
+            con("[console] usage: .time [g7]");
             return true;
         }
         localtime_r(&t, &lt);
@@ -12730,7 +13048,7 @@ static void web_home(node_t *n, wbuf_t *out)
     wb_str(&b, WEB_HEAD);
     wb_str(&b, "<title>TransatBBS ");
     wb_esc_str(&b, n->id);
-    wb_str(&b, "</title><h1>TransatBBS V1.3 &middot; station ");
+    wb_str(&b, "</title><h1>TransatBBS V1.4 &middot; station ");
     wb_esc_str(&b, n->id);
     wb_str(&b, "</h1>\n<table>\n");
     if (n->peer[0]) snprintf(line, sizeof line, "%s (key check %s)", n->peer, n->ktx.kc);
@@ -12954,7 +13272,7 @@ static void web_post_send(node_t *n, const hreq_t *r, wbuf_t *out)
     } else {
         if (dl > 0) dest = strcmp(to, "-") ? to : NULL;
         const char *text = party ? formatted : m;
-        if (text_send(n, type, dest, (const uint8_t *)text, strlen(text), &why)) web_redirect(out);
+        if (text_send(n, type, dest, (const uint8_t *)text, strlen(text), NULL, &why)) web_redirect(out);
         else web_error(out, 503, why);
     }
     secure_zero(m, sizeof m);
@@ -12974,7 +13292,7 @@ static void web_post_get(node_t *n, const hreq_t *r, wbuf_t *out)
     if (sl == -2 || (sl > 0 && !id_valid(s, (size_t)sl))) why = "field s: a station name, or nothing";
     else if (nl < 0 || !page_name_valid(name, (size_t)nl)) why = "field n: a page name, [a-z0-9_-]{1,24}";
     if (why) web_error(out, 400, why);
-    else if (page_ask(n, sl > 0 ? s : NULL, name, &why)) web_redirect(out);
+    else if (page_ask(n, sl > 0 ? s : NULL, name, NULL, &why)) web_redirect(out);
     else web_error(out, strncmp(why, "spool", 5) ? 400 : 503, why);
 }
 
@@ -13886,10 +14204,10 @@ static int bbs_send(lua_State *L)
     if (!type) return script_fail(L, "unknown type: mail, bulletin, alert, alive or chat");
     if (!script_dest(s->node, to, &dest, &why)) return script_fail(L, why);
     if (!script_rate_ok(s)) return script_fail(L, "rate limit: 30 messages per minute");
-    spool_item_t *it = text_send(s->node, type, dest, (const uint8_t *)text, len, &why);
-    if (!it) return script_fail(L, why);
+    uint32_t seq = 0;
+    if (!text_send(s->node, type, dest, (const uint8_t *)text, len, &seq, &why)) return script_fail(L, why);
     script_rate_note(s);
-    lua_pushinteger(L, (lua_Integer)it->seq);
+    lua_pushinteger(L, (lua_Integer)seq);
     return 1;
 }
 
@@ -13901,10 +14219,10 @@ static int bbs_page_get(lua_State *L)
     const char *station = two ? luaL_optstring(L, 1, NULL) : NULL, *name = luaL_checkstring(L, two ? 2 : 1), *why = NULL;
     if (station && !id_valid(station, strlen(station))) return script_fail(L, "invalid station name");
     if (!script_rate_ok(s)) return script_fail(L, "rate limit: 30 messages per minute");
-    spool_item_t *it = page_ask(s->node, station, name, &why);
-    if (!it) return script_fail(L, why);
+    uint32_t seq = 0;
+    if (!page_ask(s->node, station, name, &seq, &why)) return script_fail(L, why);
     script_rate_note(s);
-    lua_pushinteger(L, (lua_Integer)it->seq);
+    lua_pushinteger(L, (lua_Integer)seq);
     return 1;
 }
 
@@ -13959,7 +14277,7 @@ static int bbs_status(lua_State *L)
     lua_setfield(L, -2, "wpm");
     lua_pushboolean(L, n->vault.open);
     lua_setfield(L, -2, "vault");
-    lua_pushliteral(L, "1.3");
+    lua_pushliteral(L, "1.4");
     lua_setfield(L, -2, "version");
     return 1;
 }
@@ -14701,7 +15019,7 @@ static int script_selftest(void)
     st_message(&nd, "send", &rt);
     ok = nd.spool_n == 1 && st_seen("[spool] mail seq=00000100 p2 queued for eu") && st_seen("[script] sent 256\n") &&
          script_on_command(&nd, "status") &&
-         st_seen("[script] status st pe false 1 binary 1200 0 false 1.3 integer\n") &&
+         st_seen("[script] status st pe false 1 binary 1200 0 false 1.4 integer\n") &&
          st_seen("[script] get integer nil invalid page name") && nd.spool_n == 2 &&
          st_seen("[script] bad nil nil nil nil invalid destination");
     st_message(&nd, "flood", NULL);
@@ -14805,7 +15123,7 @@ static int script_selftest(void)
 </script>
 
 <script id="core">
-/* ==== TransatBBS protocol core (V1.1 frames, V1.3 program): JS transcription of transat_bbs.c
+/* ==== TransatBBS protocol core (V1.1 frames, V1.4 program): JS transcription of transat_bbs.c
         (sections 0 to 7, 16 to 18, the pure parts of section 20) and of TRANSAT-VAULT sections 1 and 2 ==== */
 'use strict';
 var TC = (function () {
@@ -15167,6 +15485,44 @@ var TC = (function () {
         if (take) sel.push(i);
       }
     return sel;
+  }
+  /* Hubs (route_plan, spec 4.5): where a routed message that starts here goes. The own line takes it when dest is
+     the peer or no entry is selected; "*" takes the own line and every entry. { sel, line } */
+  function routePlan(tab, peer, dest) {
+    if (!dest || !tab.length || (peer && dest === peer)) return { sel: [], line: true };
+    const sel = fwdSelect(tab, dest);
+    return { sel, line: !sel.length || routeAll(dest) };
+  }
+  /* The G7 hub network of TRANSAT-NET 4.5, west to east (G7_HUBS): standard UTC offset in hours and daylight saving
+     rule, 0 none, 1 United States and Canada, 2 European Union and United Kingdom. Same arithmetic as g7_offset(). */
+  const G7_HUBS = [
+    { id: 'ca', city: 'Ottawa', std: 'EST', dst: 'EDT', off: -5, rule: 1, country: 'Canada' },
+    { id: 'us', city: 'Washington', std: 'EST', dst: 'EDT', off: -5, rule: 1, country: 'United States' },
+    { id: 'uk', city: 'London', std: 'GMT', dst: 'BST', off: 0, rule: 2, country: 'United Kingdom' },
+    { id: 'fr', city: 'Paris', std: 'CET', dst: 'CEST', off: 1, rule: 2, country: 'France' },
+    { id: 'de', city: 'Berlin', std: 'CET', dst: 'CEST', off: 1, rule: 2, country: 'Germany' },
+    { id: 'it', city: 'Rome', std: 'CET', dst: 'CEST', off: 1, rule: 2, country: 'Italy' },
+    { id: 'jp', city: 'Tokyo', std: 'JST', dst: 'JST', off: 9, rule: 0, country: 'Japan' }
+  ];
+  const daysCivil = (y, m, d) => Math.floor(Date.UTC(y, m - 1, d) / 86400000);
+  function sundayOf(y, m, nth) {
+    const day = nth ? 1 : m === 11 ? 30 : 31, w = ((daysCivil(y, m, day) + 4) % 7 + 7) % 7;
+    return nth ? 1 + (7 - w) % 7 + 7 * (nth - 1) : day - w;
+  }
+  /* UTC offset in seconds of hub i at time t (seconds): { off, dst } */
+  function g7Offset(i, t) {
+    const h = G7_HUBS[i], y = new Date(t * 1000).getUTCFullYear();
+    let a = 0, b = 0;
+    if (h.rule === 1) { a = daysCivil(y, 3, sundayOf(y, 3, 2)) * 86400 + (2 - h.off) * 3600; b = daysCivil(y, 11, sundayOf(y, 11, 1)) * 86400 + (1 - h.off) * 3600; }
+    else if (h.rule === 2) { a = daysCivil(y, 3, sundayOf(y, 3, 0)) * 86400 + 3600; b = daysCivil(y, 10, sundayOf(y, 10, 0)) * 86400 + 3600; }
+    const dst = t >= a && t < b;
+    return { off: (h.off + (dst ? 1 : 0)) * 3600, dst };
+  }
+  /* "Mon 2026-12-28 14:31 EST" (g7_clock) */
+  function g7Clock(i, t) {
+    const o = g7Offset(i, t), d = new Date((t + o.off) * 1000), p = v => String(v).padStart(2, '0');
+    return `${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getUTCDay()]} ${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ` +
+      `${p(d.getUTCHours())}:${p(d.getUTCMinutes())} ${o.dst ? G7_HUBS[i].dst : G7_HUBS[i].std}`;
   }
   const HOF_MAGIC = [0x54, 0x42, 0x48, 0x31];              /* "TBH1" */
   /* Clear hand-off entry: "TBH1" 00 | type | plaintext | CRC-32 (BE) of all preceding bytes; null on error */
@@ -16884,7 +17240,7 @@ var TC = (function () {
     seqAhead, seenNew, seenCheck, seenMark, seenApply, seenDump, seqRoom, seqWindowOk, T_MAX, isDataType,
     WEB_NAME_MAX, WEB_PAGE_MAX, WEB_PART, WEB_PARTS_MAX, WEB_SLOTS, WEB_CACHE_MAX, WEB_STATUS, pageNameValid, webPagePart, webPageEncode,
     webPageStatus, webPageParse, webStation, webCacheFits, WebAssembler, gemParse, gemTarget, gemText, gemHtml, escHtml,
-    fwdIdsValid, fwdSelect, handoffWrite, handoffRead, hofName, hofNameParse,
+    fwdIdsValid, fwdSelect, routePlan, G7_HUBS, g7Clock, handoffWrite, handoffRead, hofName, hofNameParse,
     KDF_ITER, KDF_ITER_MIN, KDF_ITER_MAX, PASS_MIN, PASS_MAX, SEALED_KEY_LEN,
     Pbkdf2, pbkdf2Sha256, vaultSub, sealKeyMaster, sealedKeyHeader, unsealKeyMaster, sealKey, unsealKey,
     crc16, VMAGIC0, VMAGIC1, VHDR_LEN, VTAG_LEN, VCRC_LEN, VOVERHEAD, VMAX_PAYLOAD, VMIN_PAYLOAD, VMAX_FRAME,
@@ -16959,7 +17315,7 @@ const OPERATOR_CMDS = ['.msg', '.whoami', '.whois', '.ignore', '.ignores', '.uni
 const DOT_HELP = [
   'Party line: .away [@ID] [reason] | .back [@ID] | .me [@ID] <action> | .msg @ID <text>',
   'Presence: .who | .seen ID | .whois ID | .whoami | .ignore [ID] | .unignore ID',
-  'Network: .bots | .bottree | .botinfo [@ID] | .motd [@ID] | .trace [@ID] | .uptime | .time',
+  'Network: .bots | .bottree | .botinfo [@ID] | .motd [@ID] | .trace [@ID] | .uptime | .time [g7]',
   'Messages: .note @ID <text> | .banner <text> (all stations) | .history [N]',
   'Sent on the line: .away .back .me .msg .note .banner, and the @ID requests; the rest is local.'
 ];
@@ -17038,7 +17394,7 @@ function demoPages(disk, id) {
   if (!disk.pagesInit) {
     for (const name in SAMPLE_PAGES[id] || {}) disk.www.set(name, TC.utf8.encode(SAMPLE_PAGES[id][name]));
     disk.www.set('motd', TC.utf8.encode(`# Message of the day\n* Welcome to ${id}. Net at 19:00 UTC.\n`));
-    disk.www.set('botinfo', TC.utf8.encode(`# Station ${id}\nTransatBBS 1.3 | Web simulator (sample card)\n`));
+    disk.www.set('botinfo', TC.utf8.encode(`# Station ${id}\nTransatBBS 1.4 | Web simulator (sample card)\n`));
   }
   disk.pagesInit = true;
   if (!disk.cwd.has('notice.gmi')) disk.cwd.set('notice.gmi', TC.utf8.encode('# Notice\nGenerator test on Friday, 10:00 UTC.\n* Expect a short power cut\n=> index Home\n'));
@@ -17719,17 +18075,43 @@ class Node {
     }
     return out;
   }
-  /* Queues the web-page frames of one answer or push; dest: station, '*' or null (not routed). All or nothing. */
-  webQueue(plains, dest) {
-    if (!this.seqRoom(plains.length)) return null;
+  /* Queues the web-page frames of one answer or push; dest: station, '*' or null (not routed). All or nothing.
+     how (page_queue): 'line', the own line; 'office', an answer to a request a sibling handed over goes back through
+     the relay office when the table has an entry for dest; 'start', a push from here leaves like any message that
+     starts here. Returns { items, sel } (items: spool items, sel: forwarding entries handed to) or null. */
+  webQueue(plains, dest, how = 'line') {
+    let plan = { sel: [], line: true };
+    if (how === 'start') plan = TC.routePlan(this.fwd, this.bound ? this.peerId : '', dest);
+    else if (how === 'office' && dest) { const sel = TC.fwdSelect(this.fwd, dest); if (sel.length) plan = { sel, line: false }; }
+    if (plan.line && !this.seqRoom(plains.length)) return null;
     const hd = dest ? TC.routePut(this.ttl, this.id, dest) : new Uint8Array(0), items = [];
     for (const pl of plains) {
       const full = new Uint8Array(hd.length + pl.length);
       full.set(hd, 0); full.set(pl, hd.length);
-      const it = this.spoolAdd(T.WEB_PAGE, dest ? TC.FLAG_ROUTED : 0, full);
+      for (const i of plan.sel) this.handoffStore(this.fwd[i], T.WEB_PAGE, full);
+      const it = plan.line ? this.spoolAdd(T.WEB_PAGE, dest ? TC.FLAG_ROUTED : 0, full) : null;
       if (it) items.push(it);
     }
-    return items;
+    return { items, sel: plan.sel };
+  }
+  /* page_ask(): a web-get for the page name of station ('' : the other end of the line); on a hub, handed to the
+     line that leads to station. true when queued or handed over. */
+  pageAsk(station, name) {
+    const hd = station ? TC.routePut(this.ttl, this.id, station) : new Uint8Array(0), pl = new Uint8Array(hd.length + name.length);
+    pl.set(hd, 0); pl.set(TC.utf8.encode(name), hd.length);
+    const plan = TC.routePlan(this.fwd, this.bound ? this.peerId : '', station), to = station ? ' to=' + station : '';
+    if (!plan.line) {
+      for (const i of plan.sel) this.handoffStore(this.fwd[i], T.WEB_GET, pl);
+      this.con(`[page] ${station}/${name} asked: web-get handed to ${this.fwd[plan.sel[0]].dir}/outbox (the line that leads there), ttl ${this.ttl}; the answer arrives at that process`);
+      this.disk.appendLog('sent.log', `${fmtTime(this.sim.wall() / 1000)} web-get via=${this.fwd[plan.sel[0]].dir}${to} ${name}`);
+      return true;
+    }
+    const it = this.spoolAdd(T.WEB_GET, station ? TC.FLAG_ROUTED : 0, pl);
+    if (!it) return false;
+    this.con(`[page] web-get seq=${hex8(it.seq)} p${it.prio} queued: asking ${station || (this.bound ? this.peerId : 'the other station')} for ${name}, frame ${it.len} B`);
+    this.disk.appendLog('sent.log', `${fmtTime(this.sim.wall() / 1000)} web-get seq=${hex8(it.seq)}${to} ${name}`);
+    this.morseQueued(it);
+    return true;
   }
   morseQueued(it) {
     if (!this.morse) return;
@@ -17738,13 +18120,13 @@ class Node {
   }
   /* A web-get was delivered here: the page, status 1 (no such page) or 2 (invalid name); routed back to the origin of a routed request */
   webGetIn(plain, rt) {
-    const who = rt ? rt.origin : this.bound ? this.peerId : 'the other station', dest = rt ? rt.origin : null;
+    const who = rt ? rt.origin : this.bound ? this.peerId : 'the other station', dest = rt ? rt.origin : null, how = rt && rt.via ? 'office' : 'line';
     let name = '';
     for (const c of plain) name += String.fromCharCode(c);
     if (rt && TC.routeAll(rt.dest)) { this.con(`[page] ${who} asks every station for a page: ignored (a web-get to * is refused)`); return; }
     if (!TC.pageNameValid(name)) {
       this.con(`[page] ${who} asks for a page with an invalid name: refused`);
-      this.webQueue([TC.webPageStatus('-', 2)], dest);
+      this.webQueue([TC.webPageStatus('-', 2)], dest, how);
       return;
     }
     if (this.webQueued().has(`${dest || ''}/${name}`)) {
@@ -17752,11 +18134,11 @@ class Node {
       return;
     }
     const page = this.disk.www.get(name), plains = page ? TC.webPageEncode(name, page) : [TC.webPageStatus(name, 1)];
-    const items = this.webQueue(plains, dest);
-    if (!items) this.con(`[page] ${who} asks for ${name}: the answer cannot be queued now (numbering window), it must be asked again`);
-    else if (!page) this.con(`[page] ${who} asks for ${name}: no such page in ${this.dir}/www, answered`);
+    const q = this.webQueue(plains, dest, how);
+    if (!q) this.con(`[page] ${who} asks for ${name}: the answer cannot be queued now (numbering window), it must be asked again`);
+    else if (!page) this.con(`[page] ${who} asks for ${name}: no such page in ${this.dir}/www, answered${q.sel.length ? ' through the relay office' : ''}`);
     else {
-      this.con(`[page] ${who} asks for ${name}: ${page.length} B queued in ${plains.length} part(s) (p3)`);
+      this.con(`[page] ${who} asks for ${name}: ${page.length} B queued in ${plains.length} part(s) (p3)${q.sel.length ? ' through the relay office' : ''}`);
       this.st.wServed++;
     }
   }
@@ -17800,27 +18182,23 @@ class Node {
       if (rd.err) { this.con(`[console] ${rd.err}`); return; }
       if (rd.dest === '*') { this.con('[page] a page cannot be asked from every station (@*)'); return; }
       if (!TC.pageNameValid(name)) { this.con(badName); return; }
-      const hd = rd.dest ? TC.routePut(this.ttl, this.id, rd.dest) : new Uint8Array(0), pl = new Uint8Array(hd.length + name.length);
-      pl.set(hd, 0); pl.set(TC.utf8.encode(name), hd.length);
-      const it = this.spoolAdd(T.WEB_GET, rd.dest ? TC.FLAG_ROUTED : 0, pl);
-      if (!it) return;
-      this.con(`[page] web-get seq=${hex8(it.seq)} p${it.prio} queued: asking ${rd.dest || (this.bound ? this.peerId : 'the other station')} for ${name}, frame ${it.len} B`);
-      this.disk.appendLog('sent.log', `${fmtTime(this.sim.wall() / 1000)} web-get seq=${hex8(it.seq)}${rd.dest ? ' to=' + rd.dest : ''} ${name}`);
-      this.morseQueued(it);
+      this.pageAsk(rd.dest, name);
     } else if (sub === 'send') {
       const rd = TC.routeDest(rest, this.id, ''), name = rd.text, page = www.get(name);
       if (rd.err) { this.con(`[console] ${rd.err}`); return; }
       if (!TC.pageNameValid(name)) { this.con(name ? badName : '[console] usage: page send [@DEST] NAME'); return; }
       if (!page) { this.con(`[page] ${name}: no such page in ${this.dir}/www`); return; }
-      const plains = TC.webPageEncode(name, page), items = this.webQueue(plains, rd.dest);
-      if (!items) {
+      const plains = TC.webPageEncode(name, page), q = this.webQueue(plains, rd.dest, 'start'), items = q ? q.items : null;
+      if (!q) {
         this.con(`[page] ${name}: needs ${plains.length} frame(s), but the oldest queued frame is not acknowledged yet and the numbering may not run more than ` +
           `${TC.SEQ_LEAD_MAX} ahead of it: retry once the spool has drained`);
         return;
       }
-      this.con(`[page] ${name}: ${page.length} B, ${plains.length} part(s) queued (p3) for ${rd.dest === '*' ? 'every station' : rd.dest || (this.bound ? this.peerId : 'the other station')}`);
+      if (items.length) this.con(`[page] ${name}: ${page.length} B, ${plains.length} part(s) queued (p3) for ${rd.dest === '*' ? 'every station' : rd.dest || (this.bound ? this.peerId : 'the other station')}`);
+      if (q.sel.length) this.con(`[page] ${name}: ${page.length} B, ${plains.length} part(s) handed to ${this.fwd[q.sel[0]].dir}/outbox${q.sel.length > 1 ? ' and others' : ''} ` +
+        `for ${rd.dest} (${items.length ? 'the other lines of this station' : 'the line that leads there'})`);
       this.disk.appendLog('sent.log', `${fmtTime(this.sim.wall() / 1000)} web-page ${name} ${page.length} B${rd.dest ? ' to=' + rd.dest : ''}`);
-      if (this.morse) {
+      if (this.morse && items.length) {
         let letters = 0, air = 0;
         for (const it of items) { const sy = TC.morseEncodeBytes(TC.mframeFromV11(this.keys, it.frame)); letters += sy.length; air += TC.morseAirtime(TC.morseWireText(sy), this.ln.wpm); }
         this.con(`[morse] page ${name}: ${items.length} frame(s), ${letters} letters, about ${air < 120 ? air.toFixed(0) + ' s' : (air / 60).toFixed(1) + ' min'} at ${this.ln.wpm} WPM`);
@@ -17859,7 +18237,7 @@ class Node {
   mBits() { return (5 * this.ln.wpm / (12.74 * 1.2)).toFixed(1); }
   cmdHelp() {
     this.box(boxRule('='));
-    this.box(boxText('a-title', '  TransatBBS V1.3  -  peer-to-peer BBS for slow or noisy links'));
+    this.box(boxText('a-title', '  TransatBBS V1.4  -  peer-to-peer BBS for slow or noisy links'));
     if (this.morse) {
       this.box(boxText('a-bold', `  node ${this.id}  |  ${this.modeDesc()}  |  key check ${this.kc}`));
       this.box(boxText('a-bold', `  ${this.lineDesc()} | ~${this.mBits()} bit/s | noise ${this.ln.noise}/10000 chars`));
@@ -17929,7 +18307,7 @@ class Node {
       const s = Math.floor(this.sim.now - this.startedAt);
       this.con(`[uptime] ${this.id} | ${Math.floor(s / 3600)}h ${pad2(Math.floor(s / 60) % 60)}m ${pad2(s % 60)}s`);
     } else if (cmd === '.botinfo') {
-      this.con(`[botinfo] ${this.id} | TransatBBS 1.3 | ${this.morse ? 'morse' : 'binary'} | link ${link} | spool ${this.spool.length} | routes ${this.fwd.length}`);
+      this.con(`[botinfo] ${this.id} | TransatBBS 1.4 | ${this.morse ? 'morse' : 'binary'} | link ${link} | spool ${this.spool.length} | routes ${this.fwd.length}`);
     } else if (cmd === '.bots') {
       this.con(`[bots] local ${this.id} | peer ${peer} (${link})`);
       for (const [id, h] of [...this.heard].reverse()) if (id !== peer) this.con(`[bots] heard ${id} at ${h.last}`);
@@ -17992,13 +18370,16 @@ class Node {
       if (arg && (arg[0] !== '@' || arg === '@-' || !TC.idValid(arg.slice(1)))) {
         this.con('[console] usage: .trace [@ID] (no ID: the station at the other end of the line)'); return;
       }
-      const before = this.spool.length;
-      this.cmdPage(`get ${arg ? arg + ' ' : ''}trace`);
-      if (this.spool.length > before) {
-        this.traceTo = arg ? arg.slice(1) : this.bound ? this.peerId : 'peer';
-        this.traceAt = this.sim.now;
-        this.con(`[trace] waiting for ${this.traceTo}: any answer to this page request, even "no such page", gives the round trip`);
+      if (arg === '@' + this.id) { this.con('[page] the station asked is this station'); return; }
+      const plan = arg ? TC.routePlan(this.fwd, this.bound ? this.peerId : '', arg.slice(1)) : null;
+      if (plan && !plan.line) {
+        this.con(`[trace] ${arg.slice(1)} is reached through ${this.fwd[plan.sel[0]].dir}: type .trace ${arg} in the console of that process, the answer comes back on its line`);
+        return;
       }
+      if (!this.pageAsk(arg ? arg.slice(1) : '', 'trace')) return;
+      this.traceTo = arg ? arg.slice(1) : this.bound ? this.peerId : 'peer';
+      this.traceAt = this.sim.now;
+      this.con(`[trace] waiting for ${this.traceTo}: any answer to this page request, even "no such page", gives the round trip`);
     } else if (cmd === '.history') {
       const count = arg ? Number(arg) : 10, lines = this.disk.logs.get('chat.log') || [], path = `${this.dir}/chat.log`;
       if ((arg && !/^[0-9]{1,3}$/.test(arg)) || count < 1 || count > 100) { this.con('[console] usage: .history [N] (last N chat lines, 1 to 100, default 10)'); return; }
@@ -18008,7 +18389,11 @@ class Node {
       for (const l of lines.slice(skip)) this.sim.ui.print(this, '  ' + sanitizeDisplay(l));
     } else if (cmd === '.time') {
       const w = this.sim.wall();
-      if (arg) this.con('[console] usage: .time');
+      if (arg === 'g7') {
+        const t = Math.floor(w / 1000);
+        this.con(`[time] G7 hubs at ${new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC`);
+        TC.G7_HUBS.forEach((h, i) => this.con(`[time] ${h.id} ${h.city.padEnd(10)} ${TC.g7Clock(i, t)}`));
+      } else if (arg) this.con('[console] usage: .time [g7]');
       else this.con(`[time] ${fmtTime(w / 1000)} local | ${new Date(w).toISOString().slice(0, 19).replace('T', ' ')} UTC`);
     } else for (const l of DOT_HELP) this.con('[help] ' + l);
   }
@@ -18028,17 +18413,25 @@ class Node {
     if (body.length > TC.MAX_TEXT) { this.con(`[console] text too long (${body.length} B, max ${TC.MAX_TEXT})`); return; }
     const hd = dest ? TC.routePut(this.ttl, this.id, dest) : new Uint8Array(0), pl = new Uint8Array(hd.length + body.length);
     pl.set(hd, 0); pl.set(body, hd.length);
-    const it = this.spoolAdd(type, dest ? TC.FLAG_ROUTED : 0, pl), to = dest ? ` for ${dest}` : '';
-    if (!it) return;
-    if (it.frame[TC.OFF.FLAGS] & TC.FLAG_LZ77)
+    const plan = TC.routePlan(this.fwd, this.bound ? this.peerId : '', dest), to = dest ? ` for ${dest}` : '';
+    const it = plan.line ? this.spoolAdd(type, dest ? TC.FLAG_ROUTED : 0, pl) : null;
+    if (plan.line && !it) return;
+    for (const i of plan.sel) this.handoffStore(this.fwd[i], type, pl);
+    if (it && (it.frame[TC.OFF.FLAGS] & TC.FLAG_LZ77))
       this.con(`[spool] ${typeName(type)} seq=${hex8(it.seq)} p${it.prio} queued${to}: ${pl.length} B -> ${TC.be16(it.frame, TC.OFF.CLEN)} B LZ77, frame ${it.len} B`);
-    else
+    else if (it)
       this.con(`[spool] ${typeName(type)} seq=${hex8(it.seq)} p${it.prio} queued${to}: ${pl.length} B, frame ${it.len} B`);
-    this.disk.appendLog('sent.log', `${fmtTime(this.sim.wall() / 1000)} ${typeName(type)} seq=${hex8(it.seq)}${dest ? ' to=' + dest : ''} ${text}`);
-    if (this.morse) {
+    if (plan.sel.length) this.con(this.handedText(typeName(type), dest, plan));
+    this.disk.appendLog('sent.log', `${fmtTime(this.sim.wall() / 1000)} ${typeName(type)} ${it ? 'seq=' + hex8(it.seq) : 'via=' + this.fwd[plan.sel[0]].dir}${dest ? ' to=' + dest : ''} ${text}`);
+    if (it && this.morse) {
       const sy = TC.morseEncodeBytes(TC.mframeFromV11(this.keys, it.frame)), w = TC.morseWireText(sy);
       this.con(`[morse] seq=${hex8(it.seq)}: ${sy.length} letters, about ${TC.morseAirtime(w, this.ln.wpm).toFixed(0)} s at ${this.ln.wpm} WPM`);
     }
+  }
+  /* text_send(): "[relay] mail for jp handed to data_us-jp/outbox (the line that leads there), ttl 7" */
+  handedText(what, dest, plan) {
+    return `[relay] ${what} for ${dest} handed to ${this.fwd[plan.sel[0]].dir}/outbox${plan.sel.length > 1 ? ' and others' : ''} ` +
+      `(${plan.line ? 'the other lines of this station' : 'the line that leads there'}), ttl ${this.ttl}`;
   }
   /* Metadata, 256-byte blocks, then end with SHA256, all at priority 3; every frame of a routed transfer carries the header */
   cmdFile(arg) {
@@ -18051,29 +18444,33 @@ class Node {
     const digest = TC.sha256(data), hx = TC.toHex(digest), id = rand32();
     const name = sanitizeFilename(TC.utf8.encode(path)), nameB = TC.utf8.encode(name);
     const nb = Math.ceil(data.length / TC.FILE_BLOCK), fl = dest ? TC.FLAG_ROUTED : 0;
-    if (!this.seqRoom(nb + 2)) {                          /* all or nothing */
+    const plan = TC.routePlan(this.fwd, this.bound ? this.peerId : '', dest);
+    if (plan.line && !this.seqRoom(nb + 2)) {             /* all or nothing */
       this.con(`[file] ${name}: needs ${nb + 2} frames, but the oldest queued frame is not acknowledged yet and the numbering may not run more than ` +
         `${TC.SEQ_LEAD_MAX} ahead of it: retry once the spool has drained`);
       return;
     }
     const hd = dest ? TC.routePut(this.ttl, this.id, dest) : new Uint8Array(0), hl = hd.length;
     const routed = n => { const pl = new Uint8Array(hl + n); pl.set(hd, 0); return pl; };
+    const out = (type, pl) => { for (const i of plan.sel) this.handoffStore(this.fwd[i], type, pl); return plan.line ? this.spoolAdd(type, fl, pl) : null; };
     const meta = routed(11 + nameB.length);
     TC.putBe32(meta, hl, id); TC.putBe32(meta, hl + 4, data.length); TC.putBe16(meta, hl + 8, nb); meta[hl + 10] = nameB.length; meta.set(nameB, hl + 11);
-    const items = [this.spoolAdd(T.FILE_META, fl, meta)];
+    const items = [out(T.FILE_META, meta)];
     for (let i = 0; i < nb; i++) {
       const chunk = data.subarray(i * TC.FILE_BLOCK, Math.min(data.length, (i + 1) * TC.FILE_BLOCK));
       const pl = routed(6 + chunk.length);
       TC.putBe32(pl, hl, id); TC.putBe16(pl, hl + 4, i); pl.set(chunk, hl + 6);
-      items.push(this.spoolAdd(T.FILE_BLOCK, fl, pl));
+      items.push(out(T.FILE_BLOCK, pl));
     }
     const end = routed(36);
     TC.putBe32(end, hl, id); end.set(digest, hl + 4);
-    items.push(this.spoolAdd(T.FILE_END, fl, end));
-    this.con(`[file] ${name}: ${data.length} B, meta + ${nb} block(s) + end queued (p3)${dest ? ' for ' + dest : ''}`);
+    items.push(out(T.FILE_END, end));
+    if (plan.line) this.con(`[file] ${name}: ${data.length} B, meta + ${nb} block(s) + end queued (p3)${dest ? ' for ' + dest : ''}`);
+    if (plan.sel.length) this.con(`[file] ${name}: ${data.length} B, meta + ${nb} block(s) + end handed to ${this.fwd[plan.sel[0]].dir}/outbox` +
+      `${plan.sel.length > 1 ? ' and others' : ''} for ${dest} (${plan.line ? 'the other lines of this station' : 'the line that leads there'})`);
     this.con(`[file] SHA256 ${hx}`);
     this.disk.appendLog('sent.log', `${fmtTime(this.sim.wall() / 1000)} file ${name} ${data.length} B sha256=${hx}${dest ? ' to=' + dest : ''}`);
-    if (this.morse) {
+    if (this.morse && plan.line) {
       let letters = 0, air = 0;
       for (const it of items) { if (!it) continue; const sy = TC.morseEncodeBytes(TC.mframeFromV11(this.keys, it.frame)); letters += sy.length; air += TC.morseAirtime(TC.morseWireText(sy), this.ln.wpm); }
       this.con(`[morse] file ${name}: ${nb + 2} frame(s), ${letters} letters, about ${air.toFixed(0)} s (${(air / 3600).toFixed(1)} h) at ${this.ln.wpm} WPM`);
@@ -18355,6 +18752,85 @@ class Sim {
     for (const n of this.nodes) if (n.running) { n.vis.tick(); n.relayTick(); n.schedulerTick(); n.rxGapCheck(); }
     for (const n of this.nodes) if (n.running && n.linkUp) n.pumpTx(dt);
   }
+}
+
+/* ---------- G7 hub network (TRANSAT-NET 4.5): 7 hubs, 6 international lines, 12 line processes ---------- */
+/* [server hub, client hub, port]: the tree ca-us, us-uk, us-jp, uk-fr, fr-de, fr-it (no loop, one way between two hubs) */
+const G7_LINES = [['us', 'uk', 9100], ['us', 'ca', 9101], ['us', 'jp', 9102], ['uk', 'fr', 9103], ['fr', 'de', 9104], ['fr', 'it', 9105]];
+/* --forward of each process HUB-PEER: [ids or null (default route), HUB-SIBLING] */
+const G7_FWD = {
+  'us-uk': [['ca', 'us-ca'], ['jp', 'us-jp']], 'us-ca': [['jp', 'us-jp'], [null, 'us-uk']], 'us-jp': [['ca', 'us-ca'], [null, 'us-uk']],
+  'uk-us': [['fr,de,it', 'uk-fr']], 'uk-fr': [[null, 'uk-us']],
+  'fr-uk': [['de', 'fr-de'], ['it', 'fr-it']], 'fr-de': [['it', 'fr-it'], [null, 'fr-uk']], 'fr-it': [['de', 'fr-de'], [null, 'fr-uk']]
+};
+const G7_HELLO = { ca: 'Hello, bonjour from Ottawa', us: 'Hello from Washington', uk: 'Good day from London', fr: 'Bonjour de Paris',
+  de: 'Guten Tag aus Berlin', it: 'Buongiorno da Roma', jp: '東京からこんにちは' };
+function g7Pages(disk, h, peers) {
+  const link = id => { const o = TC.G7_HUBS.find(x => x.id === id); return `=> @${id}/index ${o.city}`; };
+  disk.www.set('index', TC.utf8.encode(`# ${h.city} hub, ${h.country}\nTRANSAT G7 hub ${h.id}: lines to ${peers.join(', ')}.\n` +
+    `* ${G7_HELLO[h.id]}\n* Local time: .time g7\n${peers.map(link).join('\n')}\n`));
+  disk.www.set('motd', TC.utf8.encode(`# Message of the day\n* ${h.city} hub (${h.id}). G7 net at 12:00 UTC.\n`));
+  disk.www.set('botinfo', TC.utf8.encode(`# Hub ${h.id}\nTransatBBS 1.4 | ${h.city}, ${h.country} | ${peers.length} line(s)\n`));
+  disk.pagesInit = true;
+}
+class G7Sim {
+  constructor(ui) {
+    Object.assign(this, { ui, now: 0, epoch: Date.now(), speed: 20, bound: true, frameCount: 0, extra: new Map(), byDir: new Map(), hubs: {}, lines: [], nodes: [] });
+    for (const h of TC.G7_HUBS) this.hubs[h.id] = Object.assign({ procs: [] }, h);
+    for (const [a, b, port] of G7_LINES) {
+      const ln = new Line(this, `${a}-${b}`, port, crypto.getRandomValues(new Uint8Array(TC.KEY_LEN)));
+      Object.assign(ln, { keyName: `${a}-${b}.key`, baud: 2400, noise: 20 });
+      ln.ends = [this.proc(a, b, ln, 'server'), this.proc(b, a, ln, 'client')];
+      this.lines.push(ln);
+    }
+    for (const id in this.hubs) {
+      const h = this.hubs[id], peers = h.procs.map(n => n.peerId);
+      for (const n of h.procs) { g7Pages(n.disk, h, peers); demoFiles(n.disk, id); }
+    }
+  }
+  proc(hub, peer, ln, role) {
+    const n = new Node(this, hub, new Disk()), h = this.hubs[hub];
+    Object.assign(n, { dir: `data_${hub}-${peer}`, ln, role, peerId: peer, place: `${h.city}, ${h.country}`,
+      fwd: (G7_FWD[`${hub}-${peer}`] || []).map(([ids, dir]) => ({ ids, dir: 'data_' + dir })) });
+    this.byDir.set(n.dir, n); h.procs.push(n); this.nodes.push(n);
+    return n;
+  }
+  get running() { return this.nodes.some(n => n.running); }
+  wall() { return this.epoch + this.now * 1000; }
+  clock() { return new Date(this.wall()).toISOString().slice(11, 19); }
+  dirty() {}
+  keyFor(node) { return node.ln.psk.slice(); }
+  outboxOf(dir) {
+    const n = this.byDir.get(dir);
+    if (n) return n.disk.outbox;
+    if (!this.extra.has(dir)) this.extra.set(dir, new Map());
+    return this.extra.get(dir);
+  }
+  outboxPeek(dir) { const n = this.byDir.get(dir); return n ? n.disk.outbox : this.extra.get(dir) || null; }
+  dirExists(dir) { const n = this.byDir.get(dir); return n ? n.disk.seq !== 0 : this.extra.has(dir); }
+  logFrame(node, t) {
+    const h = t.kind === 'data' && !t.morse ? TC.headerParse(t.bytes, 0) : null;
+    this.frameCount++;
+    const ds = node.ln.stat(node.id);
+    ds.frames++; ds.bytes += t.bytes.length; if (t.hits.length) ds.noisy++;
+    if (this.ui.onFrame) this.ui.onFrame({ line: node.ln.id, from: node.id, to: node.peer.id, kind: t.kind, type: h ? h.type : 0, hits: t.hits.length });
+  }
+  step(dt) { Sim.prototype.step.call(this, dt); }
+  /* every process starts quietly: the menu of each console is not printed twelve times */
+  start(n) {
+    if (n.running) return;
+    if (this.ui.print) this.ui.print(n, `$ ${g7Cmdline(n)}`, 'a-dim');
+    n.g7Quiet = true;
+    try { n.start(); } finally { n.g7Quiet = false; }
+  }
+  startAll() { for (const n of this.nodes) this.start(n); }
+  stopAll() { for (const n of this.nodes) if (n.running) n.stop(); }
+  setLines(o) { for (const ln of this.lines) Object.assign(ln, o); }
+}
+function g7Cmdline(n) {
+  const ln = n.ln;
+  return `./transat_bbs --node ${n.id} --peer ${n.peerId} --dir ${n.dir} ${n.role === 'server' ? `--server ${ln.port}` : `--client 127.0.0.1:${ln.port}`} ` +
+    `--baud ${ln.baud} --noise ${ln.noise} --key-file ${ln.keyName}` + n.fwd.map(f => ` --forward ${f.ids ? f.ids + '=' : ''}${f.dir}`).join('');
 }
 /* ---------- Simulator UI ---------- */
 const typeClass = t => t === T.MAIL ? 'mail' : t === T.BULLETIN ? 'bulletin' : t === T.ALERT ? 'alert' : t === T.ALIVE ? 'alive' :
@@ -18967,13 +19443,159 @@ function applyTopology(relay, restart) {
 
 let lastTs = performance.now();
 function loop(ts) {
-  let simDt = Math.min(0.1, Math.max(0, (ts - lastTs) / 1000)) * sim.speed;
+  const real = Math.min(0.1, Math.max(0, (ts - lastTs) / 1000));
+  let simDt = real * sim.speed;
   lastTs = ts;
   while (simDt > 1e-9) { const d = Math.min(0.01, simDt); sim.step(d); simDt -= d; }
+  if (g7.started && $('#tab-g7').classList.contains('active')) {
+    let d7 = real * g7.speed;
+    while (d7 > 1e-9) { const d = Math.min(0.02, d7); g7.step(d); d7 -= d; }
+  }
   renderLine();
-  if (ts - ui.lastSlow > 250) { ui.lastSlow = ts; renderSlow(); }
+  if (ts - ui.lastSlow > 250) { ui.lastSlow = ts; renderSlow(); if ($('#tab-g7').classList.contains('active')) g7ui.render(); }
   requestAnimationFrame(loop);
 }
+
+/* ---------- G7 tab: map, clocks and one console per hub (the output of its line processes, tagged) ---------- */
+const G7_POS = { jp: [52, 196], ca: [122, 56], us: [176, 150], uk: [368, 62], fr: [400, 152], de: [500, 86], it: [512, 204] };
+const g7ui = {
+  sel: 'fr', terms: {}, unread: {}, hist: [], hidx: 0, pulses: 0, hotT: {}, built: false,
+  print(node, text, cls) { this.printSegs(node, [[text, cls || '']]); },
+  printSegs(node, segs, lineCls) {
+    if (node.g7Quiet && lineCls === 'box') return;
+    const term = this.terms[node.id];
+    if (!term) return;
+    const d = document.createElement('div'), tag = document.createElement('span');
+    if (lineCls) d.className = lineCls;
+    tag.className = 'g7-tag'; tag.textContent = node.dir.slice(5) + '│ ';
+    d.appendChild(tag);
+    for (const [t, c] of segs) {
+      if (!c) { d.appendChild(document.createTextNode(t)); continue; }
+      const sp = document.createElement('span'); sp.className = c; sp.textContent = t; d.appendChild(sp);
+    }
+    const stick = term.scrollTop + term.clientHeight >= term.scrollHeight - 40;
+    term.appendChild(d);
+    while (term.childNodes.length > 1500) term.removeChild(term.firstChild);
+    if (stick) term.scrollTop = term.scrollHeight;
+    if (node.id !== this.sel) { this.unread[node.id] = (this.unread[node.id] || 0) + 1; this.badge(node.id); }
+  },
+  badge(id) { const b = $(`#g7Hubs [data-hub="${id}"] i`); if (b) b.textContent = this.unread[id] ? (this.unread[id] > 99 ? '99+' : String(this.unread[id])) : ''; },
+  /* the process the prompt types at: the one chosen in "type at", else the first line of the hub */
+  proc() { return g7.byDir.get($('#g7Proc').value) || g7.hubs[this.sel].procs[0]; },
+  setPrompt(node) {
+    if (node !== this.proc()) return;
+    $('#g7Prompt').textContent = `${node.dir.slice(5)}${node.ask ? '/' + node.ask.cmd : ''}>`;
+    $('#g7Input').placeholder = node.ask ? `type ${node.ask.ask} (empty line cancels)` : 'mail @jp Hello Tokyo | alert @* Storm warning | .time g7 | .trace @it | page get @de';
+  },
+  toast(m) { ui.toast(m); },
+  pageArrived() {}, pageShow() {}, preview() {},
+  pageEdit(node) { this.print(node, '(simulator) the page editor is in the Simulator tab; here use page publish NAME FILE', 'a-dim'); },
+  onFrame(e) {
+    const ln = $(`#g7l-${e.line}`);
+    if (!ln || !$('#tab-g7').classList.contains('active')) return;
+    ln.classList.add('hot'); clearTimeout(this.hotT[e.line]);
+    this.hotT[e.line] = setTimeout(() => ln.classList.remove('hot'), 300);
+    if (e.kind !== 'data' || reducedMotion() || this.pulses > 24) return;
+    const [x1, y1] = G7_POS[e.from], [x2, y2] = G7_POS[e.to], c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    c.setAttribute('r', '5'); c.style.fill = `var(--t-${typeClass(e.type)})`;
+    $('#g7Pulses').appendChild(c); this.pulses++;
+    const a = c.animate([{ transform: `translate(${x1}px,${y1}px)` }, { transform: `translate(${x2}px,${y2}px)` }], { duration: 650, easing: 'ease-in-out' });
+    a.onfinish = a.oncancel = () => { c.remove(); this.pulses--; };
+  },
+  select(id) {
+    this.sel = id; this.unread[id] = 0; this.badge(id);
+    const h = g7.hubs[id], sp = $('#g7Proc');
+    for (const k in this.terms) this.terms[k].hidden = k !== id;
+    sp.innerHTML = h.procs.map(n => `<option value="${n.dir}">${n.dir} (line to ${n.peerId})</option>`).join('');
+    $('#g7Name').textContent = id;
+    $('#g7Role').textContent = `${h.city}, ${h.country} · ${h.procs.length} line${h.procs.length > 1 ? 's' : ''}`;
+    this.cmdlines();
+    for (const g of document.querySelectorAll('#g7Map .hub')) g.classList.toggle('sel', g.dataset.hub === id);
+    for (const b of document.querySelectorAll('#g7Hubs button')) b.classList.toggle('sel', b.dataset.hub === id);
+    this.setPrompt(this.proc());
+    const term = this.terms[id]; term.scrollTop = term.scrollHeight;
+    this.render();
+  },
+  cmdlines() { $('#g7Cmd').innerHTML = g7.hubs[this.sel].procs.map(n => `<div>$ ${esc(g7Cmdline(n))}</div>`).join(''); },
+  run(line) {
+    const n = this.proc();
+    this.hist.push(line); this.hidx = this.hist.length;
+    if (!n.running) { this.print(n, `${n.dir.slice(5)}> ${line}`, 'a-prompt'); this.print(n, '(process stopped: press "Start the hubs")', 'a-dim'); return; }
+    n.handleCommand(line);
+  },
+  build() {
+    const NS = 'http://www.w3.org/2000/svg', svg = $('#g7Map');
+    const mk = (tag, attrs, parent, text) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text) e.textContent = text; parent.appendChild(e); return e; };
+    mk('text', { x: 268, y: 238, class: 'lnl' }, svg, 'Atlantic');
+    mk('text', { x: 70, y: 128, class: 'lnl' }, svg, 'Pacific');
+    for (const ln of g7.lines) {
+      const [a, b] = ln.ends.map(n => G7_POS[n.id]);
+      mk('line', { x1: a[0], y1: a[1], x2: b[0], y2: b[1], class: 'ln', id: 'g7l-' + ln.id }, svg);
+      mk('text', { x: (a[0] + b[0]) / 2 + 4, y: (a[1] + b[1]) / 2 - 6, class: 'lnl', id: 'g7c-' + ln.id }, svg);
+    }
+    mk('g', { id: 'g7Pulses' }, svg);
+    for (const h of TC.G7_HUBS) {
+      const [x, y] = G7_POS[h.id], g = mk('g', { class: 'hub', 'data-hub': h.id, transform: `translate(${x},${y})`, tabindex: '0', role: 'button', 'aria-label': `${h.city} hub (${h.id})` }, svg);
+      mk('circle', { r: 20 }, g); mk('text', { class: 'id', dy: 5 }, g, h.id); mk('text', { class: 'city', dy: h.id === 'ca' || h.id === 'uk' ? -27 : 35 }, g, h.city);
+      const term = document.createElement('pre');
+      term.className = 'term'; term.hidden = true; term.setAttribute('aria-live', 'polite');
+      $('#g7Terms').appendChild(term); this.terms[h.id] = term;
+    }
+    $('#g7Hubs').innerHTML = TC.G7_HUBS.map(h => `<button data-hub="${h.id}" title="${h.city}"><b>${h.id}</b> ${h.country}<i></i></button>`).join('');
+    $('#g7Clocks').innerHTML = '<span class="h">Local time at each hub (simulated clock), as <code>.time g7</code> prints it</span>' +
+      TC.G7_HUBS.map(h => `<div><b>${h.id}</b><span>${h.city}</span><span data-clock="${h.id}"></span></div>`).join('');
+    const quick = [['status', 'status'], ['.time g7', '.time g7'], ['.bottree', '.bottree'], ['.who', '.who'], ['.uptime', '.uptime']];
+    $('#g7Quick').innerHTML = quick.map(([l, c]) => `<button data-run="${c}">${l}</button>`).join('') +
+      '<button data-hello="1" title="chat @* with a greeting in the language of the hub">Hello (all)</button>' +
+      ['mail @', 'alert @* ', '.msg @', '.trace @', 'page get @'].map(d => `<button data-draft="${d}" title="Insert it in the prompt, then complete and press Enter">${d.trim()}…</button>`).join('');
+    const pick = ev => { const g = ev.target.closest('[data-hub]'); if (g) this.select(g.dataset.hub); };
+    svg.addEventListener('click', pick);
+    svg.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pick(ev); } });
+    $('#g7Hubs').addEventListener('click', pick);
+    $('#g7Proc').addEventListener('change', () => this.setPrompt(this.proc()));
+    const inp = $('#g7Input');
+    inp.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter') { const v = inp.value; inp.value = ''; this.run(v); }
+      else if (ev.key === 'ArrowUp' && this.hidx > 0) { inp.value = this.hist[--this.hidx]; ev.preventDefault(); }
+      else if (ev.key === 'ArrowDown') { this.hidx = Math.min(this.hist.length, this.hidx + 1); inp.value = this.hist[this.hidx] || ''; }
+    });
+    $('#g7Quick').addEventListener('click', ev => {
+      const b = ev.target.closest('button'); if (!b) return;
+      if (b.dataset.draft) { inp.value = b.dataset.draft; inp.focus(); return; }
+      this.run(b.dataset.hello ? `chat @* ${G7_HELLO[this.sel]}` : b.dataset.run);
+      inp.focus();
+    });
+    $('#g7Baud').addEventListener('change', () => { g7.setLines({ baud: +$('#g7Baud').value }); this.cmdlines(); });
+    $('#g7Noise').addEventListener('input', () => { $('#g7NoiseOut').textContent = $('#g7Noise').value; g7.setLines({ noise: +$('#g7Noise').value }); this.cmdlines(); });
+    $('#g7Speed').addEventListener('change', () => { g7.speed = +$('#g7Speed').value; });
+    $('#g7Power').addEventListener('click', () => { if (g7.running) g7.stopAll(); else g7.startAll(); this.render(); });
+    this.built = true;
+  },
+  /* the first visit starts the twelve processes */
+  enter() {
+    if (!this.built) this.build();
+    if (!g7.started) { g7.started = true; g7.startAll(); }
+    this.select(this.sel);
+  },
+  render() {
+    if (!this.built) return;
+    const t = Math.floor(g7.wall() / 1000);
+    $('#g7SimClock').textContent = `simulated ${new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+    TC.G7_HUBS.forEach((h, i) => { $(`[data-clock="${h.id}"]`).textContent = TC.g7Clock(i, t); });
+    for (const ln of g7.lines) {
+      $(`#g7l-${ln.id}`).classList.toggle('up', ln.up);
+      const n = Object.values(ln.stats).reduce((a, s) => a + s.frames, 0);
+      $(`#g7c-${ln.id}`).textContent = n ? `${n}` : '';
+    }
+    for (const g of document.querySelectorAll('#g7Map .hub')) g.classList.toggle('off', !g7.hubs[g.dataset.hub].procs.some(n => n.running));
+    const h = g7.hubs[this.sel], up = h.procs.filter(n => n.linkUp).length, run = h.procs.filter(n => n.running).length;
+    const st = $('#g7State');
+    st.textContent = run ? `${up}/${h.procs.length} line${h.procs.length > 1 ? 's' : ''} up` : 'stopped';
+    st.className = 'state ' + (run && up === h.procs.length ? 'on' : 'off');
+    $('#g7Power').textContent = g7.running ? '■ Stop the hubs' : '▶ Start the hubs';
+  }
+};
+const g7 = new G7Sim(g7ui);
 
 /* The wiretapper: a frame recorded on the line of eu is sent again (replay) or back to its sender (reflection) */
 const tapNote = (n, m) => ui.print(n, `(wiretap) ${m}`, 'a-dim');
@@ -19214,7 +19836,7 @@ function showVisionFrame(e) {
 }
 
 /* ---------- Frame builder ---------- */
-const C_SELFTEST = "TransatBBS V1.3 -- self-tests\n  CRC32(\"123456789\") = cbf43926                        OK\n  SHA-256(\"\")                                          OK\n  SHA-256(\"abc\") FIPS 180-4                            OK\n  SHA-256(448 bits) FIPS 180-4                         OK\n  SHA-256(1,000,000 x 'a')                             OK\n  HMAC-SHA256 RFC 4231 case 1                          OK\n  HMAC-SHA256 RFC 4231 case 2                          OK\n  ChaCha20 block RFC 8439 2.3.2                        OK\n  ChaCha20 encryption RFC 8439 2.4.2                   OK\n  LZ77 repetitive text: compressed                     OK\n  LZ77 repetitive text: round trip                     OK\n  LZ77 random data: not compressed                     OK\n  LZ77 random data: round trip                         OK\n  LZ77 lengths 1..300: round trip                      OK\n  LZ77 malformed stream rejected                       OK\n  Frame: plausible header                              OK\n  Frame: CRC then HMAC valid                           OK\n  Frame: decryption + decompression                    OK\n  reference frame (key 00..1f, nonce 00..0b, seq 1):\n  aa55110102010000000165000000000102030405060708090a0b001100197faa6d6bf35f97f38c68e6896d49e417df93fe54bb96a28cd0fd14cc46c006a5f7a3f77ffcf386abf4da528ac09d287f312144c0d0\n  Frame: flipped bit -> CRC invalid                    OK\n  Frame: tampered content + recomputed CRC -> HMAC invalid OK\n  Frame: wrong key -> HMAC invalid                     OK\n  Frame: V1 version rejected                           OK\n  CRC-16/CCITT(\"123456789\") = 29b1                     OK\n  VISION: Exp-Golomb round trip                        OK\n  VISION: 7 passes cut into chunks <= 120 B            OK\n  VISION: thumbnail 8x6 in one 29-B chunk              OK\n  VISION: progressive decode, error <= 2 grey levels   OK\n  VISION: chunks in reverse order -> same image        OK\n  VISION: 8x8 change detection (12 of 48 blocks)       OK\n  VISION: intra blocks q0-q3 decode = sender model     OK\n  VISION frame: 17-B overhead, CRC-16 then HMAC valid  OK\n  vision frame reference (key 00..1f, stream 42, seq 7, salt 01020304):\n  a55a214200071d59ba4f38bca0f5ca8f43e03eb81bd5076e748a4c1c3bdbe1a7d03a2255f4c97749c2ae30bbe97f\n  VISION frame: seq replayed 65536 later -> tag invalid OK\n  VISION frame: flipped bit -> CRC-16 invalid          OK\n  VISION frame: tampered + recomputed CRC -> tag invalid OK\n  VISION: seq16 extension across a wrap                OK\n  VISION: PGM/PPM parser (P2, 16-bit P5, P6, truncated, invalid) OK\n  VISION: centre crop 2:1 -> 1:1 and area average      OK\n  vision reference (64x48 test card, 120-B chunks): 29 chunks, 2912 B, sha256\n  0181ae69ea453ae0b0ff5563c2ca89b35c93b43c26d2c822b0366be6288b61f5\nTRANSAT-MORSE\n  MORSE-32: table, durations, byte round trips         OK\n  RS GF(32): g(x) roots a^1..a^6, g = TBJ7Y74          OK\n  RS(31,25) parity of 0..24 = 6MT2AI                   OK\n  RS n=31: 3 error(s) + 0 erasure(s) corrected         OK\n  RS n=31: 0 error(s) + 6 erasure(s) corrected         OK\n  RS n=31: 2 error(s) + 2 erasure(s) corrected         OK\n  RS n=16: 3 error(s) + 0 erasure(s) corrected         OK\n  RS n=16: 0 error(s) + 6 erasure(s) corrected         OK\n  RS n=16: 2 error(s) + 2 erasure(s) corrected         OK\n  RS n=31: 0 error(s) + 7 erasure(s) -> failure        OK\n  RS n=7: 1 error(s) + 4 erasure(s) corrected          OK\n  RS: clean block, 4 errors never give the original    OK\n  M-frame vector (mail 2a, salt 01020304, HELLO)       OK\n  M-frame opened: mail seq 2a HELLO                    OK\n  M-ACK vector (seq 2a), 21 letters                    OK\n  M-ACK opened, 1 wrong letter corrected               OK\n  key check of key 00..1f = MCXYC                      OK\n  21-byte mail: 79 letters                             OK\n  parser: dropped letter -> group of 5 erasures        OK\n  noisy line 0.5%: 195/200 frames decoded, 0 wrong     OK\n  paper key: 73 letters, 2 wrong letters corrected     OK\n  OOK decoder: 20 WPM, +-20% timing jitter             OK\nTRANSAT-NET\n  key eu -> na, TRANSAT-BBS/1.1/chiffrement            OK\n  key eu -> na, TRANSAT-BBS/1.1/authentification       OK\n  key na -> eu, TRANSAT-MORSE/1/encryption             OK\n  key na -> eu, TRANSAT-MORSE/1/authentication         OK\n  sending keys of eu = receiving keys of na; no peer: V1.2 OK\n  key check eu, na = PPX4R at both stations            OK\n  key check na, r1 = OCGQK; names in byte order        OK\n  V1.1 frame eu -> na: verified and opened by na       OK\n  V1.1 frame reflected to eu, or at a V1.2 station: HMAC OK\n  M-frame eu -> na opened by na; reflected to eu: tag  OK\n  ACK and M-ACK eu -> na: accepted by na, not by eu    OK\n  VISION data eu -> na, feedback na -> eu: no reflection OK\n  routing header eu -> na, ttl 7, HELLO (spec bytes)   OK\n  routing header: parse, broadcast, 16-byte names, ttl 0..15 OK\n  routing header: malformed headers rejected           OK\n  routed frame: flag 0x02, M-frame bit R, round trips  OK\n  routed telegram reference (key 00..1f, eu -> na, mail 2a, salt 01020304, ttl 7, @na HELLO):\n  = ANEEE ETHEN TEMTA CJHSN 3ZXD3 N7X4W R2HUQ BAG2E WWMFD YD47W 5JGJP PI +\n  routed telegram vector: opened by na; by eu: tag     OK\n  routed + LZ77: flags 0x03; flag 0x04 and routed ACKs rejected OK\n  forwarding table: listed entries, else defaults; * = all OK\n  hand-off entry vector: TBH1 00 | type | plaintext | CRC-32 OK\n  hand-off entry: round trip                           OK\n  hand-off entry: CRC, truncation, type; sealed form refused OK\n  hand-off entry names: clock-writer-counter.hof       OK\n  replay window: seqs across the 32-bit wrap, duplicates OK\n  replay window: newest - 4095 inside, newest - 4096 a replay OK\n  replay journal: write, reload, compact: same decisions OK\n  replay window: far jump forgets the past; no state: all new OK\n  sender: numbering at most 4000 ahead of the oldest unacked OK\nTRANSAT-VAULT\n  PBKDF2-HMAC-SHA256 RFC 7914: passwd, salt, 1         OK\n  PBKDF2-HMAC-SHA256 RFC 7914: Password, NaCl, 80000   OK\n  PBKDF2: long passphrase, 64-byte salt = plain HMAC chain OK\n  sealed key: master (spec vector)                     OK\n  sealed key: 100 file bytes (spec vector)             OK\n  sealed key: the spec file opens, key 00..1f recovered OK\n  sealed key: wrong passphrase rejected, nothing revealed OK\n  sealed key: damaged salt, nonce, key, tag, count, mark rejected OK\n  vault.id: 56 file bytes (spec vector)                OK\n  vault.id: opens with the passphrase, six distinct sub-keys OK\n  vault.id: wrong passphrase, damage, size, count, mark rejected OK\n  log record: bytes (spec vector, inbox.log)           OK\n  log record: round trip; other log name, other vault: tag OK\n  log record: truncated, damaged, oversized rejected   OK\n  log record: empty line, 8192-byte line; longer refused OK\n  sealed file: reference bytes (nonce 10..1b)          OK\n  sealed file: blocks written at any offset, in any order OK\n  sealed file: tag checked, content recovered; empty file OK\n  sealed file: damage, cut, no tag (.part), other vault rejected OK\n  sealed hand-off: reference bytes (eu to na, HELLO)   OK\n  sealed hand-off: keys of the target vault, round trip OK\n  sealed hand-off: damage, other passphrase, clear entry refused OK\nTRANSAT-WEB\n  page part: index, \"# Hi\", CRC-16 64d0 (spec vector)  OK\n  page part: round trip; status 1 and 2 carry no data  OK\n  page part: each malformed case rejected              OK\n  pages of 1, 512, 513 and 4096 bytes: 1, 1, 2 and 8 parts OK\n  assembler: parts in reverse order, duplicates        OK\n  assembler: another CRC or part count starts the page again OK\n  assembler: a fifth page drops the one fed least recently OK\n  assembler: CRC failure reported; a status part discards the page OK\n  page names [a-z0-9_-]{1,24}; page text: 1 to 4096 bytes of UTF-8 OK\n  markup: the 160-byte example of the spec, line by line OK\n  markup: every kind of line, link targets             OK\n  markup: console rendering of the example, control characters OK\n  HTML escaping: & < > \" ', invalid UTF-8, control characters OK\n  HTTP: GET and POST requests parsed, incomplete ones wait OK\n  HTTP: wrong Host 403, no Host 400, other methods 405, bad lengths OK\n  HTTP: a head of 8192 bytes without its end is refused (431) OK\n  form fields: percent-decoding, bounds, bad escapes, NUL, twice OK\n  gateway: GET / of an empty station, 2349 bytes, headers OK\n  gateway: POST without the token 403, unknown path 404, pieces, 8 KiB OK\n  web-get 10 (p2), web-page 11 (p3): routed M-frames, hand-off entries OK\n  web-get telegram reference (key 00..1f, eu -> na, web-get 2a, salt 01020304, ttl 7, @na index):\n  = XNEEE ETHEN TEMTA CJHSN 3ZXD6 7H6JO MY2XK YHJ6B A4XLE DE7J2 MEMUT RP +\n  web-get telegram vector: opened by na; by eu: tag    OK\n  --tg-encode web-get NAME, web-page NAME TEXT         OK\nTRANSAT-SCRIPT\n  script engine: Lua 5.4.9, script loaded, on_start called OK\n  events: on_message, on_link, on_tick, on_file, on_ack, on_page OK\n  events: on_command; on_page_request text, nil, bad values refused OK\n  bbs.send queues; bbs.status, bbs.page_get; 30 messages per minute OK\n  bbs.write, bbs.read: name rule, 64 KiB; bbs.page_publish OK\n  sandbox: no io, require, package, debug, dofile, loadfile, os.execute OK\n  sandbox: load refuses binary chunks, runs text       OK\n  instruction limit stops while true do end, also under pcall OK\n  memory limit stops a runaway table, the script stays loaded OK\n  an error is reported with its file and line, the station goes on OK\n  script reload: on_stop, a syntax error with its line, a corrected file OK\n  all bundled Lua examples load and run                OK\nSUCCESS: 0 failure(s)";
+const C_SELFTEST = "TransatBBS V1.4 -- self-tests\n  CRC32(\"123456789\") = cbf43926                        OK\n  SHA-256(\"\")                                          OK\n  SHA-256(\"abc\") FIPS 180-4                            OK\n  SHA-256(448 bits) FIPS 180-4                         OK\n  SHA-256(1,000,000 x 'a')                             OK\n  HMAC-SHA256 RFC 4231 case 1                          OK\n  HMAC-SHA256 RFC 4231 case 2                          OK\n  ChaCha20 block RFC 8439 2.3.2                        OK\n  ChaCha20 encryption RFC 8439 2.4.2                   OK\n  LZ77 repetitive text: compressed                     OK\n  LZ77 repetitive text: round trip                     OK\n  LZ77 random data: not compressed                     OK\n  LZ77 random data: round trip                         OK\n  LZ77 lengths 1..300: round trip                      OK\n  LZ77 malformed stream rejected                       OK\n  Frame: plausible header                              OK\n  Frame: CRC then HMAC valid                           OK\n  Frame: decryption + decompression                    OK\n  reference frame (key 00..1f, nonce 00..0b, seq 1):\n  aa55110102010000000165000000000102030405060708090a0b001100197faa6d6bf35f97f38c68e6896d49e417df93fe54bb96a28cd0fd14cc46c006a5f7a3f77ffcf386abf4da528ac09d287f312144c0d0\n  Frame: flipped bit -> CRC invalid                    OK\n  Frame: tampered content + recomputed CRC -> HMAC invalid OK\n  Frame: wrong key -> HMAC invalid                     OK\n  Frame: V1 version rejected                           OK\n  CRC-16/CCITT(\"123456789\") = 29b1                     OK\n  VISION: Exp-Golomb round trip                        OK\n  VISION: 7 passes cut into chunks <= 120 B            OK\n  VISION: thumbnail 8x6 in one 29-B chunk              OK\n  VISION: progressive decode, error <= 2 grey levels   OK\n  VISION: chunks in reverse order -> same image        OK\n  VISION: 8x8 change detection (12 of 48 blocks)       OK\n  VISION: intra blocks q0-q3 decode = sender model     OK\n  VISION frame: 17-B overhead, CRC-16 then HMAC valid  OK\n  vision frame reference (key 00..1f, stream 42, seq 7, salt 01020304):\n  a55a214200071d59ba4f38bca0f5ca8f43e03eb81bd5076e748a4c1c3bdbe1a7d03a2255f4c97749c2ae30bbe97f\n  VISION frame: seq replayed 65536 later -> tag invalid OK\n  VISION frame: flipped bit -> CRC-16 invalid          OK\n  VISION frame: tampered + recomputed CRC -> tag invalid OK\n  VISION: seq16 extension across a wrap                OK\n  VISION: PGM/PPM parser (P2, 16-bit P5, P6, truncated, invalid) OK\n  VISION: centre crop 2:1 -> 1:1 and area average      OK\n  vision reference (64x48 test card, 120-B chunks): 29 chunks, 2912 B, sha256\n  0181ae69ea453ae0b0ff5563c2ca89b35c93b43c26d2c822b0366be6288b61f5\nTRANSAT-MORSE\n  MORSE-32: table, durations, byte round trips         OK\n  RS GF(32): g(x) roots a^1..a^6, g = TBJ7Y74          OK\n  RS(31,25) parity of 0..24 = 6MT2AI                   OK\n  RS n=31: 3 error(s) + 0 erasure(s) corrected         OK\n  RS n=31: 0 error(s) + 6 erasure(s) corrected         OK\n  RS n=31: 2 error(s) + 2 erasure(s) corrected         OK\n  RS n=16: 3 error(s) + 0 erasure(s) corrected         OK\n  RS n=16: 0 error(s) + 6 erasure(s) corrected         OK\n  RS n=16: 2 error(s) + 2 erasure(s) corrected         OK\n  RS n=31: 0 error(s) + 7 erasure(s) -> failure        OK\n  RS n=7: 1 error(s) + 4 erasure(s) corrected          OK\n  RS: clean block, 4 errors never give the original    OK\n  M-frame vector (mail 2a, salt 01020304, HELLO)       OK\n  M-frame opened: mail seq 2a HELLO                    OK\n  M-ACK vector (seq 2a), 21 letters                    OK\n  M-ACK opened, 1 wrong letter corrected               OK\n  key check of key 00..1f = MCXYC                      OK\n  21-byte mail: 79 letters                             OK\n  parser: dropped letter -> group of 5 erasures        OK\n  noisy line 0.5%: 195/200 frames decoded, 0 wrong     OK\n  paper key: 73 letters, 2 wrong letters corrected     OK\n  OOK decoder: 20 WPM, +-20% timing jitter             OK\nTRANSAT-NET\n  key eu -> na, TRANSAT-BBS/1.1/chiffrement            OK\n  key eu -> na, TRANSAT-BBS/1.1/authentification       OK\n  key na -> eu, TRANSAT-MORSE/1/encryption             OK\n  key na -> eu, TRANSAT-MORSE/1/authentication         OK\n  sending keys of eu = receiving keys of na; no peer: V1.2 OK\n  key check eu, na = PPX4R at both stations            OK\n  key check na, r1 = OCGQK; names in byte order        OK\n  V1.1 frame eu -> na: verified and opened by na       OK\n  V1.1 frame reflected to eu, or at a V1.2 station: HMAC OK\n  M-frame eu -> na opened by na; reflected to eu: tag  OK\n  ACK and M-ACK eu -> na: accepted by na, not by eu    OK\n  VISION data eu -> na, feedback na -> eu: no reflection OK\n  routing header eu -> na, ttl 7, HELLO (spec bytes)   OK\n  routing header: parse, broadcast, 16-byte names, ttl 0..15 OK\n  routing header: malformed headers rejected           OK\n  routed frame: flag 0x02, M-frame bit R, round trips  OK\n  routed telegram reference (key 00..1f, eu -> na, mail 2a, salt 01020304, ttl 7, @na HELLO):\n  = ANEEE ETHEN TEMTA CJHSN 3ZXD3 N7X4W R2HUQ BAG2E WWMFD YD47W 5JGJP PI +\n  routed telegram vector: opened by na; by eu: tag     OK\n  routed + LZ77: flags 0x03; flag 0x04 and routed ACKs rejected OK\n  forwarding table: listed entries, else defaults; * = all OK\n  hub: a message that starts here leaves on the line that leads to dest; * on every line OK\n  G7 clock: daylight saving of the United States and Canada, the EU and the UK OK\n  hand-off entry vector: TBH1 00 | type | plaintext | CRC-32 OK\n  hand-off entry: round trip                           OK\n  hand-off entry: CRC, truncation, type; sealed form refused OK\n  hand-off entry names: clock-writer-counter.hof       OK\n  replay window: seqs across the 32-bit wrap, duplicates OK\n  replay window: newest - 4095 inside, newest - 4096 a replay OK\n  replay journal: write, reload, compact: same decisions OK\n  replay window: far jump forgets the past; no state: all new OK\n  sender: numbering at most 4000 ahead of the oldest unacked OK\nTRANSAT-VAULT\n  PBKDF2-HMAC-SHA256 RFC 7914: passwd, salt, 1         OK\n  PBKDF2-HMAC-SHA256 RFC 7914: Password, NaCl, 80000   OK\n  PBKDF2: long passphrase, 64-byte salt = plain HMAC chain OK\n  sealed key: master (spec vector)                     OK\n  sealed key: 100 file bytes (spec vector)             OK\n  sealed key: the spec file opens, key 00..1f recovered OK\n  sealed key: wrong passphrase rejected, nothing revealed OK\n  sealed key: damaged salt, nonce, key, tag, count, mark rejected OK\n  vault.id: 56 file bytes (spec vector)                OK\n  vault.id: opens with the passphrase, six distinct sub-keys OK\n  vault.id: wrong passphrase, damage, size, count, mark rejected OK\n  log record: bytes (spec vector, inbox.log)           OK\n  log record: round trip; other log name, other vault: tag OK\n  log record: truncated, damaged, oversized rejected   OK\n  log record: empty line, 8192-byte line; longer refused OK\n  sealed file: reference bytes (nonce 10..1b)          OK\n  sealed file: blocks written at any offset, in any order OK\n  sealed file: tag checked, content recovered; empty file OK\n  sealed file: damage, cut, no tag (.part), other vault rejected OK\n  sealed hand-off: reference bytes (eu to na, HELLO)   OK\n  sealed hand-off: keys of the target vault, round trip OK\n  sealed hand-off: damage, other passphrase, clear entry refused OK\nTRANSAT-WEB\n  page part: index, \"# Hi\", CRC-16 64d0 (spec vector)  OK\n  page part: round trip; status 1 and 2 carry no data  OK\n  page part: each malformed case rejected              OK\n  pages of 1, 512, 513 and 4096 bytes: 1, 1, 2 and 8 parts OK\n  assembler: parts in reverse order, duplicates        OK\n  assembler: another CRC or part count starts the page again OK\n  assembler: a fifth page drops the one fed least recently OK\n  assembler: CRC failure reported; a status part discards the page OK\n  page names [a-z0-9_-]{1,24}; page text: 1 to 4096 bytes of UTF-8 OK\n  markup: the 160-byte example of the spec, line by line OK\n  markup: every kind of line, link targets             OK\n  markup: console rendering of the example, control characters OK\n  HTML escaping: & < > \" ', invalid UTF-8, control characters OK\n  HTTP: GET and POST requests parsed, incomplete ones wait OK\n  HTTP: wrong Host 403, no Host 400, other methods 405, bad lengths OK\n  HTTP: a head of 8192 bytes without its end is refused (431) OK\n  form fields: percent-decoding, bounds, bad escapes, NUL, twice OK\n  gateway: GET / of an empty station, 2349 bytes, headers OK\n  gateway: POST without the token 403, unknown path 404, pieces, 8 KiB OK\n  web-get 10 (p2), web-page 11 (p3): routed M-frames, hand-off entries OK\n  web-get telegram reference (key 00..1f, eu -> na, web-get 2a, salt 01020304, ttl 7, @na index):\n  = XNEEE ETHEN TEMTA CJHSN 3ZXD6 7H6JO MY2XK YHJ6B A4XLE DE7J2 MEMUT RP +\n  web-get telegram vector: opened by na; by eu: tag    OK\n  --tg-encode web-get NAME, web-page NAME TEXT         OK\nTRANSAT-SCRIPT\n  script engine: Lua 5.4.9, script loaded, on_start called OK\n  events: on_message, on_link, on_tick, on_file, on_ack, on_page OK\n  events: on_command; on_page_request text, nil, bad values refused OK\n  bbs.send queues; bbs.status, bbs.page_get; 30 messages per minute OK\n  bbs.write, bbs.read: name rule, 64 KiB; bbs.page_publish OK\n  sandbox: no io, require, package, debug, dofile, loadfile, os.execute OK\n  sandbox: load refuses binary chunks, runs text       OK\n  instruction limit stops while true do end, also under pcall OK\n  memory limit stops a runaway table, the script stays loaded OK\n  an error is reported with its file and line, the station goes on OK\n  script reload: on_stop, a syntax error with its line, a corrected file OK\n  all bundled Lua examples load and run                OK\nSUCCESS: 0 failure(s)";
 const C_REF = (C_SELFTEST.match(/\n {2}([0-9a-f]{100,})\n/) || [])[1] || '';
 const C_VREF = (C_SELFTEST.match(/vision frame reference[^\n]*:\n {2}([0-9a-f]+)\n/) || [])[1] || '';
 const C_VDIGEST = (m => m && { n: +m[1], bytes: +m[2], sha: m[3] })(C_SELFTEST.match(/vision reference \(64x48 test card, 120-B chunks\): (\d+) chunks, (\d+) B, sha256\n {2}([0-9a-f]{64})/));
@@ -20123,9 +20745,9 @@ function runTests() {
   const res = [], ok = (name, c) => res.push([name, !!c]), H = TC.toHex, E = s => TC.utf8.encode(s);
   const t0 = performance.now();
   {
-    const output = [], station = new Node({ wall: () => 1700000000000, dirty() {}, clock: () => '',
+    const output = [], hof = new Map(), station = new Node({ wall: () => 1700000000000, dirty() {}, clock: () => '', outboxOf: () => hof,
       ui: { printSegs(n, segs) { output.push(segs.map(s => s[0]).join('').replace(/^\[\] /, '')); }, print(n, t) { output.push(t); }, setPrompt() {} } }, 'eu', new Disk());
-    station.heard = new Map(); station.ignored = new Map(); station.ln = { mode: 'binary' }; station.keys = TC.deriveKeys(new Uint8Array(32)); station.seqLoad();
+    station.heard = new Map(); station.ignored = new Map(); station.hofCount = 0; station.ln = { mode: 'binary' }; station.keys = TC.deriveKeys(new Uint8Array(32)); station.seqLoad();
     station.handleCommand('.away @na On watch'); station.handleCommand('.me checks in'); station.handleCommand('.back');
     const sent = station.disk.logs.get('sent.log') || [];
     ok('Party line: routed presence and chat actions use ordinary frames', station.spool.length === 3 &&
@@ -20156,6 +20778,8 @@ function runTests() {
     ok('Network: note overrides a broadcast default, banner uses a bulletin',
       station.spool[3]?.type === T.MAIL && sent[3].endsWith(' to=na Hello') &&
       station.spool[4]?.type === T.BULLETIN && sent[4].endsWith(' to=* All hands'));
+    ok('Hub: a broadcast that starts here also goes to every forwarding entry', hof.size === 1 &&
+      output.includes('[relay] bulletin for * handed to data_r2/outbox (the other lines of this station), ttl 7'));
     station.webAsm = new TC.WebAssembler();
     for (const cmd of ['.msg', '.msg hello', '.msg @* all', '.msg @- direct', '.msg @na']) station.handleCommand(cmd);
     station.handleCommand('.msg @na Private word');
@@ -20200,6 +20824,47 @@ function runTests() {
       tail[7] === `[time] ${fmtTime(1700000000)} local | 2023-11-14 22:13:20 UTC` &&
       tail.slice(8).join('\n') === DOT_HELP.map(l => '[help] ' + l).join('\n') && station.spool.length === 8);
   }
+  /* TRANSAT-NET 4.5: hubs, G7 clocks, and the G7 network of the "G7 hubs" tab run headless */
+  { const tab = [{ ids: 'it', dir: 'data_fr-it' }, { ids: null, dir: 'data_fr-uk' }], P = d => { const p = TC.routePlan(tab, 'de', d); return `${p.sel.join(',')}|${p.line}`; };
+    ok('Hub: a message that starts here takes the line that leads there; the peer and * use the own line',
+      P('it') === '0|false' && P('jp') === '1|false' && P('de') === '|true' && P('*') === '0,1|true' && P(null) === '|true' && TC.routePlan([], 'x', 'jp').line);
+    const CLOCK = [[1, 1772953199, 'Sun 2026-03-08 01:59 EST'], [1, 1772953200, 'Sun 2026-03-08 03:00 EDT'], [0, 1793512799, 'Sun 2026-11-01 01:59 EDT'],
+      [0, 1793512800, 'Sun 2026-11-01 01:00 EST'], [3, 1774745999, 'Sun 2026-03-29 01:59 CET'], [3, 1774746000, 'Sun 2026-03-29 03:00 CEST'],
+      [2, 1792889999, 'Sun 2026-10-25 01:59 BST'], [2, 1792890000, 'Sun 2026-10-25 01:00 GMT'], [6, 1792890000, 'Sun 2026-10-25 10:00 JST']];
+    ok('G7 clock: daylight saving changes, same vectors as the C self-test', CLOCK.every(([i, t, w]) => TC.g7Clock(i, t) === w));
+    let intl = true, zoned = false;
+    try {
+      const fmts = ['America/Toronto', 'America/New_York', 'Europe/London', 'Europe/Paris', 'Europe/Berlin', 'Europe/Rome', 'Asia/Tokyo'].map(z =>
+        new Intl.DateTimeFormat('en-GB', { timeZone: z, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }));
+      zoned = true;
+      for (let t = 1704067200; t < 1924992000 && intl; t += 5 * 86400 + 3637)
+        for (let i = 0; i < 7 && intl; i++) {
+          const p = Object.fromEntries(fmts[i].formatToParts(new Date(t * 1000)).map(x => [x.type, x.value]));
+          intl = TC.g7Clock(i, t).slice(4, 20) === `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`;
+        }
+    } catch (e) { intl = !zoned; }
+    ok('G7 clock: agrees with the time zones of this browser from 2024 to 2030', intl);
+    const out = {}, net = new G7Sim({ printSegs(n, segs) { (out[n.id] ||= []).push(segs.map(s => s[0]).join('')); }, print(n, t) { (out[n.id] ||= []).push(t); }, setPrompt() {} });
+    const said = (id, re) => (out[id] || []).filter(s => re.test(s)).length, others = ['us', 'uk', 'fr', 'de', 'it', 'jp'];
+    const run = (secs, done) => { for (let t = 0; t < secs && !done(); t += 0.05) net.step(0.05); return done(); };
+    net.setLines({ noise: 0, baud: 9600 }); net.startAll();
+    const linesUp = run(30, () => net.lines.every(ln => ln.up));
+    net.hubs.jp.procs[0].handleCommand('mail @it Ciao Roma, こんにちは');
+    const mailOk = run(120, () => said('it', /\[MAIL\].*from jp .*Ciao Roma, こんにちは/) > 0);
+    net.hubs.fr.procs[1].handleCommand('mail @jp From the Berlin line');
+    const handed = said('fr', /mail for jp handed to data_fr-uk\/outbox \(the line that leads there\), ttl 7/) === 1;
+    const backOk = run(120, () => said('jp', /from fr .*From the Berlin line/) > 0);
+    ok('G7 hubs: mail crosses four lines; a hub hands what it starts to the line that leads there', linesUp && mailOk && handed && backOk);
+    net.hubs.ca.procs[0].handleCommand('alert @* All hubs');
+    run(150, () => others.every(id => said(id, /ALERT.*from ca to all.*All hubs/) > 0));
+    ok('G7 hubs: a broadcast is shown once at every other hub and never comes back',
+      others.every(id => said(id, /ALERT.*from ca to all.*All hubs/) === 1) && !said('ca', /ALERT.*from ca/));
+    net.hubs.fr.procs[1].handleCommand('.trace @jp'); net.hubs.fr.procs[0].handleCommand('.time g7');
+    const clocks = (out.fr || []).filter(s => /\[time\] (ca Ottawa|jp Tokyo) /.test(s));
+    ok('G7 hubs: .trace names the process whose line leads there; .time g7 lists the hubs',
+      said('fr', /\[trace\] jp is reached through data_fr-uk: type \.trace @jp in the console of that process/) === 1 &&
+      clocks.length === 2 && clocks[0].includes('[time] ca Ottawa     ') && clocks[1].includes('[time] jp Tokyo      '));
+    net.stopAll(); }
   ok('CRC32("123456789") = cbf43926', TC.crc32(E('123456789')) === 0xCBF43926);
   ok('SHA-256("")', H(TC.sha256(new Uint8Array(0))) === 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
   ok('SHA-256("abc") FIPS 180-4', H(TC.sha256(E('abc'))) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
@@ -20611,7 +21276,7 @@ function runTests() {
 class GuideStop extends Error {}
 const reducedMotion = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const guide = { run: null, tour: false, log: [], hideTimer: 0 };
-const GUIDE_BTN = { sim: '#btnDemo', vision: '#vGuide', morse: '#mGuide', frames: '#fGuide' };
+const GUIDE_BTN = { sim: '#btnDemo', g7: '#g7Guide', vision: '#vGuide', morse: '#mGuide', frames: '#fGuide' };
 const GUIDE_LABEL = '▶ Guided demo';
 /* What a step can do; every wait ends at once with GuideStop when the guide is stopped */
 const G = {
@@ -20646,6 +21311,16 @@ const G = {
     await this.type(el.input, text, '');
     el.input.value = '';
     el.run(text);
+  },
+  /* types a command at a G7 hub (its first line process) and runs it */
+  async g7cmd(id, text) {
+    if (g7ui.sel !== id) g7ui.select(id);
+    $('#g7Proc').value = g7.hubs[id].procs[0].dir; g7ui.setPrompt(g7ui.proc());
+    const el = $('#g7Input');
+    this.look(g7ui.terms[id]);
+    await this.type(el, text, '');
+    el.value = '';
+    g7ui.run(text);
   }
 };
 function guideUi() {
@@ -20715,7 +21390,7 @@ async function runTour() {
   guide.tour = true;
   guideUi();
   let done = true;
-  for (const key of ['sim', 'vision', 'morse', 'frames']) {
+  for (const key of ['sim', 'g7', 'vision', 'morse', 'frames']) {
     if (!guide.tour || !(await runGuide(key))) { done = false; break; }
   }
   if (done && guide.tour) {
@@ -20778,6 +21453,33 @@ const GUIDES = {
         async g => { await g.cmd(eu, 'file @na guide.txt'); await g.wait(1500); g.look(ui.els.r1.term); await g.cmd(r1, '1'); }]
     ];
     return { tab: 'sim', title: sim.relay ? 'Simulator guide: relay office' : 'Simulator guide', dwell: 2800, steps: sim.relay ? relay : pair };
+  },
+  /* G7 hubs: seven countries, six lines, twelve processes; messages in several languages */
+  g7() {
+    const T7 = (id, re) => () => re.test(g7ui.terms[id].textContent), up = () => g7.lines.every(ln => ln.up);
+    const others = ['us', 'uk', 'fr', 'de', 'it', 'jp'];
+    return { tab: 'g7', title: 'G7 hub network guide', dwell: 2800, steps: [
+      ['Seven hubs, one per G7 country, joined by six international lines in a tree: Ottawa and Tokyo hang on Washington, Washington crosses the Atlantic to London, London joins Paris, Paris joins Berlin and Rome. Each line has its own key.',
+        async g => { g.set('#g7Speed', '20'); if (!g7.running) g7.startAll(); g.look('#g7Map'); await g.until(up, 20000); }],
+      ['A hub runs one process per line, all with the name of the country and each with its own data directory: Paris has three, data_fr-uk, data_fr-de and data_fr-it. Their --forward tables say which line leads to which country.',
+        async g => { g7ui.select('fr'); g.look('#g7Cmd'); }],
+      ['.time g7 prints the local time of every hub with its daylight saving rule: the United States and Canada, the European Union and the United Kingdom, and Japan, which has none.',
+        async g => { g.look('#g7Clocks'); await g.g7cmd('fr', '.time g7'); }],
+      ['Tokyo mails Rome in Japanese. Tokyo has one line, to Washington; Washington hands the mail to its London line, London to Paris, Paris to its Rome line: four lines, three hubs, each line acknowledging its part.',
+        async g => { await g.g7cmd('jp', 'mail @it こんにちは、東京から。Greetings from Tokyo.'); await g.wait(1200); g7ui.select('it'); await g.until(T7('it', /from jp .*Greetings from Tokyo/), 40000); }],
+      ['Rome answers in Italian. The reply takes the same lines back: in a tree there is exactly one way between two hubs.',
+        async g => { await g.g7cmd('it', 'mail @jp Buongiorno da Roma, grazie!'); await g.wait(1200); g7ui.select('jp'); await g.until(T7('jp', /from it .*Buongiorno da Roma/), 40000); }],
+      ['Ottawa broadcasts an alert to every hub (@*). Each hub shows it once and passes it to its other lines; it never comes back to Ottawa.',
+        async g => { await g.g7cmd('ca', 'alert @* Ice storm over Ottawa, lines may fail'); await g.wait(1200); g7ui.select('de');
+          await g.until(() => others.every(id => T7(id, /ALERT !!!.*from ca to all.*Ice storm/)()), 50000); }],
+      ['Berlin greets every station in German, Paris in French: the party line spans seven countries, and any language travels as UTF-8.',
+        async g => { await g.g7cmd('de', 'chat @* Guten Tag aus Berlin!'); await g.g7cmd('fr', 'chat @* Bonjour de Paris !'); g7ui.select('us');
+          await g.until(() => T7('us', /\[CHAT\].*from de .*Guten Tag aus Berlin/)() && T7('us', /\[CHAT\].*from fr .*Bonjour de Paris/)(), 40000); }],
+      ['.trace @jp at Paris: a page request crosses three lines to Tokyo and the answer comes back on the same line. The round trip and the hops left are printed.',
+        async g => { await g.g7cmd('fr', '.trace @jp'); await g.until(T7('fr', /\[trace\] jp answered/), 50000); }],
+      ['A light page from across the world: Rome asks Ottawa for its index page. Then .bottree at Washington shows its line and the hand-offs to its two other lines.',
+        async g => { await g.g7cmd('it', 'page get @ca index'); await g.until(T7('it', /index from ca received/), 50000); await g.g7cmd('us', '.bottree'); }]
+    ] };
   },
   /* Vision: the built-in test card only, so no camera and no permission prompt */
   vision() {
@@ -20879,6 +21581,7 @@ function showTab(name) {
   if (name === 'code') initCode();
   if (name === 'frames') renderFrameTable();
   if (name === 'tests' && !testsRun) runTests();
+  if (name === 'g7') g7ui.enter();
   if (name === 'vision') { if (!vlab.active) vlab.enter(); }
   else if (vlab.active) vlab.leave();
   if (name !== 'morse') mlab.stop();
@@ -20894,7 +21597,7 @@ buildLine(sim.east); buildLine(sim.west);
 initControls(); applyTopology(sim.relay, false); initBuilder(); initCodeUi(); vlab.init(); mlab.init(); initGuides();
 if (sim.restored) ui.toast('Previous session restored (localStorage): keys, seq, spool, logs and files.');
 for (const n of sim.nodes) startNode(n);
-window.TRANSAT = { sim, TC, runTests, showTab, vlab, mlab, applyTopology, guide, runGuide, runTour, stopGuides };
+window.TRANSAT = { sim, g7, g7ui, TC, runTests, showTab, vlab, mlab, applyTopology, guide, runGuide, runTour, stopGuides };
 requestAnimationFrame(loop);
 })();
 </script>

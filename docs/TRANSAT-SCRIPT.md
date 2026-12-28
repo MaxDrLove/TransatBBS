@@ -62,8 +62,8 @@ Everything lives in the global table `bbs`.
 
 | Function | Effect |
 | --- | --- |
-| `bbs.send(type, text [, dest])` | queues a message; `dest` is a station name or `"*"`. Returns the sequence number, or `nil` and a reason |
-| `bbs.page_get([station,] name)` | asks for a page |
+| `bbs.send(type, text [, dest])` | queues a message; `dest` is a station name or `"*"`. Returns the sequence number, or `nil` and a reason. On a hub (TRANSAT-NET 4.5) a message for a station behind another line is handed to that line's process: it returns 0, and `on_ack` follows in that process |
+| `bbs.page_get([station,] name)` | asks for a page. Returns the sequence number (0 when handed to another line of a hub, whose process then receives the answer), or `nil` and a reason |
 | `bbs.page_publish(name, text)` | publishes or replaces a page of this station. Returns `true`, or `nil` and a reason |
 | `bbs.print(text)` | writes a console line, prefixed `[script]` |
 | `bbs.status()` | a table: `node`, `peer`, `link` (boolean), `spool` (frames waiting), `line` (`"binary"`, `"morse"` or `"paper"`), `baud`, `wpm`, `vault` (boolean), `version` |

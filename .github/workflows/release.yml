@@ -44,7 +44,7 @@ jobs:
             d="transat_bbs-$TAG-linux-$arch"
             mkdir -p "$d"
             cp transat_bbs transat_bbs.c index.html README.md LICENSE "$d/"
-            mkdir -p "$d/docs" "$d/scripts" "$d/third_party" && cp docs/*.md "$d/docs/" && cp scripts/* "$d/scripts/" && cp -r third_party/lua "$d/third_party/" && cp Makefile "$d/"
+            mkdir -p "$d/docs" "$d/scripts" "$d/third_party" && cp docs/*.md "$d/docs/" && cp scripts/* "$d/scripts/" && cp -r third_party/lua "$d/third_party/" && cp Makefile "$d/" && mkdir -p "$d/tools" && cp tools/g7.sh "$d/tools/" && chmod +x "$d/tools/g7.sh"
             tar -czf "dist/$d.tar.gz" "$d"
             rm -rf "$d" transat_bbs lua_one.o
           done
@@ -74,7 +74,7 @@ jobs:
           d="transat_bbs-$TAG-macos-universal"
           mkdir -p "$d" dist
           cp transat_bbs transat_bbs.c index.html README.md LICENSE "$d/"
-          mkdir -p "$d/docs" "$d/scripts" "$d/third_party" && cp docs/*.md "$d/docs/" && cp scripts/* "$d/scripts/" && cp -r third_party/lua "$d/third_party/" && cp Makefile "$d/"
+          mkdir -p "$d/docs" "$d/scripts" "$d/third_party" && cp docs/*.md "$d/docs/" && cp scripts/* "$d/scripts/" && cp -r third_party/lua "$d/third_party/" && cp Makefile "$d/" && mkdir -p "$d/tools" && cp tools/g7.sh "$d/tools/" && chmod +x "$d/tools/g7.sh"
           tar -czf "dist/$d.tar.gz" "$d"
       - uses: actions/upload-artifact@v7
         with:
@@ -108,7 +108,7 @@ jobs:
           mkdir -p "$d" dist
           cp transat_bbs.exe /usr/bin/cygwin1.dll LICENSE transat_bbs.c index.html README.md "$d/"
           mkdir -p "$d/docs" "$d/scripts" "$d/third_party" && cp docs/*.md "$d/docs/" && cp scripts/* "$d/scripts/" && cp -r third_party/lua "$d/third_party/" && cp Makefile "$d/"
-          cp packaging/windows/demo.cmd packaging/windows/demo-morse.cmd packaging/windows/demo-relay.cmd packaging/windows/README.txt "$d/"
+          cp packaging/windows/demo.cmd packaging/windows/demo-morse.cmd packaging/windows/demo-relay.cmd packaging/windows/demo-g7.cmd packaging/windows/README.txt "$d/"
           cyg=$(uname -r | sed 's/(.*//')
           printf '%s\r\n' \
             "cygwin1.dll is part of Cygwin $cyg (https://cygwin.com)." \
@@ -175,7 +175,7 @@ jobs:
             echo
             echo "| File | Platform |"
             echo "|---|---|"
-            echo "| \`transat_bbs-$TAG-windows-x86_64.zip\` | Windows 10/11 x64: unzip, double-click \`demo.cmd\`, \`demo-morse.cmd\` or \`demo-relay.cmd\` |"
+            echo "| \`transat_bbs-$TAG-windows-x86_64.zip\` | Windows 10/11 x64: unzip, double-click \`demo.cmd\`, \`demo-morse.cmd\`, \`demo-relay.cmd\` or \`demo-g7.cmd\` |"
             echo "| \`transat_bbs-$TAG-linux-x86_64.tar.gz\` | Linux x86-64, static (any distribution, WSL) |"
             echo "| \`transat_bbs-$TAG-linux-aarch64.tar.gz\` | Linux ARM64: Raspberry Pi 3/4/5 with a 64-bit OS |"
             echo "| \`transat_bbs-$TAG-linux-armv7.tar.gz\` | Linux ARMv7: Raspberry Pi 2/3/4 with a 32-bit OS |"

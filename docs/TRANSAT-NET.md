@@ -9,7 +9,8 @@ TRANSAT-NET adds three things to TransatBBS V1.3:
    a hop limit (TTL).
 3. **Relay offices.** A station with several lines forwards routed messages
    from one line to another, store-and-forward, with custody transfer at
-   each hop.
+   each hop. A **hub** is an office whose processes share one station name
+   (section 4.5), for example one hub per country of the G7.
 
 Everything below is normative unless marked *informative*. The C program
 (`transat_bbs.c`) is the reference implementation. The JavaScript core in
@@ -137,8 +138,9 @@ never forwarded.
 
 ## 4. Relay office
 
-A relay office runs **one process per line**, each with its own `--node`
-identifier, key and data directory. The processes of an office hand
+A relay office runs **one process per line**, each with its own key and
+data directory, and its own `--node` identifier, or the same one for all of
+them in a hub (section 4.5). The processes of an office hand
 messages to each other through directories.
 
 ### 4.1 Forwarding table
@@ -210,6 +212,82 @@ Test vector, clear form: mail, origin `eu`, dest `na`, ttl 6, body `HELLO`:
   damage of a misconfigured ring.
 - **Files.** A station accepts one incoming file transfer at a time,
   whatever its origin.
+
+### 4.5 Hubs
+
+A **hub** is a relay office whose processes all carry the **same**
+`--node` identifier: one station name, several lines. It lets a country,
+a city or a ship be one address on the network, whatever line a message
+arrives on.
+
+- Each process of a hub names its own data directory with `--dir DIR`
+  (1 to 21 characters of `[A-Za-z0-9_-]`; default `data_ID`). The
+  convention is `data_HUB-PEER`, for example `data_fr-uk`.
+- The siblings are joined by `--forward`, exactly as in sections 4.1 to
+  4.3. Hand-off entry names carry the writer's identifier and a nanosecond
+  clock, so siblings with the same identifier never collide.
+- Messages that arrive from a line follow section 3.4 unchanged. A routed
+  message for the hub is delivered by the process that received it; a
+  broadcast is shown once, by that process, and only queued by the
+  siblings (section 4.3).
+
+**Origination.** A routed message typed at a process that has a forwarding
+table (console, web gateway, script) leaves as follows:
+
+1. not routed, `dest` equal to the `--peer` of the process, or no entry
+   selected for `dest` (section 4.1): on the own line, as before;
+2. `dest` is `*`: on the own line **and** in a hand-off entry for every
+   entry, with the full `ttl`;
+3. otherwise: only in a hand-off entry for each selected entry, with the
+   full `ttl`. The sibling takes it from its outbox and queues it on its
+   line (section 4.3).
+
+Nothing is ever handed back: section 4.3 never forwards, so hand-offs
+cannot loop between siblings. The same rule applies to a light page pushed
+with `page send`, and to the answer of a web-get that a sibling handed over
+(`via` set): it returns through the office when the table has an entry for
+its destination.
+
+*Informative.* The answer to a request goes back to the asking hub on the
+line the request left on, so it arrives at the process of that line:
+`page get @de` typed at `data_fr-uk` is answered in `data_fr-de/web/`.
+`.trace @ID` refuses to start when the request would be handed over, and
+names the process to use instead.
+
+**The G7 network** (*informative*). Seven hubs, one per G7 country, joined
+by six lines in a tree: no loop, exactly one way between two hubs, and a
+broadcast reaches every hub once.
+
+```text
+   ca Ottawa ─┐                 ┌─ de Berlin
+              us Washington ─── uk London ─── fr Paris
+   jp Tokyo ──┘                 └─ it Rome
+```
+
+| Line  | Process      | `--dir`      | `--forward`                                   |
+|-------|--------------|--------------|-----------------------------------------------|
+| us–uk | us, peer uk  | `data_us-uk` | `ca=data_us-ca` `jp=data_us-jp`               |
+| us–ca | us, peer ca  | `data_us-ca` | `jp=data_us-jp` `data_us-uk`                  |
+| us–jp | us, peer jp  | `data_us-jp` | `ca=data_us-ca` `data_us-uk`                  |
+| us–uk | uk, peer us  | `data_uk-us` | `fr,de,it=data_uk-fr`                         |
+| uk–fr | uk, peer fr  | `data_uk-fr` | `data_uk-us`                                  |
+| uk–fr | fr, peer uk  | `data_fr-uk` | `de=data_fr-de` `it=data_fr-it`               |
+| fr–de | fr, peer de  | `data_fr-de` | `it=data_fr-it` `data_fr-uk`                  |
+| fr–it | fr, peer it  | `data_fr-it` | `de=data_fr-de` `data_fr-uk`                  |
+| each  | ca, jp, de, it | `data_ca-us`, … | none (one line)                          |
+
+The default routes point toward the transatlantic line us–uk. A
+destination nobody knows travels toward it and is dropped, as "no route",
+at the first process without a default route. With the default `--ttl 7`
+the longest path, four lines, keeps three hops in reserve. Each line has
+its own key. `tests/loopback.sh` (section 16) runs this network with twelve
+processes; the **G7 hubs** tab of the web demonstrator simulates it.
+
+`.time g7` (console, *informative*) prints the local time of the seven
+hubs: standard offset and daylight saving rule of the United States and
+Canada (second Sunday of March to first Sunday of November, 02:00 local),
+of the European Union and the United Kingdom (last Sunday of March to last
+Sunday of October, 01:00 UTC), none for Japan.
 
 ## 5. Replay protection
 

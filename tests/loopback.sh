@@ -27,6 +27,10 @@
 # TRANSAT-SCRIPT, when the binary has the script engine: all bundled example
 # scripts, a syntax error, an endless loop, an
 # error, script reload, on_command; else the refusal of --script.
+# The G7 hub network (TRANSAT-NET 4.5): seven hubs and six lines, twelve
+# processes with --dir and --forward, mail across four lines, messages typed
+# at a hub handed to the line that leads there, broadcasts shown once per
+# hub, UTF-8 text, routed pages, .trace and .time g7.
 # The two helpers are built here with ${CC:-cc}, from the directory of this script.
 # Usage: tests/loopback.sh [path/to/transat_bbs]      (bash 3.2 compatible)
 set -u
@@ -42,10 +46,10 @@ EU=; NA=; PP=
 
 pass() { echo "  PASS  $*"; }
 fail() { echo "  FAIL  $*"; FAIL=$((FAIL + 1)); }
-PID_eu=; PID_na=; PID_r1=; PID_r2=
+PID_eu=; PID_na=; PID_r1=; PID_r2=; G7PIDS=
 cleanup() {
     local p
-    for p in $EU $NA $PID_eu $PID_na $PID_r1 $PID_r2 $PP; do kill "$p" 2>/dev/null; done
+    for p in $EU $NA $PID_eu $PID_na $PID_r1 $PID_r2 $PP $G7PIDS; do kill "$p" 2>/dev/null; done
     return 0
 }
 trap cleanup EXIT
@@ -1255,6 +1259,95 @@ else
     refusal "--script without the engine: refused with an explanation" "built without the script engine" ns.log \
         --node eu --server "$PORT" --key-file secret.key --script x.lua
 fi
+
+echo "== 16. G7 hub network (TRANSAT-NET 4.5): 7 hubs, 6 lines, 12 processes with --dir, hand-offs, broadcasts, UTF-8, .time g7"
+# The tree us-uk, us-ca, us-jp, uk-fr, fr-de, fr-it: one process per line end, named after its hub (--node),
+# data directory data_HUB-PEER (--dir), the siblings of a hub joined by --forward
+start_proc() {   # FD PROC HUB OPTIONS...: console FIFO PROC.in kept open on fd FD, log PROC.log
+    local fd=$1 proc=$2 hub=$3
+    shift 3
+    rm -f "$proc.in"; mkfifo "$proc.in"
+    "$BIN" --node "$hub" "$@" < "$proc.in" >> "$proc.log" 2>&1 &
+    G7PIDS="$G7PIDS $!"
+    eval "exec $fd> $proc.in"
+}
+for l in us-uk us-ca us-jp uk-fr fr-de fr-it; do "$BIN" --gen-key "$l.key" > /dev/null; done
+G=$((PORT + 10)); B="--baud 115200"
+start_proc 10 us_uk us --peer uk --dir data_us-uk --server "$G" $B --key-file us-uk.key --forward ca=data_us-ca --forward jp=data_us-jp
+start_proc 11 us_ca us --peer ca --dir data_us-ca --server $((G + 1)) $B --key-file us-ca.key --forward jp=data_us-jp --forward data_us-uk
+start_proc 12 us_jp us --peer jp --dir data_us-jp --server $((G + 2)) $B --key-file us-jp.key --forward ca=data_us-ca --forward data_us-uk
+start_proc 14 uk_fr uk --peer fr --dir data_uk-fr --server $((G + 3)) $B --key-file uk-fr.key --forward data_uk-us
+start_proc 16 fr_de fr --peer de --dir data_fr-de --server $((G + 4)) $B --key-file fr-de.key --forward it=data_fr-it --forward data_fr-uk
+start_proc 17 fr_it fr --peer it --dir data_fr-it --server $((G + 5)) $B --key-file fr-it.key --forward de=data_fr-de --forward data_fr-uk
+sleep 0.5
+start_proc 13 uk_us uk --peer us --dir data_uk-us --client "127.0.0.1:$G" $B --key-file us-uk.key --forward fr,de,it=data_uk-fr
+start_proc 15 fr_uk fr --peer uk --dir data_fr-uk --client "127.0.0.1:$((G + 3))" $B --key-file uk-fr.key --forward de=data_fr-de --forward it=data_fr-it
+start_proc 18 ca ca --peer us --dir data_ca-us --client "127.0.0.1:$((G + 1))" $B --key-file us-ca.key
+start_proc 19 jp jp --peer us --dir data_jp-us --client "127.0.0.1:$((G + 2))" $B --key-file us-jp.key
+start_proc 20 de de --peer fr --dir data_de-fr --client "127.0.0.1:$((G + 4))" $B --key-file fr-de.key
+start_proc 21 it it --peer fr --dir data_it-fr --client "127.0.0.1:$((G + 5))" $B --key-file fr-it.key
+for p in uk_us fr_uk ca jp de it; do check $p.log "connected to" 20; done
+check fr_de.log "\[relay\] forward it -> data_fr-it/outbox" 5
+check fr_de.log "\[relay\] forward \(default route\) -> data_fr-uk/outbox" 5
+[ -d data_fr-uk/spool ] && [ -d data_fr-de/spool ] && [ ! -e data_fr ] && pass "--dir: one data directory per line process" \
+    || fail "--dir: $(ls -d data_* | tr '\n' ' ')"
+# Tokyo -> Rome: four lines, hand-offs at us, uk and fr
+say 19 "mail @it こんにちは、東京から Greetings from Tokyo"
+check us_jp.log "\[relay\] seq=[0-9a-f]{8} mail from jp to it: handed to data_us-uk/outbox, ttl 6" 20
+check uk_us.log "\[relay\] seq=[0-9a-f]{8} mail from jp to it: handed to data_uk-fr/outbox, ttl 5" 20
+check fr_uk.log "\[relay\] seq=[0-9a-f]{8} mail from jp to it: handed to data_fr-it/outbox, ttl 4" 20
+check it.log "\[MAIL\] seq=[0-9a-f]{8} from jp sent .*: こんにちは、東京から Greetings from Tokyo" 20
+grep -q "from=jp to=it .*こんにちは" data_it-fr/inbox.log && pass "data_it-fr/inbox.log: from=jp to=it, UTF-8 kept" || fail "inbox.log of it"
+# a message typed at a hub leaves through the line that leads there (route_plan)
+say 16 "mail @jp Sent from the Berlin line"
+check fr_de.log "\[relay\] mail for jp handed to data_fr-uk/outbox \(the line that leads there\), ttl 7" 10
+check fr_uk.log "\[relay\] mail from fr to jp taken from the outbox \(written by fr\): queued seq=[0-9a-f]{8}, ttl 7" 10
+check jp.log "\[MAIL\] seq=[0-9a-f]{8} from fr sent .*: Sent from the Berlin line" 30
+grep -q "mail via=data_fr-uk to=jp Sent from the Berlin line" data_fr-de/sent.log && pass "data_fr-de/sent.log: mail via=data_fr-uk" \
+    || fail "sent.log of fr-de"
+say 20 "chat @us Grüße aus Berlin"
+check us_uk.log "\[CHAT\] seq=[0-9a-f]{8} from de sent .*: Grüße aus Berlin" 30
+# broadcasts: once at every other hub, never back at the origin
+say 18 "alert @* Ice storm over Ottawa"
+for p in us_ca jp uk_us fr_uk de it; do check $p.log "!!! ALERT !!! seq=[0-9a-f]{8} from ca to all sent .*: Ice storm over Ottawa" 30; done
+say 15 "bulletin @* Bonjour de Paris"
+check fr_uk.log "\[relay\] bulletin for \* handed to data_fr-de/outbox and others \(the other lines of this station\), ttl 7" 10
+for p in de it uk_fr us_uk ca jp; do check $p.log "\[BULLETIN\] seq=[0-9a-f]{8} from fr to all sent .*: Bonjour de Paris" 30; done
+sleep 2
+ok=1
+for h in us uk fr de it jp; do [ "$(cat ${h}_*.log $h.log 2> /dev/null | grep -c 'ALERT !!!.*Ice storm')" = 1 ] || ok=0; done
+for h in ca us uk de it jp; do [ "$(cat ${h}_*.log $h.log 2> /dev/null | grep -c 'BULLETIN.*Bonjour de Paris')" = 1 ] || ok=0; done
+[ "$(count ca.log 'ALERT !!!')" = 0 ] && [ "$(cat fr_*.log | grep -c 'BULLETIN.*Bonjour de Paris')" = 0 ] || ok=0
+[ $ok = 1 ] && pass "each broadcast shown once at each of the six other hubs, never at its origin" || fail "broadcast counts per hub"
+# round trip, page requests and answers, unknown destination, the G7 clocks
+say 16 ".trace @jp"
+check fr_de.log "\[trace\] jp is reached through data_fr-uk: type \.trace @jp in the console of that process" 5
+say 15 ".trace @jp"
+check fr_uk.log "\[trace\] jp answered in [0-9.]+ s \(routed, ttl [0-9]+ left\)" 30
+printf '# Ottawa hub\nBonjour, hello from Canada.\n' > ca_index.gmi
+say 18 "page publish index ca_index.gmi"
+say 21 "page get @ca index"
+check it.log "\[page\] ca/index received" 30
+grep -q "Bonjour, hello from Canada" data_it-fr/web/ca/index.gmi && pass "page of ca kept in data_it-fr/web/ca" || fail "page of ca at it"
+say 15 "page get @de motd"
+check fr_uk.log "\[page\] de/motd asked: web-get handed to data_fr-de/outbox \(the line that leads there\), ttl 7; the answer arrives at that process" 10
+check fr_de.log "\[page\] de/motd: no such page at that station \(status 1\)" 30
+say 19 "mail @xx Nowhere to go"
+check uk_us.log "\[relay\] seq=[0-9a-f]{8} mail from jp to xx: no route, dropped" 30
+say 15 ".time g7"
+check fr_uk.log "\[time\] G7 hubs at [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} UTC" 5
+check fr_uk.log "\[time\] jp Tokyo      [A-Z][a-z]{2} [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} JST" 5
+check fr_uk.log "\[time\] ca Ottawa     [A-Z][a-z]{2} [0-9-]{10} [0-9:]{5} E[SD]T" 5
+spools_empty data_*-*/spool
+for fd in 10 11 12 13 14 15 16 17 18 19 20 21; do eval "echo 0 >&$fd; exec $fd>&-"; done
+rc=0; for p in $G7PIDS; do wait "$p" || rc=1; done; G7PIDS=
+[ $rc = 0 ] && pass "the 12 hub processes exit with status 0" || fail "exit status of a hub process"
+[ "$(ls data_*-*/outbox 2> /dev/null | grep -c '\.hof$')" = 0 ] && pass "every outbox of the hubs is empty" || fail "entries left in a hub outbox"
+g7l=$(sh "$TESTS/../tools/g7.sh" cmd all ./transat_bbs 2> /dev/null)
+[ "$(echo "$g7l" | wc -l | tr -d ' ')" = 12 ] &&
+    echo "$g7l" | grep -q -- "--node fr --peer de --dir data_fr-de --server 9104 .*--key-file fr-de.key --forward it=data_fr-it --forward data_fr-uk$" &&
+    echo "$g7l" | grep -q -- "--node uk --peer us --dir data_uk-us --client 127.0.0.1:9100 .*--forward fr,de,it=data_uk-fr$" \
+    && pass "tools/g7.sh: twelve command lines with the tables tested above" || fail "tools/g7.sh cmd all: $g7l"
 echo
 if [ "$FAIL" = 0 ]; then echo "loopback: ALL PASSED"; cd /; rm -rf "$W"; exit 0; fi
 echo "loopback: $FAIL FAILURE(S) - logs kept in $W"

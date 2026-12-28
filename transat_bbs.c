@@ -1,5 +1,5 @@
 /*
- * TransatBBS V1.3 -- peer-to-peer BBS prototype for slow or noisy links
+ * TransatBBS V1.4 -- peer-to-peer BBS prototype for slow or noisy links
  *
  * C11 + POSIX, no third-party package. Two stations per line, local TCP test
  * link, 8N1 serial line, Morse telegraph line or paper telegrams. The V1.1
@@ -1079,7 +1079,7 @@ static int selftest(void)
     uint8_t out[1200], buf[1200], key[64], msg[256];
     size_t n;
 
-    printf("TransatBBS V1.3 -- self-tests\n");
+    printf("TransatBBS V1.4 -- self-tests\n");
 
     fail += check("CRC32(\"123456789\") = cbf43926",
                   crc32_ieee((const uint8_t *)"123456789", 9) == 0xCBF43926u);
@@ -1526,6 +1526,10 @@ static void relay_start(node_t *n);
 static void relay_tick(node_t *n);
 static void relay_status(const node_t *n);
 static void fwd_add(node_t *n, char *arg);
+static unsigned route_plan(const node_t *n, const char *dest, unsigned sel[FWD_MAX], bool *line);
+static bool route_handoff(node_t *n, const unsigned *sel, unsigned k, uint8_t type, const uint8_t *pl, size_t len,
+                          const char **why);
+static void g7_clock(size_t i, time_t t, char out[32]);
 
 /* TRANSAT-VAULT entry points (section 21) */
 static void vault_log_append(const node_t *n, const char *name, const char *line, size_t len);
@@ -3270,7 +3274,7 @@ static void cmd_help(const node_t *n)
     mode_desc(n, desc, sizeof desc);
     prompt_hide();
     box_rule('=');
-    box_text(A_TITLE, "  TransatBBS V1.3  -  peer-to-peer BBS for slow or noisy links");
+    box_text(A_TITLE, "  TransatBBS V1.4  -  peer-to-peer BBS for slow or noisy links");
     if (n->morse || n->mode == MODE_PAPER) {
         snprintf(line, sizeof line, "  node %s  |  %s  |  key check %s", n->id, desc, n->ktx.kc);
         box_text(A_BOLD, line);
@@ -3406,37 +3410,55 @@ static const char *route_dest(const node_t *n, const char **text, char buf[ID_MA
 
 /* Queues a message of a text type for dest (NULL: not routed), shows it and
  * logs it in sent.log: the console, the web gateway and the scripts send
- * through here. Returns the item, or NULL with *why. */
-static spool_item_t *text_send(node_t *n, uint8_t type, const char *dest, const uint8_t *text, size_t len,
-                               const char **why)
+ * through here. On a hub, a message for a station behind another line is
+ * handed to that line (spec 4.5). Returns false with *why; *seq (optional):
+ * the sequence number on the own line, 0 when only handed over. */
+static bool text_send(node_t *n, uint8_t type, const char *dest, const uint8_t *text, size_t len, uint32_t *seq,
+                      const char **why)
 {
     uint8_t pl[ROUTE_HDR_MAX + MAX_TEXT];
+    unsigned sel[FWD_MAX], k = 0;
+    bool line = true;
     char to[32] = "";
     size_t hl = 0;
+    spool_item_t *it = NULL;
     *why = NULL;
+    if (seq) *seq = 0;
     if (len == 0) *why = "missing text";
     else if (len > MAX_TEXT) *why = "text too long (1024 bytes at most)";
     else if (dest && !(hl = route_put(pl, n->ttl, n->id, dest))) *why = "invalid destination";
-    if (*why) return NULL;
+    if (*why) return false;
     if (dest) snprintf(to, sizeof to, " to=%s", dest);
     memcpy(pl + hl, text, len);
-    spool_item_t *it = spool_add(n, type, dest ? FLAG_ROUTED : 0, pl, hl + len);
-    secure_zero(pl, sizeof pl);
-    if (!it) {
+    k = route_plan(n, dest, sel, &line);
+    if (line && (it = spool_add(n, type, dest ? FLAG_ROUTED : 0, pl, hl + len)) == NULL) {
+        secure_zero(pl, sizeof pl);
         *why = "spool full, or the frame could not be stored";
-        return NULL;
+        return false;
     }
-    if (it->frame[OFF_FLAGS] & FLAG_LZ77)
+    bool handed = k && route_handoff(n, sel, k, type, pl, hl + len, why);
+    secure_zero(pl, sizeof pl);
+    if (k && !handed) {
+        if (!it) return false;
+        con("[relay] %s for %s: %s, the other lines of this station do not have it", type_name(type), dest, *why);
+        *why = NULL;
+    }
+    if (it && (it->frame[OFF_FLAGS] & FLAG_LZ77))
         con("[spool] %s seq=%08" PRIx32 " p%u queued%s%s: %zu B -> %u B LZ77, frame %u B", type_name(type), it->seq,
             it->prio, dest ? " for " : "", dest ? dest : "", hl + len, get_be16(it->frame + OFF_CLEN), it->len);
-    else
+    else if (it)
         con("[spool] %s seq=%08" PRIx32 " p%u queued%s%s: %zu B, frame %u B", type_name(type), it->seq, it->prio,
             dest ? " for " : "", dest ? dest : "", hl + len, it->len);
+    if (handed)
+        con("[relay] %s for %s handed to %s/outbox%s (%s), ttl %u", type_name(type), dest, n->fwd[sel[0]].dir,
+            k > 1 ? " and others" : "", line ? "the other lines of this station" : "the line that leads there", n->ttl);
     char esc[4 * MAX_TEXT + 1];
     log_escape(text, len, esc, sizeof esc);
-    log_line(n, "sent.log", "%s seq=%08" PRIx32 "%s %s", type_name(type), it->seq, to, esc);
-    if (n->morse || n->mode == MODE_PAPER) morse_queued(n, it);
-    return it;
+    if (it) log_line(n, "sent.log", "%s seq=%08" PRIx32 "%s %s", type_name(type), it->seq, to, esc);
+    else log_line(n, "sent.log", "%s via=%s%s %s", type_name(type), n->fwd[sel[0]].dir, to, esc);
+    if (it && (n->morse || n->mode == MODE_PAPER)) morse_queued(n, it);
+    if (seq && it) *seq = it->seq;
+    return true;
 }
 
 static void cmd_text(node_t *n, uint8_t type, const char *text)
@@ -3456,7 +3478,7 @@ static void cmd_text(node_t *n, uint8_t type, const char *text)
         con("[console] text too long (%zu B, max %u)", len, MAX_TEXT);
         return;
     }
-    text_send(n, type, dest, (const uint8_t *)text, len, &err);
+    text_send(n, type, dest, (const uint8_t *)text, len, NULL, &err);
 }
 
 /* Party-line shortcuts use ordinary text frames, including on older peers. */
@@ -3492,7 +3514,7 @@ static bool network_command(node_t *n, const char *cmd, const char *arg)
         if (note) dest = *arg == '@' ? route_dest(n, &arg, db, &err) : NULL;
         if (!err && (!*arg || (note ? !dest || route_all(dest) : *arg == '@')))
             err = note ? "usage: .note @ID <text>" : "usage: .banner <text> (all stations)";
-        if (!err) text_send(n, note ? T_MAIL : T_BULLETIN, dest, (const uint8_t *)arg, strlen(arg), &err);
+        if (!err) text_send(n, note ? T_MAIL : T_BULLETIN, dest, (const uint8_t *)arg, strlen(arg), NULL, &err);
         if (err) con("[console] %s", err);
         return true;
     }
@@ -3514,7 +3536,7 @@ static bool network_command(node_t *n, const char *cmd, const char *arg)
         unsigned long s = (unsigned long)(now_mono() - n->started_at);
         con("[uptime] %s | %luh %02lum %02lus", n->id, s / 3600, s / 60 % 60, s % 60);
     } else if (!strcmp(cmd, ".botinfo")) {
-        con("[botinfo] %s | TransatBBS 1.3 | %s | link %s | spool %zu | routes %u", n->id,
+        con("[botinfo] %s | TransatBBS 1.4 | %s | link %s | spool %zu | routes %u", n->id,
             n->mode == MODE_PAPER ? "paper" : n->morse ? "morse" : "binary", link, n->spool_n, n->nfwd);
     } else if (!strcmp(cmd, ".bots")) {
         con("[bots] local %s | peer %s (%s)", n->id, peer, link);
@@ -3553,8 +3575,22 @@ static bool party_command(node_t *n, const char *cmd, const char *arg)
     uint8_t type;
     const char *err, *dest = route_dest(n, &arg, db, &err);
     if (!err) err = party_format(n, cmd, arg, &type, text);
-    if (!err) text_send(n, type, dest, (const uint8_t *)text, strlen(text), &err);
+    if (!err) text_send(n, type, dest, (const uint8_t *)text, strlen(text), NULL, &err);
     if (err) con("[console] %s", err);
+    return true;
+}
+
+/* One frame of a transfer that starts here: the own line and/or the siblings (route_plan) */
+static bool file_out(node_t *n, const unsigned *sel, unsigned k, bool line, uint8_t type, uint8_t fl, const uint8_t *pl,
+                     size_t len, spool_item_t **it)
+{
+    const char *why = NULL;
+    *it = NULL;
+    if (line && (*it = spool_add(n, type, fl, pl, len)) == NULL) return false;
+    if (k && !route_handoff(n, sel, k, type, pl, len, &why)) {
+        con("[relay] %s", why);
+        return false;
+    }
     return true;
 }
 
@@ -3570,7 +3606,9 @@ static void cmd_file(node_t *n, const char *path)
     uint8_t *bd = pl + hl;                              /* body, after the routing header */
     uint32_t id;
     size_t got = 0;
-    unsigned queued = 0;
+    unsigned queued = 0, sel[FWD_MAX];
+    bool line = true;
+    unsigned ns = err ? 0 : route_plan(n, dest, sel, &line);
 
     if (err) {
         con("[console] %s", err);
@@ -3622,21 +3660,21 @@ static void cmd_file(node_t *n, const char *path)
     size_t nl = strlen(name);
     size_t need = (size_t)nb * (FRAME_OVERHEAD + 6 + FILE_BLOCK) + 2 * FRAME_OVERHEAD + 11 + nl + 36 +
                   (nb + 2u) * hl;
-    if (!spool_room(n, nb + 2u, need)) {               /* all or nothing */
+    if (line && !spool_room(n, nb + 2u, need)) {       /* all or nothing */
         con("[file] %s: spool quota exceeded (needs %u frames, up to %zu B; spool holds %zu frame(s), "
             "%zu B; limits %u frames, %u B)", name, nb + 2u, need, n->spool_n, n->spool_bytes,
             SPOOL_MAX_FRAMES, SPOOL_MAX_BYTES);
         free(data);
         return;
     }
-    if (!spool_window(n, nb + 2u)) {                   /* all or nothing here too */
+    if (line && !spool_window(n, nb + 2u)) {           /* all or nothing here too */
         con("[file] %s: needs %u frames, but the oldest queued frame is not acknowledged yet and the "
             "numbering may not run more than %u ahead of it: retry once the spool has drained", name, nb + 2u,
             SEQ_AHEAD_MAX);
         free(data);
         return;
     }
-    bool est = n->morse || n->mode == MODE_PAPER;
+    bool est = line && (n->morse || n->mode == MODE_PAPER);
     double air = 0;
     size_t letters = 0;
     spool_item_t *it;
@@ -3646,7 +3684,7 @@ static void cmd_file(node_t *n, const char *path)
     put_be16(bd + 8, (uint16_t)nb);
     bd[10] = (uint8_t)nl;
     memcpy(bd + 11, name, nl);
-    bool ok = (it = spool_add(n, T_FILE_META, fl, pl, hl + 11 + nl)) != NULL;
+    bool ok = file_out(n, sel, ns, line, T_FILE_META, fl, pl, hl + 11 + nl, &it);
     if (ok && est) air += morse_item_air(n, it, &letters);
     for (unsigned i = 0; ok && i < nb; i++) {
         size_t off = (size_t)i * FILE_BLOCK;
@@ -3654,17 +3692,18 @@ static void cmd_file(node_t *n, const char *path)
         put_be32(bd, id);
         put_be16(bd + 4, (uint16_t)i);
         memcpy(bd + 6, data + off, dl);
-        ok = (it = spool_add(n, T_FILE_BLOCK, fl, pl, hl + 6 + dl)) != NULL;
+        ok = file_out(n, sel, ns, line, T_FILE_BLOCK, fl, pl, hl + 6 + dl, &it);
         if (ok) queued++;
         if (ok && est) air += morse_item_air(n, it, &letters);
     }
     if (ok) {
         put_be32(bd, id);
         memcpy(bd + 4, digest, 32);
-        ok = (it = spool_add(n, T_FILE_END, fl, pl, hl + 36)) != NULL;
+        ok = file_out(n, sel, ns, line, T_FILE_END, fl, pl, hl + 36, &it);
         if (ok && est) air += morse_item_air(n, it, &letters);
     }
     free(data);
+    secure_zero(pl, sizeof pl);
     if (!ok) {
         con("[file] %s: incomplete spool (%u/%u blocks queued), partial entries kept",
             name, queued, nb);
@@ -3672,7 +3711,12 @@ static void cmd_file(node_t *n, const char *path)
     }
     if (dest) {
         snprintf(to, sizeof to, " to=%s", dest);
-        con("[file] %s: %zu B, meta + %u block(s) + end queued (p3) for %s", name, size, nb, dest);
+        if (line)
+            con("[file] %s: %zu B, meta + %u block(s) + end queued (p3) for %s", name, size, nb, dest);
+        if (ns)
+            con("[file] %s: %zu B, meta + %u block(s) + end handed to %s/outbox%s for %s (%s)", name, size, nb,
+                n->fwd[sel[0]].dir, ns > 1 ? " and others" : "", dest,
+                line ? "the other lines of this station" : "the line that leads there");
     } else {
         con("[file] %s: %zu B, meta + %u block(s) + end queued (p3)", name, size, nb);
     }
@@ -3798,13 +3842,13 @@ static void con_service(node_t *n)
 
 static void usage(void)
 {
-    fputs("TransatBBS V1.3 -- peer-to-peer BBS for slow or noisy links\n"
+    fputs("TransatBBS V1.4 -- peer-to-peer BBS for slow or noisy links\n"
           "Usage:\n"
           "  transat_bbs --node ID (--server PORT | --client HOST:PORT | --serial DEVICE | --paper)\n"
           "              --key-file secret.key [--baud N] [--noise N] [--vision-size WxH] [--no-color]\n"
           "              [--morse WPM [--ook | --keying rts|dtr [--sense cts|dsr|dcd] [--sense-invert]]]\n"
-          "              [--peer ID] [--dest ID] [--ttl N] [--forward [ID[,ID...]=]DIR]... [--pass-file FILE]\n"
-          "              [--web PORT] [--script FILE.lua]\n"
+          "              [--peer ID] [--dest ID] [--ttl N] [--forward [ID[,ID...]=]DIR]... [--dir DIR]\n"
+          "              [--pass-file FILE] [--web PORT] [--script FILE.lua]\n"
           "  transat_bbs [--node ID --peer ID] --gen-key secret.key [--seal]\n"
           "  transat_bbs --vision-encode IN.pgm OUT.pgm [--baud N] [--noise N] [--vision-size WxH]\n"
           "  transat_bbs [--node ID --peer ID [--ttl N]] --key-file F --tg-encode TYPE SEQ SALT TEXT | --tg-decode\n"
@@ -3816,15 +3860,18 @@ static void usage(void)
           "  transat_bbs --selftest\n"
           "Options:\n"
           "  --node ID        identifier [A-Za-z0-9_-]{1,16}, data in data_ID/\n"
+          "  --dir DIR        data directory instead of data_ID ([A-Za-z0-9_-]{1,21}): a hub runs\n"
+          "                   one process per line, all with the same --node, e.g. data_fr-uk\n"
           "  --peer ID        station at the other end of the line: each direction gets its own\n"
           "                   keys (no reflection, no replay the other way); both stations\n"
           "                   must name each other. Without it: V1.2 keys, same both ways\n"
           "  --dest ID        default destination of the messages (routed); a command may start\n"
           "                   with @ID, @* (every station) or @- (not routed)\n"
           "  --ttl N          hop limit of the routed messages sent from here, 1..15, default 7\n"
-          "  --forward [ID[,ID...]=]DIR  relay office, up to 8 times: routed messages for the\n"
-          "                   listed stations (no list: default route) are handed to the sibling\n"
-          "                   process whose data directory is DIR (files in DIR/outbox/)\n"
+          "  --forward [ID[,ID...]=]DIR  relay office or hub, up to 8 times: routed messages for\n"
+          "                   the listed stations (no list: default route) are handed to the\n"
+          "                   sibling process whose data directory is DIR (files in DIR/outbox/);\n"
+          "                   messages typed here for those stations leave through it too\n"
           "  --server PORT    TCP listen on 127.0.0.1 only\n"
           "  --client H:P     TCP connection to the server\n"
           "  --serial DEVICE  8N1 serial port, e.g. /dev/ttyUSB0\n"
@@ -3990,6 +4037,15 @@ static void parse_id(const char *opt, const char *v, bool star, char out[ID_MAX 
     memcpy(out, v, l + 1);
 }
 
+/* --dir NAME: a data directory of the working directory, as long as data_ID at most */
+static void parse_dir(const char *v, char out[24])
+{
+    size_t l = strlen(v);
+    if (l < 1 || l > 5 + ID_MAX || strspn(v, ID_ALPHABET) != l)
+        die("--dir: a directory name [A-Za-z0-9_-]{1,21} of the working directory expected, e.g. data_fr-uk");
+    memcpy(out, v, l + 1);
+}
+
 static void make_dir(const char *p)
 {
     if (mkdir(p, 0700) != 0 && errno != EEXIST) die("mkdir %s: %s", p, strerror(errno));
@@ -4117,6 +4173,8 @@ int main(int argc, char **argv)
         const char *v = argv[++i];
         if (!strcmp(a, "--node")) {
             parse_id(a, v, false, n->id);
+        } else if (!strcmp(a, "--dir")) {
+            parse_dir(v, n->dir);
         } else if (!strcmp(a, "--peer")) {
             parse_id(a, v, false, n->peer);
         } else if (!strcmp(a, "--dest")) {
@@ -4225,7 +4283,7 @@ int main(int argc, char **argv)
     if (n->mode == MODE_SERIAL && baud_to_speed(n->baud) == B0)
         die("--baud %u: unsupported serial speed (50, 75, 110, 150, 200, 300, 1200, 9600...)", n->baud);
 
-    snprintf(n->dir, sizeof n->dir, "data_%.16s", n->id);
+    if (!n->dir[0]) snprintf(n->dir, sizeof n->dir, "data_%.16s", n->id);
     for (unsigned i = 0; i < n->nfwd; i++)
         if (!strcmp(n->fwd[i].dir, n->dir)) die("--forward %s: this is the station's own data directory", n->dir);
     bool sealed = load_keys(key_file, n->id, n->peer, &n->ktx, &n->krx);
@@ -7833,6 +7891,19 @@ static unsigned fwd_select(const fwd_t *tab, unsigned nf, const char *dest, unsi
     return k;
 }
 
+/* Hubs (spec 4.5): a routed message that starts here leaves through the
+ * sibling line that leads to dest. The own line takes it when dest is the
+ * peer or no entry is selected; "*" takes the own line and every entry.
+ * Returns the number of entries written to sel; *line: the own line too. */
+static unsigned route_plan(const node_t *n, const char *dest, unsigned sel[FWD_MAX], bool *line)
+{
+    *line = true;
+    if (!dest || !n->nfwd || (n->peer[0] && !strcmp(dest, n->peer))) return 0;
+    unsigned k = fwd_select(n->fwd, n->nfwd, dest, sel);
+    if (k && !route_all(dest)) *line = false;
+    return k;
+}
+
 /* --- Hand-off entries (spec 4.2) --- */
 
 enum { HO_OK = 0, HO_FORMAT, HO_CRC, HO_SEALED, HO_ROUTE, HO_TAG, HO_CLEAR };
@@ -7931,6 +8002,20 @@ static int handoff_store(node_t *n, const fwd_t *to, uint8_t type, const uint8_t
         close(dfd);
     }
     return 0;
+}
+
+/* A message that starts here, for the selected siblings (route_plan); full ttl */
+static bool route_handoff(node_t *n, const unsigned *sel, unsigned k, uint8_t type, const uint8_t *pl, size_t len,
+                          const char **why)
+{
+    static char msg[FWD_DIR_MAX + 96];
+    for (unsigned i = 0; i < k; i++) {
+        if (handoff_store(n, &n->fwd[sel[i]], type, pl, len) == 0) continue;
+        snprintf(msg, sizeof msg, "cannot write to %s/outbox (%s)", n->fwd[sel[i]].dir, strerror(errno));
+        *why = msg;
+        return false;
+    }
+    return true;
 }
 
 /* --- Reception of a routed frame (spec 3.4) --- */
@@ -8363,6 +8448,43 @@ static int net_selftest(void)
         ok = ok && fwd_ids_valid("na,zz") && !fwd_ids_valid("na,") && !fwd_ids_valid("") &&
              !fwd_ids_valid("na,*");
         fail += check("forwarding table: listed entries, else defaults; * = all", ok);
+    }
+    {                                                   /* hub fr, process of its line to de (spec 4.5) */
+        static node_t hub;
+        unsigned sel[FWD_MAX];
+        bool line = false;
+        strcpy(hub.id, "fr");
+        strcpy(hub.peer, "de");
+        hub.fwd[0] = (fwd_t){ .ids = "it", .dir = "data_fr-it" };
+        hub.fwd[1] = (fwd_t){ .ids = NULL, .dir = "data_fr-uk" };
+        hub.nfwd = 2;
+        ok = route_plan(&hub, "de", sel, &line) == 0 && line;
+        ok = ok && route_plan(&hub, "it", sel, &line) == 1 && sel[0] == 0 && !line;
+        ok = ok && route_plan(&hub, "jp", sel, &line) == 1 && sel[0] == 1 && !line;
+        ok = ok && route_plan(&hub, "*", sel, &line) == 2 && line && route_plan(&hub, NULL, sel, &line) == 0 && line;
+        hub.nfwd = 0;
+        ok = ok && route_plan(&hub, "jp", sel, &line) == 0 && line;
+        fail += check("hub: a message that starts here leaves on the line that leads to dest; * on every line", ok);
+    }
+    {                                                   /* .time g7 at the daylight saving changes of 2026 */
+        static const struct { size_t hub; time_t t; const char *want; } CLOCK[] = {
+            { 1, 1772953199, "Sun 2026-03-08 01:59 EST" }, { 1, 1772953200, "Sun 2026-03-08 03:00 EDT" },
+            { 0, 1793512799, "Sun 2026-11-01 01:59 EDT" }, { 0, 1793512800, "Sun 2026-11-01 01:00 EST" },
+            { 3, 1774745999, "Sun 2026-03-29 01:59 CET" }, { 3, 1774746000, "Sun 2026-03-29 03:00 CEST" },
+            { 2, 1792889999, "Sun 2026-10-25 01:59 BST" }, { 2, 1792890000, "Sun 2026-10-25 01:00 GMT" },
+            { 6, 1792890000, "Sun 2026-10-25 10:00 JST" },
+        };
+        char clock[32];
+        ok = true;
+        for (size_t i = 0; i < sizeof CLOCK / sizeof CLOCK[0]; i++) {
+            g7_clock(CLOCK[i].hub, CLOCK[i].t, clock);
+            if (strcmp(clock, CLOCK[i].want) != 0) {
+                printf("  G7 clock %zu at %lld: %s, expected %s\n", CLOCK[i].hub, (long long)CLOCK[i].t, clock,
+                       CLOCK[i].want);
+                ok = false;
+            }
+        }
+        fail += check("G7 clock: daylight saving of the United States and Canada, the EU and the UK", ok);
     }
     hl = route_put(pl, 6, "eu", "na");
     memcpy(pl + hl, "HELLO", 5);
@@ -9479,7 +9601,7 @@ static int tool_vault(node_t *n, const char *key_file, const char *box, const ch
     keys_t tx, rx;
     struct stat st;
     int rc = 0;
-    snprintf(n->dir, sizeof n->dir, "data_%.16s", n->id);
+    if (!n->dir[0]) snprintf(n->dir, sizeof n->dir, "data_%.16s", n->id);
     if (stat(n->dir, &st) != 0 || !S_ISDIR(st.st_mode)) die("%s: no such data directory here", n->dir);
     bool sealed = load_keys(key_file, n->id, n->peer, &tx, &rx);       /* a sealed key checks the passphrase */
     secure_zero(&tx, sizeof tx);
@@ -10431,31 +10553,47 @@ static const char *page_line_station(const node_t *n)
 }
 
 /* Queues a web-get for the page name of station (NULL: not routed, the
- * station at the other end of the line answers). Returns the item, or NULL
- * with *why. */
-static spool_item_t *page_ask(node_t *n, const char *station, const char *name, const char **why)
+ * station at the other end of the line answers); on a hub, hands it to the
+ * line that leads to station (spec 4.5). Returns false with *why; *seq
+ * (optional): the sequence number, 0 when handed over. */
+static bool page_ask(node_t *n, const char *station, const char *name, uint32_t *seq, const char **why)
 {
     uint8_t pl[ROUTE_HDR_MAX + WEB_NAME_MAX];
     char to[32] = "";
     size_t nl = strlen(name), hl = 0;
+    unsigned sel[FWD_MAX], k;
+    bool line = true;
     *why = NULL;
+    if (seq) *seq = 0;
     if (!page_name_valid(name, nl)) *why = "invalid page name: [a-z0-9_-]{1,24}";
     else if (station && route_all(station)) *why = "a page is asked from one station: * is refused";
     else if (station && !strcmp(station, n->id)) *why = "the station asked is this station";
     else if (station && !(hl = route_put(pl, n->ttl, n->id, station))) *why = "invalid station name";
-    if (*why) return NULL;
+    if (*why) return false;
     memcpy(pl + hl, name, nl);
+    if (station) snprintf(to, sizeof to, " to=%s", station);
+    k = route_plan(n, station, sel, &line);
+    if (!line) {
+        bool ok = route_handoff(n, sel, k, T_WEB_GET, pl, hl + nl, why);
+        secure_zero(pl, sizeof pl);
+        if (!ok) return false;
+        con("[page] %s/%s asked: web-get handed to %s/outbox (the line that leads there), ttl %u; the answer arrives "
+            "at that process", station, name, n->fwd[sel[0]].dir, n->ttl);
+        log_line(n, "sent.log", "web-get via=%s%s %s", n->fwd[sel[0]].dir, to, name);
+        return true;
+    }
     spool_item_t *it = spool_add(n, T_WEB_GET, station ? FLAG_ROUTED : 0, pl, hl + nl);
+    secure_zero(pl, sizeof pl);
     if (!it) {
         *why = "spool full, or the frame could not be stored";
-        return NULL;
+        return false;
     }
-    if (station) snprintf(to, sizeof to, " to=%s", station);
     con("[page] %s/%s asked: web-get seq=%08" PRIx32 " p%u queued%s%s, frame %u B", station ? station :
         page_line_station(n), name, it->seq, it->prio, station ? " for " : "", station ? station : "", it->len);
     log_line(n, "sent.log", "web-get seq=%08" PRIx32 "%s %s", it->seq, to, name);
     if (n->morse || n->mode == MODE_PAPER) morse_queued(n, it);
-    return it;
+    if (seq) *seq = it->seq;
+    return true;
 }
 
 /* True while a web-page frame of this station for the page name and the
@@ -10484,23 +10622,28 @@ static bool page_in_spool(const node_t *n, const char *name, const char *dest)
 }
 
 /* Queues a page as web-page frames: its parts (status 0), or one frame
- * without data (status 1 or 2). dest NULL: not routed. office: an answer to
- * a request a sibling process handed over goes back through the relay
- * office when the forwarding table has an entry for dest. All or nothing in
- * the spool. Returns the number of frames, 0 when nothing could be queued. */
-static unsigned page_queue(node_t *n, const char *dest, bool office, unsigned status, const char *name,
+ * without data (status 1 or 2). dest NULL: not routed. how: PQ_LINE, the own
+ * line; PQ_OFFICE, an answer to a request a sibling process handed over goes
+ * back through the relay office when the forwarding table has an entry for
+ * dest; PQ_START, a page pushed from here leaves like any message that
+ * starts here (route_plan). All or nothing in the spool. Returns the number
+ * of frames, 0 when nothing could be queued. */
+enum { PQ_LINE, PQ_OFFICE, PQ_START };
+static unsigned page_queue(node_t *n, const char *dest, int how, unsigned status, const char *name,
                            const uint8_t *text, size_t len)
 {
     uint8_t pl[ROUTE_HDR_MAX + WEB_PART_LEN];
     unsigned parts = status ? 1u : (unsigned)((len + WEB_PART - 1u) / WEB_PART), sel[FWD_MAX], ns = 0, done = 0;
     uint16_t crc = status ? 0 : crc16_ccitt(text, len);
     size_t hl = dest ? route_put(pl, n->ttl, n->id, dest) : 0, letters = 0;
-    bool est = n->morse || n->mode == MODE_PAPER;
-    double air = 0;
+    bool line = true;
     if ((dest && !hl) || parts < 1 || parts > WEB_PARTS_MAX) return 0;
-    if (office && dest) ns = fwd_select(n->fwd, n->nfwd, dest, sel);
-    if (!ns && (!spool_room(n, parts, (size_t)parts * (FRAME_OVERHEAD + hl + 6u + WEB_NAME_MAX) + len) ||
-                !spool_window(n, parts)))
+    if (how == PQ_START) ns = route_plan(n, dest, sel, &line);
+    else if (how == PQ_OFFICE && dest && (ns = fwd_select(n->fwd, n->nfwd, dest, sel)) != 0) line = false;
+    bool est = line && (n->morse || n->mode == MODE_PAPER);
+    double air = 0;
+    if (line && (!spool_room(n, parts, (size_t)parts * (FRAME_OVERHEAD + hl + 6u + WEB_NAME_MAX) + len) ||
+                 !spool_window(n, parts)))
         return 0;
     for (unsigned i = 0; i < parts; i++) {
         size_t off = (size_t)i * WEB_PART, dl = status ? 0 : len - off < WEB_PART ? len - off : WEB_PART;
@@ -10508,7 +10651,7 @@ static unsigned page_queue(node_t *n, const char *dest, bool office, unsigned st
         bool ok = bl != 0;
         for (unsigned k = 0; k < ns && ok; k++)
             ok = handoff_store(n, &n->fwd[sel[k]], T_WEB_PAGE, pl, hl + bl) == 0;
-        if (ok && !ns) {
+        if (ok && line) {
             spool_item_t *it = spool_add(n, T_WEB_PAGE, dest ? FLAG_ROUTED : 0, pl, hl + bl);
             ok = it != NULL;
             if (ok && est) air += morse_item_air(n, it, &letters);
@@ -10518,7 +10661,7 @@ static unsigned page_queue(node_t *n, const char *dest, bool office, unsigned st
     }
     secure_zero(pl, sizeof pl);
     if (done != parts) return 0;
-    if (est && !ns)
+    if (est)
         con("[morse] page %s: %u frame(s), %zu letters, about %.0f s at %u WPM", name, parts, letters, air, n->wpm);
     return parts;
 }
@@ -10548,14 +10691,14 @@ static void web_get_in(node_t *n, uint32_t seq, const uint8_t *p, size_t len, co
     }
     if (!valid) {
         n->st.w_dropped++;
-        q = page_queue(n, dest, office, 2, name, NULL, 0);
+        q = page_queue(n, dest, office ? PQ_OFFICE : PQ_LINE, 2, name, NULL, 0);
         con("[page] seq=%08" PRIx32 " web-get from %s: invalid page name%s", seq, from,
             q ? ", refusal queued (status 2)" : ", and no room in the spool: no answer");
         return;
     }
     bool scripted = script_on_page_request(n, name, rt || n->peer[0] ? from : NULL, text, &tl);
     if (!scripted) tl = page_load(n, NULL, name, text);
-    q = page_queue(n, dest, office, tl ? 0 : 1, name, text, tl);
+    q = page_queue(n, dest, office ? PQ_OFFICE : PQ_LINE, tl ? 0 : 1, name, text, tl);
     if (!q)
         con("[page] %s asked by %s: the answer cannot be queued (spool full): no answer, the operator asks again",
             name, from);
@@ -10729,7 +10872,7 @@ static void page_cmd_get(node_t *n, const char *arg)
         arg += 1 + l;
         while (*arg == ' ') arg++;
     }
-    if (!page_ask(n, station, *arg ? arg : "index", &why)) con("[page] %s", why);
+    if (!page_ask(n, station, *arg ? arg : "index", NULL, &why)) con("[page] %s", why);
 }
 
 static void page_cmd_send(node_t *n, const char *arg)
@@ -10750,13 +10893,20 @@ static void page_cmd_send(node_t *n, const char *arg)
         con("[page] %s: no such published page in %s/www (page publish %s FILE)", arg, n->dir, arg);
         return;
     }
-    unsigned q = page_queue(n, dest, false, 0, arg, text, len);
+    unsigned q = page_queue(n, dest, PQ_START, 0, arg, text, len);
     if (!q) {
         con("[page] %s: cannot be queued (spool full, or an old frame is not acknowledged yet)", arg);
     } else {
+        unsigned sel[FWD_MAX];
+        bool line = true;
+        unsigned ns = route_plan(n, dest, sel, &line);
         if (dest) snprintf(to, sizeof to, " to=%s", dest);
         n->st.w_served++;
-        con("[page] %s: %zu B, %u part(s) queued (p3)%s%s", arg, len, q, dest ? " for " : "", dest ? dest : "");
+        if (line)
+            con("[page] %s: %zu B, %u part(s) queued (p3)%s%s", arg, len, q, dest ? " for " : "", dest ? dest : "");
+        if (ns)
+            con("[page] %s: %zu B, %u part(s) handed to %s/outbox%s for %s (%s)", arg, len, q, n->fwd[sel[0]].dir,
+                ns > 1 ? " and others" : "", dest, line ? "the other lines of this station" : "the line that leads there");
         log_line(n, "sent.log", "page %s %zu B crc=%04x%s", arg, len, crc16_ccitt(text, len), to);
     }
     secure_zero(text, sizeof text);
@@ -10829,10 +10979,70 @@ static void cmd_page(node_t *n, const char *arg)
 /* --- Operator dot commands (Eggdrop-inspired): .msg .whoami .whois .ignore
  *     .unignore .trace .history .time .help. Only .msg and .trace use the line. --- */
 
+/* The G7 hub network of TRANSAT-NET section 4.5, west to east: identifier,
+ * capital, standard UTC offset in hours, daylight saving rule (0 none, 1 United
+ * States and Canada, 2 European Union and United Kingdom) */
+static const struct {
+    const char *id, *city, *std, *dst;
+    int off, rule;
+} G7_HUBS[] = {
+    { "ca", "Ottawa", "EST", "EDT", -5, 1 }, { "us", "Washington", "EST", "EDT", -5, 1 },
+    { "uk", "London", "GMT", "BST", 0, 2 },  { "fr", "Paris", "CET", "CEST", 1, 2 },
+    { "de", "Berlin", "CET", "CEST", 1, 2 }, { "it", "Rome", "CET", "CEST", 1, 2 },
+    { "jp", "Tokyo", "JST", "JST", 9, 0 },
+};
+
+/* Days since 1970-01-01 of a date of the proleptic Gregorian calendar */
+static int64_t days_civil(int64_t y, unsigned m, unsigned d)
+{
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400), doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    return era * 146097 + (int64_t)(yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719468;
+}
+
+/* Day of the month of the nth Sunday (nth >= 1) or of the last one (nth = 0); m is 3, 10 or 11 */
+static unsigned sunday_of(int64_t y, unsigned m, unsigned nth)
+{
+    unsigned day = nth ? 1 : m == 11 ? 30 : 31;
+    unsigned w = (unsigned)(((days_civil(y, m, day) + 4) % 7 + 7) % 7);      /* 0 = Sunday */
+    return nth ? 1 + (7 - w) % 7 + 7 * (nth - 1) : day - w;
+}
+
+/* UTC offset in seconds of hub i at time t; *dst: daylight saving time */
+static long g7_offset(size_t i, time_t t, bool *dst)
+{
+    struct tm u;
+    gmtime_r(&t, &u);
+    int64_t y = u.tm_year + 1900, s = (int64_t)t, off = G7_HUBS[i].off, a = 0, b = 0;
+    if (G7_HUBS[i].rule == 1) {         /* 02:00 standard, second Sunday of March; 02:00 daylight, first Sunday of November */
+        a = days_civil(y, 3, sunday_of(y, 3, 2)) * 86400 + (2 - off) * 3600;
+        b = days_civil(y, 11, sunday_of(y, 11, 1)) * 86400 + (1 - off) * 3600;
+    } else if (G7_HUBS[i].rule == 2) {  /* 01:00 UTC, last Sunday of March to last Sunday of October */
+        a = days_civil(y, 3, sunday_of(y, 3, 0)) * 86400 + 3600;
+        b = days_civil(y, 10, sunday_of(y, 10, 0)) * 86400 + 3600;
+    }
+    *dst = s >= a && s < b;
+    return (long)(off + (*dst ? 1 : 0)) * 3600L;
+}
+
+/* "Mon 2026-12-28 14:31 EST": the local time of hub i */
+static void g7_clock(size_t i, time_t t, char out[32])
+{
+    static const char *const WD[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    bool dst;
+    time_t lt = t + (time_t)g7_offset(i, t, &dst);
+    struct tm l;
+    char date[24];
+    gmtime_r(&lt, &l);
+    if (!strftime(date, sizeof date, "%Y-%m-%d %H:%M", &l)) date[0] = '\0';
+    snprintf(out, 32, "%s %.16s %s", WD[l.tm_wday % 7], date, dst ? G7_HUBS[i].dst : G7_HUBS[i].std);
+}
+
 static const char *const DOT_HELP[] = {
     "Party line: .away [@ID] [reason] | .back [@ID] | .me [@ID] <action> | .msg @ID <text>",
     "Presence: .who | .seen ID | .whois ID | .whoami | .ignore [ID] | .unignore ID",
-    "Network: .bots | .bottree | .botinfo [@ID] | .motd [@ID] | .trace [@ID] | .uptime | .time",
+    "Network: .bots | .bottree | .botinfo [@ID] | .motd [@ID] | .trace [@ID] | .uptime | .time [g7]",
     "Messages: .note @ID <text> | .banner <text> (all stations) | .history [N]",
     "Sent on the line: .away .back .me .msg .note .banner, and the @ID requests; the rest is local.",
 };
@@ -10920,7 +11130,7 @@ static bool operator_command(node_t *n, const char *cmd, const char *arg)
         char db[ID_MAX + 1];
         const char *err = NULL, *dest = *arg == '@' ? route_dest(n, &arg, db, &err) : NULL;
         if (!err && (!dest || route_all(dest) || !*arg)) err = "usage: .msg @ID <text> (chat to one station)";
-        if (!err) text_send(n, T_CHAT, dest, (const uint8_t *)arg, strlen(arg), &err);
+        if (!err) text_send(n, T_CHAT, dest, (const uint8_t *)arg, strlen(arg), NULL, &err);
         if (err) con("[console] %s", err);
     } else if (!strcmp(cmd, ".whoami")) {
         if (*arg) con("[console] usage: .whoami");
@@ -10932,20 +11142,28 @@ static bool operator_command(node_t *n, const char *cmd, const char *arg)
     } else if (!strcmp(cmd, ".ignore") || !strcmp(cmd, ".ignores") || !strcmp(cmd, ".unignore")) {
         ignore_command(n, cmd, arg);
     } else if (!strcmp(cmd, ".trace")) {
-        size_t before = n->spool_n;
-        char request[40];
+        const char *why = NULL;
         if (*arg && (arg[0] != '@' || !strcmp(arg, "@-") || !id_valid(arg + 1, strlen(arg + 1)))) {
             con("[console] usage: .trace [@ID] (no ID: the station at the other end of the line)");
             return true;
         }
-        snprintf(request, sizeof request, "get %.17s%strace", arg, *arg ? " " : "");
-        cmd_page(n, request);
-        if (n->spool_n > before) {
-            snprintf(n->trace_to, sizeof n->trace_to, "%s", *arg ? arg + 1 : page_line_station(n));
-            n->trace_at = now_mono();
-            con("[trace] waiting for %s: any answer to this page request, even \"no such page\", gives the round trip",
-                n->trace_to);
+        if (*arg && strcmp(arg + 1, n->id) != 0) {
+            unsigned sel[FWD_MAX];
+            bool line = true;
+            if (route_plan(n, arg + 1, sel, &line) && !line) {
+                con("[trace] %s is reached through %s: type .trace %s in the console of that process, the answer comes "
+                    "back on its line", arg + 1, n->fwd[sel[0]].dir, arg);
+                return true;
+            }
         }
+        if (!page_ask(n, *arg ? arg + 1 : NULL, "trace", NULL, &why)) {
+            con("[page] %s", why);
+            return true;
+        }
+        snprintf(n->trace_to, sizeof n->trace_to, "%s", *arg ? arg + 1 : page_line_station(n));
+        n->trace_at = now_mono();
+        con("[trace] waiting for %s: any answer to this page request, even \"no such page\", gives the round trip",
+            n->trace_to);
     } else if (!strcmp(cmd, ".history")) {
         char box[24];
         size_t al = strlen(arg);
@@ -10959,9 +11177,19 @@ static bool operator_command(node_t *n, const char *cmd, const char *arg)
     } else if (!strcmp(cmd, ".time")) {
         time_t t = time(NULL);
         struct tm lt, ut;
-        char local[24], utc[24];
+        char local[24], utc[24], clock[32];
+        if (!strcmp(arg, "g7")) {
+            gmtime_r(&t, &ut);
+            strftime(utc, sizeof utc, "%Y-%m-%d %H:%M", &ut);
+            con("[time] G7 hubs at %s UTC", utc);
+            for (size_t i = 0; i < sizeof G7_HUBS / sizeof G7_HUBS[0]; i++) {
+                g7_clock(i, t, clock);
+                con("[time] %s %-10s %s", G7_HUBS[i].id, G7_HUBS[i].city, clock);
+            }
+            return true;
+        }
         if (*arg) {
-            con("[console] usage: .time");
+            con("[console] usage: .time [g7]");
             return true;
         }
         localtime_r(&t, &lt);
@@ -11434,7 +11662,7 @@ static void web_home(node_t *n, wbuf_t *out)
     wb_str(&b, WEB_HEAD);
     wb_str(&b, "<title>TransatBBS ");
     wb_esc_str(&b, n->id);
-    wb_str(&b, "</title><h1>TransatBBS V1.3 &middot; station ");
+    wb_str(&b, "</title><h1>TransatBBS V1.4 &middot; station ");
     wb_esc_str(&b, n->id);
     wb_str(&b, "</h1>\n<table>\n");
     if (n->peer[0]) snprintf(line, sizeof line, "%s (key check %s)", n->peer, n->ktx.kc);
@@ -11658,7 +11886,7 @@ static void web_post_send(node_t *n, const hreq_t *r, wbuf_t *out)
     } else {
         if (dl > 0) dest = strcmp(to, "-") ? to : NULL;
         const char *text = party ? formatted : m;
-        if (text_send(n, type, dest, (const uint8_t *)text, strlen(text), &why)) web_redirect(out);
+        if (text_send(n, type, dest, (const uint8_t *)text, strlen(text), NULL, &why)) web_redirect(out);
         else web_error(out, 503, why);
     }
     secure_zero(m, sizeof m);
@@ -11678,7 +11906,7 @@ static void web_post_get(node_t *n, const hreq_t *r, wbuf_t *out)
     if (sl == -2 || (sl > 0 && !id_valid(s, (size_t)sl))) why = "field s: a station name, or nothing";
     else if (nl < 0 || !page_name_valid(name, (size_t)nl)) why = "field n: a page name, [a-z0-9_-]{1,24}";
     if (why) web_error(out, 400, why);
-    else if (page_ask(n, sl > 0 ? s : NULL, name, &why)) web_redirect(out);
+    else if (page_ask(n, sl > 0 ? s : NULL, name, NULL, &why)) web_redirect(out);
     else web_error(out, strncmp(why, "spool", 5) ? 400 : 503, why);
 }
 
@@ -12590,10 +12818,10 @@ static int bbs_send(lua_State *L)
     if (!type) return script_fail(L, "unknown type: mail, bulletin, alert, alive or chat");
     if (!script_dest(s->node, to, &dest, &why)) return script_fail(L, why);
     if (!script_rate_ok(s)) return script_fail(L, "rate limit: 30 messages per minute");
-    spool_item_t *it = text_send(s->node, type, dest, (const uint8_t *)text, len, &why);
-    if (!it) return script_fail(L, why);
+    uint32_t seq = 0;
+    if (!text_send(s->node, type, dest, (const uint8_t *)text, len, &seq, &why)) return script_fail(L, why);
     script_rate_note(s);
-    lua_pushinteger(L, (lua_Integer)it->seq);
+    lua_pushinteger(L, (lua_Integer)seq);
     return 1;
 }
 
@@ -12605,10 +12833,10 @@ static int bbs_page_get(lua_State *L)
     const char *station = two ? luaL_optstring(L, 1, NULL) : NULL, *name = luaL_checkstring(L, two ? 2 : 1), *why = NULL;
     if (station && !id_valid(station, strlen(station))) return script_fail(L, "invalid station name");
     if (!script_rate_ok(s)) return script_fail(L, "rate limit: 30 messages per minute");
-    spool_item_t *it = page_ask(s->node, station, name, &why);
-    if (!it) return script_fail(L, why);
+    uint32_t seq = 0;
+    if (!page_ask(s->node, station, name, &seq, &why)) return script_fail(L, why);
     script_rate_note(s);
-    lua_pushinteger(L, (lua_Integer)it->seq);
+    lua_pushinteger(L, (lua_Integer)seq);
     return 1;
 }
 
@@ -12663,7 +12891,7 @@ static int bbs_status(lua_State *L)
     lua_setfield(L, -2, "wpm");
     lua_pushboolean(L, n->vault.open);
     lua_setfield(L, -2, "vault");
-    lua_pushliteral(L, "1.3");
+    lua_pushliteral(L, "1.4");
     lua_setfield(L, -2, "version");
     return 1;
 }
@@ -13405,7 +13633,7 @@ static int script_selftest(void)
     st_message(&nd, "send", &rt);
     ok = nd.spool_n == 1 && st_seen("[spool] mail seq=00000100 p2 queued for eu") && st_seen("[script] sent 256\n") &&
          script_on_command(&nd, "status") &&
-         st_seen("[script] status st pe false 1 binary 1200 0 false 1.3 integer\n") &&
+         st_seen("[script] status st pe false 1 binary 1200 0 false 1.4 integer\n") &&
          st_seen("[script] get integer nil invalid page name") && nd.spool_n == 2 &&
          st_seen("[script] bad nil nil nil nil invalid destination");
     st_message(&nd, "flood", NULL);

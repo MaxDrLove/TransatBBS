@@ -5,7 +5,7 @@
 # TransatBBS
 
 **A peer-to-peer bulletin board for slow or noisy links — down to plain Morse telegraph lines.**
-Relay offices pass traffic from line to line; light pages and Lua scripts make a small web without Internet.
+Relay offices pass traffic from line to line, and **G7 hubs** make one station per country; light pages and Lua scripts make a small web without Internet.
 TRANSAT-MORSE sends traffic as Morse letter groups with Reed-Solomon FEC (keyed lines, CW, or telegrams on paper).
 TRANSAT-VISION sends pictures and motion video down to 25 bit/s.
 One C11 file, POSIX only. Encrypted, authenticated, priority-scheduled, crash-tolerant spool.
@@ -20,6 +20,7 @@ One C11 file, POSIX only. Encrypted, authenticated, priority-scheduled, crash-to
 [**⬇ Download**](https://github.com/MaxDrLove/TransatBBS/releases/latest) ·
 [Quick start](#quick-start) ·
 [Relay offices](#relay-offices-and-routed-messages) ·
+[G7 hubs](#g7-hub-network-one-station-per-country) ·
 [Light pages](#light-pages-a-small-web-on-a-slow-link) ·
 [Scripts](#station-scripts-in-lua) ·
 [TRANSAT-MORSE](#transat-morse-when-only-telegraph-lines-are-left) ·
@@ -57,6 +58,7 @@ cc -std=c11 -O2 -pthread -Wall -Wextra -o transat_bbs transat_bbs.c
 | 🚦 **Priority scheduler** | 4 levels; an unacknowledged frame blocks equal or lower priorities, a higher priority slips in between |
 | 💾 **Persistent spool** | `data_ID/spool/*.frm`, reloaded at start-up, deleted on authenticated ACK |
 | 🏤 **Relay offices** | routed messages (`mail @na Hello`, `alert @* …`) with origin, destination and hop limit; an office runs one process per line and takes custody of traffic hop by hop (`--forward`) |
+| 🌍 **Multi-country hubs** | a hub is one station name over several lines (`--dir`): the reference **G7 network** joins Ottawa, Washington, London, Paris, Berlin, Rome and Tokyo over six lines; a message typed at a hub leaves on the line that leads there; `.time g7` gives the local time of every hub; text in any language (UTF-8) |
 | 🧭 **Direction-bound keys** | `--peer ID`: each direction has its own keys, so a frame or an ACK cannot be reflected; replay window kept on disk; 5-letter key check covering both station names |
 | 🗝️ **Sealed keys, encrypted storage** | `--gen-key F --seal`: key file protected by a passphrase (PBKDF2); logs, received files and hand-offs are then encrypted on disk; `read` and `export` show them |
 | 📄 **Light pages** | a small web without Internet: pages of at most 4096 bytes in a ten-line markup, fetched or pushed over the slow link (`page get @na`), and a local browser view (`--web PORT`, no JavaScript) |
@@ -65,7 +67,7 @@ cc -std=c11 -O2 -pthread -Wall -Wextra -o transat_bbs transat_bbs.c
 | 📻 **TRANSAT-MORSE** | Morse telegraph lines: paced Morse text (`--morse WPM`); a keyed DC loop through RTS/CTS with an adaptive decoder; telegrams on paper. 17-byte M-frames, MORSE-32 letters, Reed-Solomon over GF(32), paper keys |
 | 🖼️ **TRANSAT-VISION** | progressive images (thumbnail in one 29-byte chunk, then 6 refinement passes) and motion video (changed 8×8 blocks only), adaptive frame size and quality |
 | 🖥️ **Console UI** | boxed colour menu, numeric shortcuts, raw-mode line editor (UTF-8, Ctrl-U/W/D), status panel, image previews in the terminal |
-| 🌐 **Web demonstrator** | [index.html](https://maxdrlove.github.io/TransatBBS/): simulator (two stations or a **relay office**, serial or Morse line), frame inspector, **webcam test of TRANSAT-VISION**, **Morse tab** (sidetone, FEC on a noisy line, telegram decoder, paper and sealed keys), light-page viewer, **guided demos** for every tab, annotated C source, self-tests. Works offline; the JavaScript core is byte-for-byte interoperable with the C program |
+| 🌐 **Web demonstrator** | [index.html](https://maxdrlove.github.io/TransatBBS/): simulator (two stations or a **relay office**, serial or Morse line), a **G7 hubs** tab with a live map of the seven-country network, frame inspector, **webcam test of TRANSAT-VISION**, **Morse tab** (sidetone, FEC on a noisy line, telegram decoder, paper and sealed keys), light-page viewer, **guided demos** for every tab, annotated C source, self-tests. Works offline; the JavaScript core is byte-for-byte interoperable with the C program |
 | ✅ **Tested** | RFC 8439 / FIPS 180-4 / RFC 4231 / RFC 7914 vectors, the primitives cross-checked against OpenSSL, end-to-end suite (binary, Morse, paper, keyed line, relay office, serial pseudo-terminals, vault, pages, scripts), pseudo-terminal console tests, ASan+UBSan fuzzing, JS↔C interop — on Linux x86-64, Linux ARM64, macOS and Windows in CI |
 
 ## Quick start
@@ -77,6 +79,7 @@ cc -std=c11 -O2 -pthread -Wall -Wextra -o transat_bbs transat_bbs.c
 3. Type `2` then a message in one window; it appears in the other one. Try `9` → `test` for the motion video, then `vision show` on the other side.
 4. **`demo-morse.cmd`** does the same over a simulated **20-WPM Morse telegraph line** with miscopied letters: type `4 Line 7 cut` and watch the letter groups go out, Reed-Solomon repair them, and the ACK come back.
 5. **`demo-relay.cmd`** opens two stations joined by a **relay office** (four windows). In the `eu` window type `mail @na Hello across the office`.
+6. **`demo-g7.cmd`** opens the **G7 hub network**: seven countries, twelve windows. In the `G7 jp Tokyo` window type `mail @it Greetings from Tokyo`, or `.time g7`.
 
 The Windows build is a Cygwin build: `transat_bbs.exe` needs only the bundled `cygwin1.dll` (LGPLv3, see `CYGWIN-LICENSE.txt`). Windows Terminal gives the best display.
 
@@ -120,7 +123,7 @@ Two computers over a serial cable (or two USB adapters and a null-modem cable):
 
 ```text
 +============================================================================+
-|  TransatBBS V1.3  -  peer-to-peer BBS for slow or noisy links              |
+|  TransatBBS V1.4  -  peer-to-peer BBS for slow or noisy links              |
 |  node eu  |  server 127.0.0.1:9000  |  9600 baud  |  noise 0/10000         |
 |  peer na  |  key check J4B5A  |  dest none  |  ttl 7  |  forward 0         |
 +----------------------------------------------------------------------------+
@@ -204,7 +207,7 @@ eu> .help
 | `.ignore` / `.ignores` | nothing | List ignored stations with the number of hidden lines. |
 | `.trace [@ID]` | one web-get, prio 2 | Asks for a page named `trace` and prints the round trip when any answer arrives, even "no such page". Without `@ID`, it tests the station at the other end of the line. Works with older v1.3 stations. |
 | `.history [N]` | nothing | Last N received chat lines (default 10, 1 to 100), like `read chat N`. `.unignore` points here for hidden lines. |
-| `.time` | nothing | Local and UTC time, to agree on schedules read over a voice line. |
+| `.time [g7]` | nothing | Local and UTC time, to agree on schedules read over a voice line. `.time g7`: the local time of the seven G7 hubs, daylight saving included. |
 | `.help` | nothing | Every dot command, and which ones use the line. |
 
 `.ignore` is a display filter, not a block or a security control: it never refuses or deletes traffic and
@@ -274,6 +277,67 @@ na: [MAIL] seq=12ba5c32 from eu sent 2026-12-28 02:47:55: Hello across the offic
   [telegram groups](#telegrams-and-paper-keys) verbatim by hand: that needs no key at the office.
 
 Specification: [docs/TRANSAT-NET.md](docs/TRANSAT-NET.md).
+
+## G7 hub network: one station per country
+
+A **hub** is a relay office whose processes share **one station name**: one process per international line, all
+started with the same `--node`, each with its own data directory (`--dir`). Whatever line a message comes in on,
+the hub is a single address. The reference network joins the **G7** countries with six lines in a tree, so there
+is exactly one way between two hubs and a broadcast reaches every hub once:
+
+```text
+   ca Ottawa ─┐                 ┌─ de Berlin
+              us Washington ─── uk London ─── fr Paris
+   jp Tokyo ──┘                 └─ it Rome
+```
+
+Paris has three lines, so three processes. Each `--forward` names the sibling that leads to a country, and the
+entry without a list is the default route, toward the transatlantic line:
+
+```sh
+./transat_bbs --node fr --peer uk --dir data_fr-uk --client 127.0.0.1:9103 --key-file uk-fr.key --forward de=data_fr-de --forward it=data_fr-it
+./transat_bbs --node fr --peer de --dir data_fr-de --server 9104 --key-file fr-de.key --forward it=data_fr-it --forward data_fr-uk
+./transat_bbs --node fr --peer it --dir data_fr-it --server 9105 --key-file fr-it.key --forward de=data_fr-de --forward data_fr-uk
+```
+
+`tools/g7.sh` writes the twelve command lines of the whole network on one computer (TCP 127.0.0.1:9100-9105), and
+starts them in tmux; on Windows, `demo-g7.cmd` opens them in twelve windows:
+
+```sh
+tools/g7.sh keys            # us-uk.key, us-ca.key, us-jp.key, uk-fr.key, fr-de.key, fr-it.key
+tools/g7.sh cmd fr          # the three command lines of the Paris hub
+tools/g7.sh tmux            # the whole network: one tmux window per hub, one pane per line
+```
+
+```text
+jp> mail @it こんにちは、東京から Greetings from Tokyo
+us: [relay] seq=6f1c0a2e mail from jp to it: handed to data_us-uk/outbox, ttl 6
+uk: [relay] seq=0b8e44d1 mail from jp to it: handed to data_uk-fr/outbox, ttl 5
+fr: [relay] seq=5a01c3f7 mail from jp to it: handed to data_fr-it/outbox, ttl 4
+it: [MAIL] seq=2d9e7b10 from jp sent 2026-12-28 15:04:31: こんにちは、東京から Greetings from Tokyo
+fr> mail @jp Sent from the Berlin line          (typed in data_fr-de)
+fr: [relay] mail for jp handed to data_fr-uk/outbox (the line that leads there), ttl 7
+fr> .time g7
+fr: [time] G7 hubs at 2026-12-28 14:05 UTC
+fr: [time] ca Ottawa     Mon 2026-12-28 09:05 EST
+fr: [time] jp Tokyo      Mon 2026-12-28 23:05 JST
+```
+
+- **Type anywhere.** A routed message typed at any process of a hub leaves on the line that leads to its
+  destination: the process hands it to its sibling, with the full hop limit. `@*` goes on every line of the hub.
+- **Answers come back on the line the request left on.** `page get @de` typed at `data_fr-uk` is answered in
+  `data_fr-de/web/`; `.trace @jp` refuses to start from a process whose line does not lead to Tokyo, and names
+  the one to use.
+- **Any language.** Text is UTF-8 end to end: French, German, Italian, Japanese… The console, the logs and the
+  web gateway show it as sent; only control characters are escaped.
+- **Real lines.** In the field each international line is a serial line, a radio modem or a Morse circuit: replace
+  `--server`/`--client` with `--serial DEVICE` (and `--morse WPM` for a telegraph line) on both ends. Each line key
+  goes to the two hubs of that line only.
+- A hub with several lines needs v1.4.0 or later (`--dir`, hand-off of what is typed there, `.time g7`). A station
+  with one line, such as Ottawa, can run any v1.3 release.
+
+Try it in the browser: the [**G7 hubs** tab](https://maxdrlove.github.io/TransatBBS/) runs the twelve processes,
+with a map, the local clocks and a guided demo. Specification: [TRANSAT-NET section 4.5](docs/TRANSAT-NET.md#45-hubs).
 
 ## Sealed keys and encrypted storage
 
@@ -604,6 +668,7 @@ opened it keeps working **offline** thanks to a service worker. You can also sav
 - **Guided demos** — every tab has a "▶ Guided demo" that runs it step by step with a caption, and a
   **full tour** chains them.
 - **Simulator** — stations with the same console, menu and scheduler as the C program, on a serial-like line or a **Morse telegraph line**, with a simulated clock, line speed and noise. Two stations, or two stations joined by a **relay office**. Replay and reflection attacks to try, light pages with a viewer.
+- **G7 hubs** — the seven-country network of twelve processes on a live map: watch frames cross the lines, type at any hub, read the local clocks, follow a guided demo in six languages.
 - **Vision** — TRANSAT-VISION with your **webcam**, the test card or an image: source and receiver side by side, changed-block overlay, live bit rate, losses, quality and pass progress.
 - **Morse** — compose a message and **hear it** as Morse, watch Reed-Solomon repair a noisy line, **decode received telegrams**, generate and import **paper keys**, seal a key with a passphrase: everything a field operator needs, in the browser.
 - **Frames** — every frame on the wire, decoded field by field, with CRC/HMAC verdicts; routing headers, hand-off entries and page parts.
@@ -617,7 +682,8 @@ make selftest       # RFC 8439, FIPS 180-4, RFC 4231, RFC 7914, CRC, LZ77, frame
                     # WEB and SCRIPT vectors
 make test           # end-to-end: messages, files, noise, spool reload, garbage, VISION, Morse line with
                     # noise, paper telegrams and keys, keyed (OOK) line, peer binding, relay office, replay
-                    # window, serial port on pseudo-terminals, vault, light pages, web gateway, scripts
+                    # window, serial port on pseudo-terminals, vault, light pages, web gateway, scripts,
+                    # and the G7 hub network with twelve processes
 make console-test   # the console in a pseudo-terminal (raw mode, UTF-8, colours)
 make fuzz           # receive path under ASan + UBSan (frames, VISION, Morse, routing, hand-offs, vault files,
                     # page parts, HTTP requests)
@@ -674,6 +740,10 @@ Reed-Solomon FEC, keyed lines, telegrams, paper keys, half-duplex timing).
 keys and encrypted storage, light pages with a local web gateway, Lua scripts, serial-line tests and `--line-test`,
 the primitives cross-checked against OpenSSL. Every finding of the [audit](docs/AUDIT.md) is closed or mitigated.
 
+**Done in V1.4:** multi-country hubs (one station name over several lines, `--dir`), messages typed at a hub
+handed to the line that leads there, the reference G7 network (`tools/g7.sh`, `demo-g7.cmd`, the G7 hubs tab) and
+`.time g7`.
+
 **Next — robustness:** persistent incoming-transfer state and temp-file cleanup; buffered non-blocking I/O with
 read timeouts; unique file names and storage limits; letter interleaving against long noise bursts; ITA2/Baudot
 teleprinter line mode; end-to-end sealing so that relay offices cannot read routed traffic.
@@ -694,7 +764,8 @@ third_party/lua/         Lua 5.4.9 (MIT), unmodified, for the optional script en
 tests/                   loopback.sh, console.sh + pty_drive.c, fuzz.c, interop.js, crypto_diff.js +
                          crypto_harness.c, ptypair.c and modemsim.c (serial port on pseudo-terminals)
 tools/embed.js           embeds the C source and self-test output into index.html
-packaging/windows/       demo.cmd, demo-morse.cmd, demo-relay.cmd and README.txt of the Windows zip
+tools/g7.sh              the G7 hub network on one computer: line keys, command lines, tmux launcher
+packaging/windows/       demo.cmd, demo-morse.cmd, demo-relay.cmd, demo-g7.cmd and README.txt of the Windows zip
 assets/                  social preview and icons
 .github/workflows/       CI and release builds
 ```

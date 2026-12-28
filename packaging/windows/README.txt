@@ -2,7 +2,7 @@ TransatBBS for Windows
 ======================
 
 Peer-to-peer BBS for slow or noisy links, with TRANSAT-MORSE (Morse telegraph
-lines, telegrams on paper), TRANSAT-NET (relay offices, routed messages),
+lines, telegrams on paper), TRANSAT-NET (relay offices, routed messages, G7 hubs),
 TRANSAT-VAULT (sealed keys, encrypted storage), TRANSAT-WEB (light pages, a
 small web without Internet), Lua scripts and TRANSAT-VISION (progressive
 images and 8x8 motion video). Project page and live web demo (also in this folder:
@@ -23,6 +23,9 @@ Quick start
    them). A short mail takes about a minute on the line.
 5. Double-click demo-relay.cmd for two stations joined by a relay office
    (four windows). In the eu window type: mail @na Hello across the office
+6. Double-click demo-g7.cmd for the G7 hub network: seven countries (ca us uk
+   fr de it jp), six lines, twelve windows, one per line of each hub. In the
+   "G7 jp Tokyo" window type: mail @it Greetings from Tokyo   or   .time g7
 
 Manual use (Command Prompt or PowerShell, in this folder):
   transat_bbs.exe --selftest
@@ -57,6 +60,10 @@ Stations, relay offices and stored data (V1.3):
   export NAME PATH        write a received file in clear
   resync                  forget the replay window (the other station was
                           reinstalled and its frames are rejected as replays)
+Hubs (V1.4): one station name over several lines, one process per line,
+  each with its own data directory: --node fr --peer uk --dir data_fr-uk ...
+  A message typed at any process of a hub leaves on the line that leads to
+  its destination. .time g7 prints the local time of the seven G7 hubs.
 See docs\TRANSAT-NET.md and docs\TRANSAT-VAULT.md.
 
 Light pages and scripts (V1.3):
