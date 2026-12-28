@@ -1,9 +1,9 @@
 /*
- * TransatBBS V1.1 -- peer-to-peer BBS prototype for slow or noisy links
+ * TransatBBS V1.2 -- peer-to-peer BBS prototype for slow or noisy links
  *
  * C11 + POSIX, no third-party package. Two stations only, local TCP test
- * link or 8N1 serial line. The V1.1 protocol is NOT compatible with the
- * V1 draft (version byte 0x11).
+ * link, 8N1 serial line, Morse telegraph line or paper telegrams. The V1.1
+ * wire protocol is NOT compatible with the V1 draft (version byte 0x11).
  *
  * Build:
  *   cc -std=c11 -O2 -pthread -Wall -Wextra -o transat_bbs transat_bbs.c
@@ -30,6 +30,16 @@
  * lost frames, adaptive quality and frame size from the measured errors).
  *   ./transat_bbs ... then in the console: vision test | vision image F.pgm
  *   ./transat_bbs --vision-encode photo.ppm out.pgm --baud 50
+ *
+ * TRANSAT-MORSE (sections 18-19, docs/TRANSAT-MORSE.md): the spooled V1.1
+ * frames leave a Morse line as compact M-frames (no length, no timestamp,
+ * 8-byte tag) spelled with the 32 quickest Morse characters, protected by
+ * Reed-Solomon RS(31,25) over GF(32) and sent as 5-letter groups "= ... +".
+ * Text line (--morse WPM), keyed line (--ook over TCP, --keying on serial
+ * modem lines) or no line at all (--paper: printed telegrams, "copy").
+ *   ./transat_bbs --node eu --server 9001 --morse 20 --noise 150 --key-file secret.key
+ *   ./transat_bbs --node eu --paper --key-file secret.key
+ *   ./transat_bbs --key-print secret.key        (paper key sheet)
  *
  * PROTOTYPE: hand-written cryptography, not audited, no certified
  * security. See the known limitations in the documentation.
@@ -105,6 +115,9 @@
 #define FILE_MAX        (200u * 1024u)                 /* 200 KiB */
 #define FILE_MAX_BLOCKS (FILE_MAX / FILE_BLOCK)        /* 800 */
 #define FILE_NAME_MAX   64
+#define SPOOL_MAX_FRAMES 4096u                         /* spool quota */
+#define SPOOL_MAX_BYTES  (4u * 1024u * 1024u)
+#define M32_ALPHABET    "ETIANSMURDHWKGVFLB5OPXCZ46JYQ372"   /* TRANSAT-MORSE letters */
 
 /* Field offsets in the header */
 #define OFF_VERSION 2
@@ -474,8 +487,9 @@ static size_t lz77_compress(const uint8_t *in, size_t n, uint8_t *out, size_t ca
     return op;
 }
 
-/* 0 if the stream yields exactly 'expect' bytes, -1 if malformed */
-static int lz77_decompress(const uint8_t *in, size_t n, uint8_t *out, size_t expect)
+/* Decompresses until the input is exhausted, at most cap bytes.
+ * Returns the output length, or -1 if malformed. */
+static long lz77_inflate(const uint8_t *in, size_t n, uint8_t *out, size_t cap)
 {
     size_t ip = 0, op = 0;
     while (ip < n) {
@@ -486,15 +500,21 @@ static int lz77_decompress(const uint8_t *in, size_t n, uint8_t *out, size_t exp
                 size_t dist = (((size_t)in[ip] << 4) | (size_t)(in[ip + 1] >> 4)) + 1;
                 size_t len = (size_t)(in[ip + 1] & 15u) + LZ_MIN;
                 ip += 2;
-                if (dist > op || len > expect - op) return -1;
+                if (dist > op || len > cap - op) return -1;
                 for (size_t i = 0; i < len; i++, op++) out[op] = out[op - dist];
             } else {
-                if (op >= expect) return -1;
+                if (op >= cap) return -1;
                 out[op++] = in[ip++];
             }
         }
     }
-    return op == expect ? 0 : -1;
+    return (long)op;
+}
+
+/* 0 if the stream yields exactly 'expect' bytes, -1 if malformed */
+static int lz77_decompress(const uint8_t *in, size_t n, uint8_t *out, size_t expect)
+{
+    return lz77_inflate(in, n, out, expect) == (long)expect ? 0 : -1;
 }
 
 /* ====================================================================
@@ -506,6 +526,9 @@ typedef struct {
     uint8_t mac[KEY_LEN];
     uint8_t venc[KEY_LEN];          /* TRANSAT-VISION compact frames */
     uint8_t vmac[KEY_LEN];
+    uint8_t menc[KEY_LEN];          /* TRANSAT-MORSE M-frames */
+    uint8_t mmac[KEY_LEN];
+    char    kc[6];                  /* TRANSAT-MORSE key check code, 5 letters */
 } keys_t;
 
 typedef struct {
@@ -519,7 +542,7 @@ enum { FR_OK = 0, FR_CRC, FR_MAC };
 /* Simple SHA-256 derivation with domain separation.
  * The two V1.1 labels are wire constants kept verbatim (they are French
  * words): changing them would break interoperability. The TRANSAT-VISION
- * labels give the compact image frames keys of their own. */
+ * and TRANSAT-MORSE labels give the compact frames keys of their own. */
 static void derive_one(const char *label, const uint8_t psk[KEY_LEN], uint8_t out[KEY_LEN])
 {
     sha256_ctx c;
@@ -535,6 +558,14 @@ static void keys_derive(const uint8_t psk[KEY_LEN], keys_t *k)
     derive_one("TRANSAT-BBS/1.1/authentification", psk, k->mac);
     derive_one("TRANSAT-VISION/1/encryption", psk, k->venc);
     derive_one("TRANSAT-VISION/1/authentication", psk, k->vmac);
+    derive_one("TRANSAT-MORSE/1/encryption", psk, k->menc);
+    derive_one("TRANSAT-MORSE/1/authentication", psk, k->mmac);
+    uint8_t d[KEY_LEN];
+    derive_one("TRANSAT-MORSE/1/key-check", psk, d);
+    uint32_t v = get_be32(d);                /* first 25 bits = 5 MORSE-32 letters */
+    for (int i = 0; i < 5; i++) k->kc[i] = M32_ALPHABET[(v >> (27 - 5 * i)) & 31u];
+    k->kc[5] = '\0';
+    secure_zero(d, sizeof d);
 }
 
 /* Builds a complete frame into out (MAX_FRAME bytes). Returns its size. */
@@ -660,6 +691,7 @@ static uint32_t test_rng(uint32_t *s)   /* deterministic xorshift32 for the test
 }
 
 static int vision_selftest(void);       /* section 16 */
+static int morse_selftest(void);        /* section 18 */
 
 static int selftest(void)
 {
@@ -667,7 +699,7 @@ static int selftest(void)
     uint8_t out[1200], buf[1200], key[64], msg[256];
     size_t n;
 
-    printf("TransatBBS V1.1 -- self-tests\n");
+    printf("TransatBBS V1.2 -- self-tests\n");
 
     fail += check("CRC32(\"123456789\") = cbf43926",
                   crc32_ieee((const uint8_t *)"123456789", 9) == 0xCBF43926u);
@@ -785,6 +817,7 @@ static int selftest(void)
     }
 
     fail += vision_selftest();
+    fail += morse_selftest();
 
     printf("%s: %d failure(s)\n", fail ? "FAILURE" : "SUCCESS", fail);
     return fail;
@@ -794,7 +827,7 @@ static int selftest(void)
  * 9. Node state, console and logs
  * ==================================================================== */
 
-enum link_mode { MODE_NONE, MODE_SERVER, MODE_CLIENT, MODE_SERIAL };
+enum link_mode { MODE_NONE, MODE_SERVER, MODE_CLIENT, MODE_SERIAL, MODE_PAPER };
 
 typedef struct spool_item {
     struct spool_item *next;
@@ -805,6 +838,7 @@ typedef struct spool_item {
     unsigned tries;
     double   sent_at;      /* end of transmission, monotonic clock */
     double   rto;          /* retransmission timeout */
+    double   mair;         /* Morse airtime of the frame (s), 0 = not computed yet */
     uint8_t  frame[];      /* complete frame, already encrypted */
 } spool_item_t;
 
@@ -822,7 +856,37 @@ typedef struct {
     unsigned long tx_frames, tx_retrans, tx_acks, tx_bytes;
     unsigned long rx_frames, rx_bytes, rx_acks, rx_crc, rx_mac, rx_malformed, rx_dup, rx_orphans;
     unsigned long rx_vframes;
+    unsigned long m_fixed, m_erased, m_blocks_lost, m_bad, m_timeouts;   /* TRANSAT-MORSE */
 } stats_t;
+
+/* --------------------------------------------------------------------
+ * TRANSAT-MORSE state (codec in section 18, line in section 19)
+ * -------------------------------------------------------------------- */
+
+#define M_MAX_SYM   2400u           /* letters of one frame, parity included */
+#define M_TEXT_MAX  8192u           /* wire text of one frame, noise included */
+#define M_ECHO_MAX  72u             /* received text kept for the console */
+
+typedef struct {                    /* text parser, spec section 5 */
+    bool     open, overflow, has_pend;
+    size_t   n;                     /* normalised symbols stored */
+    uint8_t  sym[M_MAX_SYM], era[M_MAX_SYM];
+    uint8_t  cur[6], cur_era[6];    /* group being read: first 6 symbols, real length */
+    size_t   cur_len;
+    uint8_t  pend[6], pend_era[6];  /* last closed group (maybe the last one) */
+    size_t   pend_len;
+    double   last_in;
+    char     echo[M_ECHO_MAX + 1];  /* text received since '=' (start only) */
+    size_t   echo_len;
+    bool     echo_cut, echo_space;
+} mparse_t;
+
+typedef struct {                    /* keyed-line (OOK) timing decoder */
+    double   nominal, dit, t_last;
+    bool     down, word_done, stuck, pat_bad;
+    char     pat[8];
+    unsigned plen;
+} ook_t;
 
 /* --------------------------------------------------------------------
  * TRANSAT-VISION state (codec in section 16, streams in section 17)
@@ -948,6 +1012,17 @@ typedef struct {
     double         vest_sent, vest_lost, vest_bytes;   /* vision data frames, losses reported by the peer */
     vtx_t          vtx;
     vrx_t          vrx;
+    unsigned       wpm;                /* TRANSAT-MORSE speed (also for the paper estimates) */
+    bool           morse, ook;         /* Morse line; keyed line (TCP 0x31/0x30 or modem lines) */
+    int            key_line, sense_line;   /* TIOCM_* bits, 0 = none */
+    bool           sense_invert, sense_level;
+    size_t         spool_n, spool_bytes;
+    double         m_last_act;         /* last received Morse activity (listen before talk) */
+    mparse_t       mp, pp;             /* line parser, paper ("copy") parser */
+    ook_t          ook_rx;
+    bool           copy_hint;
+    unsigned long  m_txn;              /* own transmissions (echo filter) */
+    unsigned       key_line_name, sense_line_name;  /* 1 CTS 2 DSR 3 DCD 4 RTS 5 DTR */
 } node_t;
 
 /* TRANSAT-VISION entry points (sections 16 and 17) */
@@ -960,6 +1035,29 @@ static void vision_close(node_t *n);
 static void vision_status(const node_t *n);
 static void cmd_vision(node_t *n, const char *arg);
 static int vision_encode_tool(node_t *n, const char *in, const char *out);
+
+/* TRANSAT-MORSE entry points (sections 18 and 19) */
+static int morse_link_send(node_t *n, const uint8_t *frame, size_t len);
+static void morse_rx_bytes(node_t *n, const uint8_t *b, size_t len);
+static void morse_tick(node_t *n);
+static bool morse_busy(const node_t *n);
+static double morse_rto_base(node_t *n, spool_item_t *it);
+static void morse_link_up(node_t *n);
+static void morse_queued(node_t *n, const spool_item_t *it);
+static void morse_status(const node_t *n);
+static double morse_item_air(const node_t *n, const spool_item_t *it, size_t *letters);
+static void cmd_telegram(node_t *n, const char *arg);
+static void cmd_copy(node_t *n, const char *text);
+static void key_release(void);
+static int tool_tg_encode(const char *key_file, char *const *a);
+static int tool_tg_decode(const char *key_file);
+static int tool_key_print(const char *path);
+static int tool_key_import(const char *path);
+static void morse_line_desc(const node_t *n, char *out, size_t cap);
+static double morse_dit(unsigned wpm);
+
+static int g_key_fd = -1;           /* serial keying: line to release on exit */
+static int g_key_bit;
 
 static volatile sig_atomic_t g_quit;
 
@@ -1031,6 +1129,8 @@ static const menu_entry_t MENU[] = {
     { '8', "help",     "",              "show this menu",                 "",       NULL },
     { '9', "vision",   "<image|video>", "progressive photo, 8x8 motion video", "shared",
       "image F.pgm, video SRC, test, show or stop" },
+    { 't', "telegram", "[seq]",         "print queued frames as Morse telegrams", "paper", NULL },
+    { 'r', "copy",     "<= groups +>",  "type in a received telegram",    "paper",  "the groups, from = to +" },
     { '0', "quit",     "",              "stop the node (spool is kept)",  "",       NULL },
 };
 #define MENU_N (sizeof MENU / sizeof MENU[0])
@@ -1140,7 +1240,8 @@ static const char *msg_color(const char *m)
         { "[retrans]",   "\033[33m" },      { "[rx] HMAC", "\033[1;31m" },
         { "[rx]",        "\033[33m" },      { "[error]",   "\033[1;31m" },
         { "[console]",   "\033[33m" },      { "[stop]",    "\033[1m" },
-        { "[vision]",    "\033[1;96m" },
+        { "[vision]",    "\033[1;96m" },    { "[morse]",   "\033[1;93m" },
+        { "[paper]",     "\033[93m" },
     };
     if (*m == '\a') m++;
     for (size_t i = 0; i < sizeof tab / sizeof tab[0]; i++)
@@ -1311,6 +1412,7 @@ static void die(const char *fmt, ...) PRINTF_LIKE(1, 2);
 static void die(const char *fmt, ...)
 {
     va_list ap;
+    key_release();
     con_restore();
     fputs("transat_bbs: ", stderr);
     va_start(ap, fmt);
@@ -1329,7 +1431,31 @@ static void sanitize_display(const uint8_t *in, size_t n, char *out, size_t cap)
     out[j] = '\0';
 }
 
-/* Append-only text log (not durable: no fsync, see limitations) */
+/* Log text: control characters, DEL and backslash escaped (\xHH, \\) so
+ * that printing a log never sends escape sequences to a terminal.
+ * out needs 4 * n + 1 bytes. */
+static void log_escape(const uint8_t *in, size_t n, char *out, size_t cap)
+{
+    static const char hx[] = "0123456789abcdef";
+    size_t j = 0;
+    for (size_t i = 0; i < n && j + 5 <= cap; i++) {
+        uint8_t c = in[i];
+        if (c == '\\') {
+            out[j++] = '\\';
+            out[j++] = '\\';
+        } else if (c < 0x20 || c == 0x7F) {
+            out[j++] = '\\';
+            out[j++] = 'x';
+            out[j++] = hx[c >> 4];
+            out[j++] = hx[c & 15];
+        } else {
+            out[j++] = (char)c;
+        }
+    }
+    out[j] = '\0';
+}
+
+/* Append-only text log, durable (fsync) before returning */
 static void log_line(const node_t *n, const char *file, const char *fmt, ...) PRINTF_LIKE(3, 4);
 static void log_line(const node_t *n, const char *file, const char *fmt, ...)
 {
@@ -1347,6 +1473,7 @@ static void log_line(const node_t *n, const char *file, const char *fmt, ...)
     vfprintf(f, fmt, ap);
     va_end(ap);
     fputc('\n', f);
+    if (fflush(f) != 0 || fsync(fileno(f)) != 0) con("[error] log %s: %s", path, strerror(errno));
     fclose(f);
 }
 
@@ -1441,12 +1568,24 @@ static void spool_insert(node_t *n, spool_item_t *it)
     while (*pp && (*pp)->seq < it->seq) pp = &(*pp)->next;
     it->next = *pp;
     *pp = it;
+    n->spool_n++;
+    n->spool_bytes += it->len;
+}
+
+static bool spool_room(const node_t *n, size_t frames, size_t bytes)
+{
+    return n->spool_n + frames <= SPOOL_MAX_FRAMES && n->spool_bytes + bytes <= SPOOL_MAX_BYTES;
 }
 
 /* Encrypts, stores durably, then queues. Returns the item or NULL. */
 static spool_item_t *spool_add(node_t *n, uint8_t type, const uint8_t *plain, size_t plen)
 {
     uint8_t frame[MAX_FRAME], nonce[NONCE_LEN];
+    if (!spool_room(n, 1, FRAME_OVERHEAD + plen)) {
+        con("[spool] full (%zu frame(s), %zu B; limits %u frames, %u B): frame refused",
+            n->spool_n, n->spool_bytes, SPOOL_MAX_FRAMES, SPOOL_MAX_BYTES);
+        return NULL;
+    }
     if (random_bytes(nonce, sizeof nonce) != 0) die("randomness unavailable (/dev/urandom)");
     uint32_t seq = seq_alloc(n);
     size_t len = frame_encode(&n->keys, type, type_prio(type), seq, (uint32_t)time(NULL),
@@ -1476,6 +1615,8 @@ static spool_item_t *spool_take(node_t *n, uint32_t seq)
         if ((*pp)->seq == seq) {
             spool_item_t *it = *pp;
             *pp = it->next;
+            n->spool_n--;
+            n->spool_bytes -= it->len;
             spool_path(n, seq, path);
             unlink(path);
             return it;
@@ -1590,16 +1731,19 @@ static void link_set_up(node_t *n, int fd, const char *desc)
     n->rxlen = 0;
     n->last_rx = now_mono();
     con("[link] %s", desc);
+    if (n->morse) morse_link_up(n);
 }
 
 /* In-flight frames will be retransmitted after reconnection */
 static void link_close(node_t *n, const char *why)
 {
+    if (n->link_fd >= 0 && n->link_fd == g_key_fd) key_release();
     if (n->link_fd >= 0) close(n->link_fd);
     n->link_fd = -1;
     if (n->link_up) con("[link] lost (%s)", why);
     n->link_up = false;
     n->rxlen = 0;
+    n->mp.open = false;
     for (spool_item_t *it = n->spool; it; it = it->next) it->in_flight = false;
     n->next_connect = now_mono() + 3.0;
 }
@@ -1736,12 +1880,17 @@ static void serial_open(node_t *n)
 }
 
 /* Simulated transmit noise: one flipped bit in 'noise' bytes out of 10000 (xorshift64*) */
+static uint32_t xs_rand(uint64_t *s)
+{
+    uint64_t x = *s;
+    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+    *s = x;
+    return (uint32_t)((x * 0x2545F4914F6CDD1DULL) >> 32);
+}
+
 static uint32_t noise_rand(node_t *n)
 {
-    uint64_t x = n->noise_state;
-    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
-    n->noise_state = x;
-    return (uint32_t)((x * 0x2545F4914F6CDD1DULL) >> 32);
+    return xs_rand(&n->noise_state);
 }
 
 static void apply_noise(node_t *n, uint8_t *buf, size_t len)
@@ -1798,6 +1947,7 @@ static int link_send(node_t *n, const uint8_t *frame, size_t len)
 {
     uint8_t buf[MAX_FRAME];
     if (!n->link_up || len > sizeof buf) return -1;
+    if (n->morse) return morse_link_send(n, frame, len);
     memcpy(buf, frame, len);
     apply_noise(n, buf, len);
     return link_write(n, buf, len);
@@ -1820,15 +1970,19 @@ static void transmit(node_t *n, spool_item_t *it)
      * gentle backoff (x1.25 per retry, capped at 2 x base): on a dedicated
      * point-to-point link, losses come from noise, not from congestion. */
     double base = 1.5 + 2.5 * (frame_time(n, it->len) + frame_time(n, FRAME_OVERHEAD));
+    if (n->morse) base = morse_rto_base(n, it);
     double rto = base;
     for (unsigned k = 1; k < it->tries && rto < 2.0 * base; k++) rto *= 1.25;
     it->rto = rto < 2.0 * base ? rto : 2.0 * base;
+    /* Morse: random factor 1.00 to 1.25 so that the two stations never stay in step */
+    if (n->morse) it->rto *= 1.0 + (double)(noise_rand(n) % 10000u) / 40000.0;
     it->sent_at = now_mono();
 }
 
 static void scheduler_tick(node_t *n)
 {
     if (!n->link_up) return;
+    if (n->morse && morse_busy(n)) return;              /* half duplex: listen before talk */
 
     for (int p = 0; p < NPRIO; p++) {
         for (spool_item_t *it = n->spool; it; it = it->next) {
@@ -1836,7 +1990,7 @@ static void scheduler_tick(node_t *n)
             con("[retrans] seq=%08" PRIx32 " %s p%u, attempt %u",
                 it->seq, type_name(it->type), it->prio, it->tries + 1);
             transmit(n, it);
-            if (!n->link_up || g_quit) return;
+            if (!n->link_up || g_quit || n->morse) return;
         }
     }
 
@@ -1993,7 +2147,7 @@ static void file_block(node_t *n, const uint8_t *p, size_t len)
         con("[file] invalid block %u, ignored", idx);
         return;
     }
-    if (pwrite(f->fd, p + 6, dlen, (off_t)idx * FILE_BLOCK) != (ssize_t)dlen) {
+    if (pwrite(f->fd, p + 6, dlen, (off_t)idx * FILE_BLOCK) != (ssize_t)dlen || fsync(f->fd) != 0) {
         con("[file] write %s: %s, transfer abandoned", f->part_path, strerror(errno));
         file_close(n);
         return;
@@ -2055,6 +2209,13 @@ static void file_end(node_t *n, const uint8_t *p, size_t len)
         if (lstat(final, &st) != 0 && rename(f->part_path, final) == 0) placed = true;
     }
     if (placed) {
+        char dpath[48];
+        snprintf(dpath, sizeof dpath, "%s/files", n->dir);
+        int dfd = open(dpath, O_RDONLY);                /* the new name, durably (best effort) */
+        if (dfd >= 0) {
+            fsync(dfd);
+            close(dfd);
+        }
         con("[file] %s received, SHA256 ok -> %s", f->name, final);
         log_line(n, "files.log", "%s %" PRIu32 " B sha256=%s", final, f->size, hex);
     } else {
@@ -2065,24 +2226,57 @@ static void file_end(node_t *n, const uint8_t *p, size_t len)
     file_close(n);
 }
 
-static void show_text(node_t *n, const frame_hdr_t *h, const uint8_t *p, size_t len)
+static void show_text(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const uint8_t *p, size_t len)
 {
-    const char *label = "MAIL", *file = "inbox.log";
-    char disp[MAX_RAW + 1], when[24];
-    switch (h->type) {
+    const char *label = "MAIL", *file = "inbox.log", *how = "sent";
+    char disp[MAX_RAW + 1], when[24], esc[4 * MAX_RAW + 1];
+    switch (type) {
     case T_BULLETIN: label = "BULLETIN"; file = "bulletins.log"; break;
     case T_ALERT:    label = "ALERT";    file = "alerts.log";    break;
     case T_ALIVE:    label = "ALIVE";    file = "registry.log";  break;
     case T_CHAT:     label = "CHAT";     file = "chat.log";      break;
     default: break;
     }
+    if (ts == 0) {                      /* M-frames carry no timestamp: reception time */
+        ts = (uint32_t)time(NULL);
+        how = "received";
+    }
     sanitize_display(p, len, disp, sizeof disp);
-    fmt_time(h->ts, when);
-    if (h->type == T_ALERT)
-        con("\a!!! ALERT !!! seq=%08" PRIx32 " sent %s: %s", h->seq, when, disp);
+    log_escape(p, len, esc, sizeof esc);
+    fmt_time(ts, when);
+    if (type == T_ALERT)
+        con("\a!!! ALERT !!! seq=%08" PRIx32 " %s %s: %s", seq, how, when, disp);
     else
-        con("[%s] seq=%08" PRIx32 " sent %s: %s", label, h->seq, when, disp);
-    log_line(n, file, "seq=%08" PRIx32 " sent=%s %.*s", h->seq, when, (int)len, (const char *)p);
+        con("[%s] seq=%08" PRIx32 " %s %s: %s", label, seq, how, when, disp);
+    log_line(n, file, "seq=%08" PRIx32 " %s=%s %s", seq, how, when, esc);
+}
+
+/* Duplicate (its ACK was lost): true if already delivered */
+static bool rx_duplicate(node_t *n, uint8_t type, uint32_t seq)
+{
+    if (!dedup_seen(n, seq)) return false;
+    n->st.rx_dup++;
+    con("[rx] duplicate seq=%08" PRIx32 " (%s), acknowledged again", seq, type_name(type));
+    return true;
+}
+
+/* Shared by the binary link, the Morse line and the paper telegrams: the
+ * content is shown and written durably; the caller then acknowledges.
+ * ts = 0: no sender timestamp (TRANSAT-MORSE). */
+static void rx_deliver(node_t *n, uint8_t type, uint32_t seq, uint32_t ts, const uint8_t *p, size_t len, bool opened)
+{
+    if (!opened) {
+        n->st.rx_malformed++;
+        con("[rx] seq=%08" PRIx32 ": decompression failed, frame ignored", seq);
+    } else {
+        switch (type) {
+        case T_FILE_META:  file_meta(n, p, len);  break;
+        case T_FILE_BLOCK: file_block(n, p, len); break;
+        case T_FILE_END:   file_end(n, p, len);   break;
+        default:           show_text(n, type, seq, ts, p, len); break;
+        }
+    }
+    dedup_add(n, seq);
 }
 
 static void handle_frame(node_t *n, const uint8_t *b, const frame_hdr_t *h)
@@ -2093,25 +2287,11 @@ static void handle_frame(node_t *n, const uint8_t *b, const frame_hdr_t *h)
         handle_ack(n, h->seq);
         return;
     }
-    if (dedup_seen(n, h->seq)) {                        /* lost ACK: acknowledge again */
-        n->st.rx_dup++;
-        con("[rx] duplicate seq=%08" PRIx32 " (%s), acknowledged again", h->seq, type_name(h->type));
-        send_ack(n, h->seq);
-        return;
+    if (!rx_duplicate(n, h->type, h->seq)) {
+        bool ok = frame_open(&n->keys, b, h, plain) == 0;
+        rx_deliver(n, h->type, h->seq, h->ts ? h->ts : 1u, plain, h->rawlen, ok);
     }
-    if (frame_open(&n->keys, b, h, plain) != 0) {
-        n->st.rx_malformed++;
-        con("[rx] seq=%08" PRIx32 ": decompression failed, frame ignored", h->seq);
-    } else {
-        switch (h->type) {
-        case T_FILE_META:  file_meta(n, plain, h->rawlen);  break;
-        case T_FILE_BLOCK: file_block(n, plain, h->rawlen); break;
-        case T_FILE_END:   file_end(n, plain, h->rawlen);   break;
-        default:           show_text(n, h, plain, h->rawlen); break;
-        }
-    }
-    dedup_add(n, h->seq);
-    send_ack(n, h->seq);       /* before any durable write: known V1.1 limitation */
+    send_ack(n, h->seq);       /* after the durable writes (logs, file blocks) */
 }
 
 /* Stream parsing: find AA 55 (BBS frame) or A5 5A (TRANSAT-VISION frame),
@@ -2177,6 +2357,20 @@ static void rx_process(node_t *n)
 
 static void link_read(node_t *n)
 {
+    if (n->morse) {
+        uint8_t b[512];
+        ssize_t r = read(n->link_fd, b, sizeof b);
+        if (r > 0) {
+            n->st.rx_bytes += (unsigned long)r;
+            n->last_rx = now_mono();
+            morse_rx_bytes(n, b, (size_t)r);
+        } else if (r == 0) {
+            if (n->mode != MODE_SERIAL) link_close(n, "closed by peer");
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            link_close(n, strerror(errno));
+        }
+        return;
+    }
     size_t off = n->rxlen;
     if (off >= sizeof n->rx) off = n->rxlen = 0;     /* never: rx_process keeps less than one frame */
     ssize_t r = read(n->link_fd, &n->rx[off], sizeof n->rx - off);
@@ -2195,7 +2389,7 @@ static void link_read(node_t *n)
 /* Silence in the middle of a frame (corrupted length): skip one byte */
 static void rx_gap_check(node_t *n)
 {
-    if (!n->link_up || n->rxlen == 0) return;
+    if (!n->link_up || n->rxlen == 0 || n->morse) return;
     if (now_mono() - n->last_rx < 2.0 + frame_time(n, 64)) return;
     memmove(n->rx, n->rx + 1, n->rxlen - 1);
     n->rxlen--;
@@ -2213,9 +2407,11 @@ static void mode_desc(const node_t *n, char *out, size_t cap)
     case MODE_SERVER: snprintf(out, cap, "server 127.0.0.1:%s", n->port); break;
     case MODE_CLIENT: snprintf(out, cap, "client %s:%s", n->host, n->port); break;
     case MODE_SERIAL: snprintf(out, cap, "serial %s", n->serial_dev); break;
+    case MODE_PAPER:  snprintf(out, cap, "paper telegrams, no line"); break;
     default:          snprintf(out, cap, "?"); break;
     }
 }
+
 
 /* Menu shown at start-up and by "help" or "8" */
 static void cmd_help(const node_t *n)
@@ -2224,10 +2420,18 @@ static void cmd_help(const node_t *n)
     mode_desc(n, desc, sizeof desc);
     prompt_hide();
     box_rule('=');
-    box_text(A_TITLE, "  TransatBBS V1.1  -  peer-to-peer BBS for slow or noisy links");
-    snprintf(line, sizeof line, "  node %s  |  %s  |  %u baud  |  noise %u/10000",
-             n->id, desc, n->baud, n->noise);
-    box_text(A_BOLD, line);
+    box_text(A_TITLE, "  TransatBBS V1.2  -  peer-to-peer BBS for slow or noisy links");
+    if (n->morse || n->mode == MODE_PAPER) {
+        snprintf(line, sizeof line, "  node %s  |  %s  |  key check %s", n->id, desc, n->keys.kc);
+        box_text(A_BOLD, line);
+        line[0] = line[1] = ' ';
+        morse_line_desc(n, line + 2, sizeof line - 2);
+        box_text(A_BOLD, line);
+    } else {
+        snprintf(line, sizeof line, "  node %s  |  %s  |  %u baud  |  noise %u/10000",
+                 n->id, desc, n->baud, n->noise);
+        box_text(A_BOLD, line);
+    }
     box_rule('-');
     for (size_t i = 0; i < MENU_N; i++) {
         const menu_entry_t *e = &MENU[i];
@@ -2260,11 +2464,12 @@ static void cmd_status(const node_t *n)
              n->link_up ? "connected" : "disconnected", desc, n->next_seq);
     box_row("link", n->link_up ? A_OK : A_BAD, v);
     double ber = link_byte_error(n);
-    if (ber < 0) snprintf(v, sizeof v, "%u baud 8N1 | noise %u/10000 | measured errors: n/a", n->baud, n->noise);
+    if (n->morse || n->mode == MODE_PAPER) morse_status(n);
+    else if (ber < 0) snprintf(v, sizeof v, "%u baud 8N1 | noise %u/10000 | measured errors: n/a", n->baud, n->noise);
     else snprintf(v, sizeof v, "%u baud 8N1 | noise %u/10000 | measured byte errors %.2f%%",
                   n->baud, n->noise, ber * 100.0);
-    box_row("line", "", v);
-    snprintf(v, sizeof v, "%u frame(s) [p0=%u p1=%u p2=%u p3=%u] in %s/spool",
+    if (!n->morse && n->mode != MODE_PAPER) box_row("line", "", v);
+    snprintf(v, sizeof v, "%u frame(s) [p0 Z=%u p1 O=%u p2 P=%u p3 R=%u] in %s/spool",
              total, cnt[0], cnt[1], cnt[2], cnt[3], n->dir);
     box_row("spool", "", v);
     for (const spool_item_t *it = n->spool; it; it = it->next) {
@@ -2319,7 +2524,10 @@ static void cmd_text(node_t *n, uint8_t type, const char *text)
     else
         con("[spool] %s seq=%08" PRIx32 " p%u queued: %zu B, frame %u B",
             type_name(type), it->seq, it->prio, len, it->len);
-    log_line(n, "sent.log", "%s seq=%08" PRIx32 " %s", type_name(type), it->seq, text);
+    char esc[4 * MAX_TEXT + 1];
+    log_escape((const uint8_t *)text, len, esc, sizeof esc);
+    log_line(n, "sent.log", "%s seq=%08" PRIx32 " %s", type_name(type), it->seq, esc);
+    if (n->morse || n->mode == MODE_PAPER) morse_queued(n, it);
 }
 
 /* Metadata, 256-byte blocks, then end with SHA256, all at priority 3 */
@@ -2376,26 +2584,41 @@ static void cmd_file(node_t *n, const char *path)
     sanitize_filename(path, strlen(path), name);
     unsigned nb = (unsigned)((size + FILE_BLOCK - 1) / FILE_BLOCK);
     size_t nl = strlen(name);
+    size_t need = (size_t)nb * (FRAME_OVERHEAD + 6 + FILE_BLOCK) + 2 * FRAME_OVERHEAD + 11 + nl + 36;
+    if (!spool_room(n, nb + 2u, need)) {               /* all or nothing */
+        con("[file] %s: spool quota exceeded (needs %u frames, up to %zu B; spool holds %zu frame(s), "
+            "%zu B; limits %u frames, %u B)", name, nb + 2u, need, n->spool_n, n->spool_bytes,
+            SPOOL_MAX_FRAMES, SPOOL_MAX_BYTES);
+        free(data);
+        return;
+    }
+    bool est = n->morse || n->mode == MODE_PAPER;
+    double air = 0;
+    size_t letters = 0;
+    spool_item_t *it;
 
     put_be32(pl, id);
     put_be32(pl + 4, (uint32_t)size);
     put_be16(pl + 8, (uint16_t)nb);
     pl[10] = (uint8_t)nl;
     memcpy(pl + 11, name, nl);
-    bool ok = spool_add(n, T_FILE_META, pl, 11 + nl) != NULL;
+    bool ok = (it = spool_add(n, T_FILE_META, pl, 11 + nl)) != NULL;
+    if (ok && est) air += morse_item_air(n, it, &letters);
     for (unsigned i = 0; ok && i < nb; i++) {
         size_t off = (size_t)i * FILE_BLOCK;
         size_t dl = size - off < FILE_BLOCK ? size - off : FILE_BLOCK;
         put_be32(pl, id);
         put_be16(pl + 4, (uint16_t)i);
         memcpy(pl + 6, data + off, dl);
-        ok = spool_add(n, T_FILE_BLOCK, pl, 6 + dl) != NULL;
+        ok = (it = spool_add(n, T_FILE_BLOCK, pl, 6 + dl)) != NULL;
         if (ok) queued++;
+        if (ok && est) air += morse_item_air(n, it, &letters);
     }
     if (ok) {
         put_be32(pl, id);
         memcpy(pl + 4, digest, 32);
-        ok = spool_add(n, T_FILE_END, pl, 36) != NULL;
+        ok = (it = spool_add(n, T_FILE_END, pl, 36)) != NULL;
+        if (ok && est) air += morse_item_air(n, it, &letters);
     }
     free(data);
     if (!ok) {
@@ -2406,6 +2629,11 @@ static void cmd_file(node_t *n, const char *path)
     con("[file] %s: %zu B, meta + %u block(s) + end queued (p3)", name, size, nb);
     con("[file] SHA256 %s", hex);
     log_line(n, "sent.log", "file %s %zu B sha256=%s", name, size, hex);
+    if (est) {
+        con("[morse] file %s: %u frame(s), %zu letters, about %.0f s (%.1f h) at %u WPM", name, nb + 2u,
+            letters, air, air / 3600.0, n->wpm);
+        if (air > 3600.0) con("[morse] warning: more than one hour of Morse for this file");
+    }
 }
 
 /* Runs a menu entry; 'asked' is true when 'arg' answers an "id/cmd> " prompt */
@@ -2430,6 +2658,8 @@ static void run_command(node_t *n, const menu_entry_t *e, const char *arg, bool 
     case '6': cmd_text(n, T_CHAT, arg);       break;
     case '7': cmd_file(n, arg);               break;
     case '9': cmd_vision(n, arg);             break;
+    case 't': cmd_telegram(n, arg);           break;
+    case 'r': cmd_copy(n, arg);               break;
     default:  cmd_help(n);                    break;
     }
 }
@@ -2442,6 +2672,11 @@ static void handle_command(node_t *n, char *line)
     while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t'))
         line[--len] = '\0';
     while (*line == ' ' || *line == '\t') line++;
+    if (g_con.ask && g_con.ask->key == 'r') {           /* copying a telegram, line by line */
+        g_con.ask = NULL;
+        cmd_copy(n, line);
+        return;
+    }
     if (g_con.ask) {
         e = g_con.ask;
         g_con.ask = NULL;
@@ -2449,6 +2684,14 @@ static void handle_command(node_t *n, char *line)
         return;
     }
     if (!*line) return;
+    if (line[0] == '=') {                               /* a pasted telegram */
+        cmd_copy(n, line);
+        return;
+    }
+    if (!strncmp(line, "NR ", 3) || !strncmp(line, "ACK NR ", 7) || !strncmp(line, "TRANSAT PAPER KEY", 17)) {
+        con("[paper] telegram header line, not needed: type or paste the groups from = to +");
+        return;
+    }
     char *arg = strchr(line, ' ');
     if (arg) {
         *arg++ = '\0';
@@ -2496,28 +2739,47 @@ static void con_service(node_t *n)
 
 static void usage(void)
 {
-    fputs("TransatBBS V1.1 -- peer-to-peer BBS for slow or noisy links\n"
+    fputs("TransatBBS V1.2 -- peer-to-peer BBS for slow or noisy links\n"
           "Usage:\n"
-          "  transat_bbs --node ID (--server PORT | --client HOST:PORT | --serial DEVICE)\n"
+          "  transat_bbs --node ID (--server PORT | --client HOST:PORT | --serial DEVICE | --paper)\n"
           "              --key-file secret.key [--baud N] [--noise N] [--vision-size WxH] [--no-color]\n"
+          "              [--morse WPM [--ook | --keying rts|dtr [--sense cts|dsr|dcd] [--sense-invert]]]\n"
           "  transat_bbs --gen-key secret.key\n"
           "  transat_bbs --vision-encode IN.pgm OUT.pgm [--baud N] [--noise N] [--vision-size WxH]\n"
+          "  transat_bbs --key-file F --tg-encode TYPE SEQ SALT TEXT | --tg-decode\n"
+          "  transat_bbs --key-print F | --key-import F\n"
           "  transat_bbs --selftest\n"
           "Options:\n"
           "  --node ID        identifier [A-Za-z0-9_-]{1,16}, data in data_ID/\n"
           "  --server PORT    TCP listen on 127.0.0.1 only\n"
           "  --client H:P     TCP connection to the server\n"
           "  --serial DEVICE  8N1 serial port, e.g. /dev/ttyUSB0\n"
+          "  --paper          no line: frames leave as printed telegrams (telegram) and\n"
+          "                   arrive typed in (copy)\n"
           "  --baud N         simulated (TCP) or real (serial) rate, default 1200 (TCP: 25..115200)\n"
-          "  --noise N        corrupted bytes per 10000 sent (0..10000), default 0\n"
+          "  --noise N        corrupted bytes per 10000 sent (0..10000), default 0;\n"
+          "                   Morse line: letters dropped, changed or added per 10000\n"
           "  --key-file F     pre-shared key: exactly 32 random bytes\n"
+          "  --morse WPM      TRANSAT-MORSE line, 5..200 words per minute: Morse text\n"
+          "                   (letters paced at WPM) with Reed-Solomon FEC\n"
+          "  --ook            with --server/--client: keyed line simulation, one byte per\n"
+          "                   key transition (0x31 down, 0x30 up), timing decoder\n"
+          "  --keying L       with --serial: key the line with RTS or DTR (a real key/tone keyer)\n"
+          "  --sense L        with --keying: line read for reception, CTS (default), DSR or DCD\n"
+          "  --sense-invert   the sensed line is active low\n"
           "  --vision-size WxH size of the TRANSAT-VISION images sent, default 64x48 (max 128x96)\n"
           "  --no-color       no ANSI colours (the NO_COLOR variable does the same)\n"
           "  --gen-key F      create a new random 32-byte key file (mode 0600) and exit\n"
           "  --vision-encode I O  progressive coding of image I offline: bytes, airtime and\n"
           "                   error per pass, O = the image the receiver ends with\n"
-          "  --selftest       RFC 8439, FIPS 180-4, RFC 4231, CRC, LZ77, frame and VISION vectors\n"
+          "  --tg-encode TYPE SEQ SALT TEXT  print the Morse wire text of one frame\n"
+          "                   (TYPE mail|bulletin|alert|alive|chat|ack, SEQ hex, SALT 8 hex)\n"
+          "  --tg-decode      decode Morse wire text from stdin, one result line per frame\n"
+          "  --key-print F    print key F as a paper key sheet (Morse groups with FEC)\n"
+          "  --key-import F   read a paper key sheet from stdin into the new key file F\n"
+          "  --selftest       RFC 8439, FIPS 180-4, RFC 4231, CRC, LZ77, frame, VISION, MORSE vectors\n"
           "Console: 1-9/0 or names; 9 = vision image F.pgm | video SRC | test | show | stop\n"
+          "  t = telegram [seq], r = copy (= groups +): paper telegrams, in every mode\n"
           "  video SRC reads a stream of PGM/PPM frames, e.g. a FIFO fed by a webcam:\n"
           "  mkfifo cam.fifo\n"
           "  ffmpeg -f v4l2 -i /dev/video0 -vf fps=2,scale=-2:120,format=gray -f image2pipe -c:v pgm -y cam.fifo\n",
@@ -2534,9 +2796,8 @@ static unsigned long parse_num(const char *opt, const char *v, unsigned long lo,
     return x;
 }
 
-static void load_key(const char *path, keys_t *k)
+static void read_key_raw(const char *path, uint8_t psk[KEY_LEN])
 {
-    uint8_t psk[KEY_LEN];
     struct stat st;
     int fd = open(path, O_RDONLY);
     if (fd < 0) die("key %s: %s", path, strerror(errno));
@@ -2548,6 +2809,12 @@ static void load_key(const char *path, keys_t *k)
         fprintf(stderr, "transat_bbs: warning: %s is readable by group or others (chmod 600)\n", path);
     if (read(fd, psk, KEY_LEN) != (ssize_t)KEY_LEN) die("cannot read key %s", path);
     close(fd);
+}
+
+static void load_key(const char *path, keys_t *k)
+{
+    uint8_t psk[KEY_LEN];
+    read_key_raw(path, psk);
     keys_derive(psk, k);
     secure_zero(psk, sizeof psk);
 }
@@ -2565,22 +2832,25 @@ static void gen_key(const char *path)
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) die("key %s: %s", path, strerror(errno));
     bool ok = write(fd, psk, KEY_LEN) == (ssize_t)KEY_LEN && fsync(fd) == 0;
+    keys_t k;
+    keys_derive(psk, &k);
     secure_zero(psk, sizeof psk);
     if (close(fd) != 0 || !ok) {
         unlink(path);
         die("cannot write key %s", path);
     }
-    printf("32-byte key written to %s (mode 0600).\n"
-           "Copy it to the other station out of band and never publish it.\n", path);
+    printf("32-byte key written to %s (mode 0600), key check %s.\n"
+           "Copy it to the other station out of band and never publish it.\n", path, k.kc);
+    secure_zero(&k, sizeof k);
 }
 
 int main(int argc, char **argv)
 {
     static node_t node;
     node_t *n = &node;
-    const char *key_file = NULL, *venc_in = NULL, *venc_out = NULL;
-    char path[48];
-    bool no_color = false;
+    const char *key_file = NULL, *venc_in = NULL, *venc_out = NULL, *keying = NULL, *sense = NULL;
+    char path[48], **tg_enc = NULL;
+    bool no_color = false, tg_dec = false, paper = false;
 
     n->baud = 1200;
     n->listen_fd = -1;
@@ -2599,6 +2869,25 @@ int main(int argc, char **argv)
             gen_key(argv[i + 1]);
             return 0;
         }
+        if (!strcmp(a, "--key-print") || !strcmp(a, "--key-import")) {
+            if (i + 1 >= argc) die("%s: file name expected", a);
+            return !strcmp(a, "--key-print") ? tool_key_print(argv[i + 1]) : tool_key_import(argv[i + 1]);
+        }
+        if (!strcmp(a, "--tg-encode")) {
+            if (i + 4 >= argc) die("--tg-encode: TYPE SEQ SALT TEXT expected");
+            tg_enc = argv + i + 1;
+            i += 4;
+            continue;
+        }
+        if (!strcmp(a, "--tg-decode")) { tg_dec = true; continue; }
+        if (!strcmp(a, "--ook")) { n->ook = true; continue; }
+        if (!strcmp(a, "--sense-invert")) { n->sense_invert = true; continue; }
+        if (!strcmp(a, "--paper")) {
+            if (n->mode != MODE_NONE) die("only one mode among --server, --client, --serial, --paper");
+            n->mode = MODE_PAPER;
+            paper = true;
+            continue;
+        }
         if (!strcmp(a, "--vision-encode")) {
             if (i + 2 >= argc) die("--vision-encode: IN.pgm OUT.pgm expected");
             venc_in = argv[++i];
@@ -2613,7 +2902,7 @@ int main(int argc, char **argv)
                 die("--node: identifier [A-Za-z0-9_-]{1,16} expected");
             memcpy(n->id, v, l + 1);
         } else if (!strcmp(a, "--server") || !strcmp(a, "--client") || !strcmp(a, "--serial")) {
-            if (n->mode != MODE_NONE) die("only one mode among --server, --client, --serial");
+            if (n->mode != MODE_NONE) die("only one mode among --server, --client, --serial, --paper");
             if (!strcmp(a, "--server")) {
                 n->mode = MODE_SERVER;
                 snprintf(n->port, sizeof n->port, "%lu", parse_num(a, v, 1, 65535));
@@ -2643,15 +2932,49 @@ int main(int argc, char **argv)
             n->noise = (unsigned)parse_num(a, v, 0, 10000);
         } else if (!strcmp(a, "--key-file")) {
             key_file = v;
+        } else if (!strcmp(a, "--morse")) {
+            n->wpm = (unsigned)parse_num(a, v, 5, 200);
+            n->morse = true;
+        } else if (!strcmp(a, "--keying")) {
+            keying = v;
+        } else if (!strcmp(a, "--sense")) {
+            sense = v;
         } else {
             usage();
             die("unknown option: %s", a);
         }
     }
     if (venc_in) return vision_encode_tool(n, venc_in, venc_out);
+    if (tg_enc || tg_dec) {
+        if (!key_file) die("--tg-encode and --tg-decode need --key-file");
+        return tg_enc ? tool_tg_encode(key_file, tg_enc) : tool_tg_decode(key_file);
+    }
     if (!n->id[0] || n->mode == MODE_NONE || !key_file) {
         usage();
-        die("--node, a mode (--server, --client or --serial) and --key-file are required");
+        die("--node, a mode (--server, --client, --serial or --paper) and --key-file are required");
+    }
+    if (paper && (n->ook || keying || sense || n->sense_invert)) die("--paper has no line: --ook and --keying are not used");
+    if (paper && !n->wpm) n->wpm = 20;                  /* --morse WPM only sets the airtime estimates */
+    if (paper) n->morse = false;
+    if ((n->ook || keying || sense || n->sense_invert) && !n->morse)
+        die("--ook, --keying, --sense and --sense-invert need --morse WPM");
+    if (n->ook && n->mode == MODE_SERIAL) die("--ook simulates a keyed line over TCP; on --serial use --keying rts|dtr");
+    if (keying && n->mode != MODE_SERIAL) die("--keying needs --serial (use --ook over TCP)");
+    if ((sense || n->sense_invert) && !keying) die("--sense and --sense-invert need --keying");
+    if (keying) {
+#if defined(TIOCMGET) && defined(TIOCMBIS) && defined(TIOCMBIC) && defined(TIOCM_RTS) && defined(TIOCM_DTR) && \
+    defined(TIOCM_CTS) && defined(TIOCM_DSR) && defined(TIOCM_CAR)
+        if (!strcmp(keying, "rts"))      { n->key_line = TIOCM_RTS; n->key_line_name = 4; }
+        else if (!strcmp(keying, "dtr")) { n->key_line = TIOCM_DTR; n->key_line_name = 5; }
+        else die("--keying: rts or dtr expected");
+        if (!sense || !strcmp(sense, "cts")) { n->sense_line = TIOCM_CTS; n->sense_line_name = 1; }
+        else if (!strcmp(sense, "dsr"))      { n->sense_line = TIOCM_DSR; n->sense_line_name = 2; }
+        else if (!strcmp(sense, "dcd"))      { n->sense_line = TIOCM_CAR; n->sense_line_name = 3; }
+        else die("--sense: cts, dsr or dcd expected");
+        n->ook = true;
+#else
+        die("--keying: modem control lines (TIOCMGET/TIOCMBIS) are not available on this system");
+#endif
     }
     if (n->mode == MODE_SERIAL && baud_to_speed(n->baud) == B0)
         die("--baud %u: unsupported serial speed (50, 75, 110, 150, 200, 300, 1200, 9600...)", n->baud);
@@ -2676,6 +2999,7 @@ int main(int argc, char **argv)
     sigaction(SIGTERM, &sa, NULL);
     sa.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &sa, NULL);
+    atexit(key_release);
 
     con_init(n->id, no_color);
     cmd_help(n);
@@ -2687,7 +3011,7 @@ int main(int argc, char **argv)
         struct pollfd pf[4];
         int np = 0, i_in = -1, i_link = -1, i_lst = -1, i_vid = -1;
 
-        if (!n->link_up && n->mode != MODE_SERVER && now_mono() >= n->next_connect) {
+        if (!n->link_up && n->mode != MODE_SERVER && n->mode != MODE_PAPER && now_mono() >= n->next_connect) {
             if (n->mode == MODE_CLIENT) tcp_connect(n);
             else serial_open(n);
             if (!n->link_up) n->next_connect = now_mono() + 3.0;
@@ -2704,7 +3028,14 @@ int main(int argc, char **argv)
             pf[np].fd = n->vtx.fd; pf[np].events = POLLIN; pf[np].revents = 0; i_vid = np++;
         }
 
-        int r = poll(pf, (nfds_t)np, 100);
+        int wait_ms = 100;
+        if (n->morse && n->ook && n->link_up) {              /* keyed line: gap timers, sense polling */
+            double dit_ms = 1000.0 * morse_dit(n->wpm);
+            wait_ms = (int)(n->mode == MODE_SERIAL ? dit_ms / 10 : dit_ms / 4);
+            if (wait_ms < 2) wait_ms = 2;
+            if (wait_ms > (n->mode == MODE_SERIAL ? 20 : 100)) wait_ms = n->mode == MODE_SERIAL ? 20 : 100;
+        }
+        int r = poll(pf, (nfds_t)np, wait_ms);
         if (r < 0) {
             if (errno == EINTR) continue;
             die("poll: %s", strerror(errno));
@@ -2720,7 +3051,9 @@ int main(int argc, char **argv)
             con_service(n);
         }
         rx_gap_check(n);
+        morse_tick(n);
     }
+    key_release();
     con_restore();
 
     unsigned left = 0;
@@ -4329,6 +4662,11 @@ static void vision_close(node_t *n)
 static void cmd_vision(node_t *n, const char *arg)
 {
     char word[16];
+    if (n->morse || n->mode == MODE_PAPER) {
+        con("[vision] refused: TRANSAT-VISION needs a binary 8N1 link, not a %s line",
+            n->morse ? "Morse" : "paper");
+        return;
+    }
     size_t wl = strcspn(arg, " ");
     const char *rest = arg + wl;
     while (*rest == ' ') rest++;
@@ -4430,5 +4768,1626 @@ static int vision_encode_tool(node_t *n, const char *in, const char *out)
     bool ok = fwrite(rec.px, 1, npx, f) == npx;
     if (fclose(f) != 0 || !ok) die("cannot write %s", out);
     printf("  receiver image written to %s\n", out);
+    return 0;
+}
+
+/* ====================================================================
+ * 18. TRANSAT-MORSE codec: MORSE-32, Reed-Solomon GF(32), M-frames
+ *     M-frame: type<<4|prio<<2|Z<<1 | seq(4) | ACK: tag(4)
+ *                                            | DATA: salt(4) | cipher | tag(8)
+ *     bytes -> 5-bit letters -> RS(31,25) blocks -> "= GGGGG GGGGG ... +"
+ * ==================================================================== */
+
+#define M_ACK_LEN    9u
+#define M_DATA_MIN   17u
+#define M_MAX_BYTES  1300u          /* more than 2400 letters can carry */
+#define M_BLOCK      31u
+#define M_BLOCK_DATA 25u
+#define M_PARITY     6u
+
+/* Self-test vectors, key = bytes 00..1f (see morse_selftest) */
+#define RS_G_EXPECT    "TBJ7Y74"
+#define RS_P_EXPECT    "6MT2AI"
+#define M_HELLO_EXPECT "= AEEEE ETHEN TEMTE YGS5U HWIQ2 TQVAN MEMLX WKFCP HLJ7U IP4 +\n"
+#define M_ACK_EXPECT   "= 5EEEE ETHRE 5A54R XRULH Z +\n"
+#define M_KC_EXPECT    "MCXYC"
+
+enum { MR_OK = 0, MR_FEC, MR_LENGTH, MR_FORMAT, MR_TAG, MR_LZ77 };
+static const char *const MR_NAME[] = { "ok", "fec", "length", "format", "tag", "lz77" };
+
+static const char *const M32_CODE[32] = {
+    ".", "-", "..", ".-", "-.", "...", "--", "..-", ".-.", "-..", "....", ".--", "-.-", "--.",
+    "...-", "..-.", ".-..", "-...", ".....", "---", ".--.", "-..-", "-.-.", "--..", "....-",
+    "-....", ".---", "-.--", "--.-", "...--", "--...", "..---"
+};
+
+static const struct { char ch; const char *code; } M_EXTRA[] = {
+    { '=', "-...-" }, { '+', ".-.-." }, { '?', "..--.." }, { '0', "-----" }, { '1', ".----" },
+    { '8', "---.." }, { '9', "----." }, { '/', "-..-." }, { '.', ".-.-.-" }, { ',', "--..--" },
+};
+#define M_EXTRA_N (sizeof M_EXTRA / sizeof M_EXTRA[0])
+
+typedef struct { unsigned fixed, erased, lost, bad_block, blocks; } mfec_t;
+
+typedef struct {
+    uint8_t  type, prio, z;
+    uint32_t seq;
+    size_t   len;                   /* plaintext */
+} mframe_t;
+
+static int m32_value(int c)
+{
+    const char *p;
+    if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+    if (c <= 0 || c > 0x7E || !(p = strchr(M32_ALPHABET, c))) return -1;
+    return (int)(p - M32_ALPHABET);
+}
+
+static const char *morse_code_of(int c)
+{
+    int v = m32_value(c);
+    if (v >= 0) return M32_CODE[v];
+    for (size_t i = 0; i < M_EXTRA_N; i++)
+        if (M_EXTRA[i].ch == c) return M_EXTRA[i].code;
+    return NULL;
+}
+
+/* Character of a dit/dah pattern, 0 if unknown */
+static char morse_char_of(const char *pat, size_t len)
+{
+    for (unsigned v = 0; v < 32; v++)
+        if (strlen(M32_CODE[v]) == len && !memcmp(M32_CODE[v], pat, len)) return M32_ALPHABET[v];
+    for (size_t i = 0; i < M_EXTRA_N; i++)
+        if (strlen(M_EXTRA[i].code) == len && !memcmp(M_EXTRA[i].code, pat, len)) return M_EXTRA[i].ch;
+    return 0;
+}
+
+/* Duration in dits, gaps between elements included, letter gap excluded */
+static unsigned morse_dits(const char *code)
+{
+    unsigned d = 0;
+    for (size_t i = 0; code[i]; i++) d += (code[i] == '-' ? 3u : 1u) + (i ? 1u : 0u);
+    return d;
+}
+
+/* Airtime of a wire text in dits: character + letter gap, 4 more per space, 7 per newline */
+static unsigned long morse_text_dits(const char *t, size_t len)
+{
+    unsigned long d = 0;
+    for (size_t i = 0; i < len; i++) {
+        const char *code = morse_code_of((unsigned char)t[i]);
+        if (code) d += morse_dits(code) + 3u;
+        else if (t[i] == ' ') d += 4u;
+        else if (t[i] == '\n') d += 7u;
+    }
+    return d;
+}
+
+static double morse_dit(unsigned wpm)
+{
+    return 1.2 / (double)(wpm ? wpm : 20u);
+}
+
+/* Bytes -> 5-bit values, most significant bit first, zero padding */
+static size_t m32_from_bytes(const uint8_t *b, size_t n, uint8_t *v)
+{
+    size_t L = (8 * n + 4) / 5;
+    for (size_t i = 0; i < L; i++) {
+        unsigned x = 0;
+        for (unsigned k = 0; k < 5; k++) {
+            size_t bit = i * 5 + k;
+            x = (x << 1) | (bit < 8 * n ? (b[bit >> 3] >> (7u - (bit & 7u))) & 1u : 0u);
+        }
+        v[i] = (uint8_t)x;
+    }
+    return L;
+}
+
+/* Returns the byte count, -1 impossible letter count, -2 non-zero padding */
+static long m32_to_bytes(const uint8_t *v, size_t L, uint8_t *b, size_t cap)
+{
+    size_t n = 5 * L / 8;
+    if ((8 * n + 4) / 5 != L || n > cap) return -1;
+    memset(b, 0, n);
+    for (size_t bit = 0; bit < 5 * L; bit++) {
+        unsigned x = (v[bit / 5] >> (4u - bit % 5)) & 1u;
+        if (bit < 8 * n) b[bit >> 3] |= (uint8_t)(x << (7u - (bit & 7u)));
+        else if (x) return -2;
+    }
+    return (long)n;
+}
+
+/* --- GF(32), x^5 + x^2 + 1, alpha = 2 --- */
+
+static uint8_t gf_exp[62], gf_log[32];
+
+static void gf_init(void)
+{
+    static bool done;
+    unsigned x = 1;
+    if (done) return;
+    for (unsigned i = 0; i < 31; i++) {
+        gf_exp[i] = gf_exp[i + 31] = (uint8_t)x;
+        gf_log[x] = (uint8_t)i;
+        x <<= 1;
+        if (x & 32u) x ^= 0x25u;
+    }
+    done = true;
+}
+
+static uint8_t gf_mul(uint8_t a, uint8_t b) { return a && b ? gf_exp[gf_log[a] + gf_log[b]] : 0; }
+static uint8_t gf_inv(uint8_t a) { return gf_exp[(31u - gf_log[a]) % 31u]; }     /* a != 0 */
+static uint8_t gf_alpha(unsigned e) { return gf_exp[e % 31u]; }
+
+static uint8_t gf_eval(const uint8_t *p, unsigned deg, uint8_t x)   /* p[i]: coefficient of x^i */
+{
+    uint8_t r = 0;
+    for (unsigned i = deg + 1; i-- > 0;) r = (uint8_t)(gf_mul(r, x) ^ p[i]);
+    return r;
+}
+
+/* g(x) = (x + a)(x + a^2)...(x + a^6), g[i] = coefficient of x^i */
+static void rs_generator(uint8_t g[M_PARITY + 1])
+{
+    gf_init();
+    memset(g, 0, M_PARITY + 1);
+    g[0] = 1;
+    for (unsigned i = 1; i <= M_PARITY; i++) {
+        uint8_t r = gf_alpha(i);
+        for (unsigned j = i; j > 0; j--) g[j] = (uint8_t)(g[j - 1] ^ gf_mul(g[j], r));
+        g[0] = gf_mul(g[0], r);
+    }
+}
+
+/* Parity p0..p5 = m(x) x^6 mod g(x), p0 = coefficient of x^5 */
+static void rs_parity(const uint8_t *m, size_t k, uint8_t p[M_PARITY])
+{
+    uint8_t g[M_PARITY + 1], reg[M_PARITY] = {0};
+    rs_generator(g);
+    for (size_t j = 0; j < k; j++) {
+        uint8_t fb = (uint8_t)(m[j] ^ reg[M_PARITY - 1]);
+        for (unsigned i = M_PARITY - 1; i > 0; i--) reg[i] = (uint8_t)(reg[i - 1] ^ gf_mul(fb, g[i]));
+        reg[0] = gf_mul(fb, g[0]);
+    }
+    for (unsigned i = 0; i < M_PARITY; i++) p[i] = reg[M_PARITY - 1 - i];
+}
+
+/* S_i = c(a^i), i = 1..6, with c(x) = sum c_j x^(n-1-j); true if any is non-zero */
+static bool rs_syndromes(const uint8_t *c, size_t n, uint8_t s[M_PARITY + 1])
+{
+    bool nz = false;
+    s[0] = 0;
+    for (unsigned i = 1; i <= M_PARITY; i++) {
+        uint8_t a = gf_alpha(i), v = 0;
+        for (size_t j = 0; j < n; j++) v = (uint8_t)(gf_mul(v, a) ^ c[j]);
+        s[i] = v;
+        if (v) nz = true;
+    }
+    return nz;
+}
+
+/* Errors and erasures (2e + f <= 6) in one block of n = k + 6 letters:
+ * Berlekamp-Massey initialised with the erasure locator, Chien search over
+ * the block positions only, Forney. Returns 0 (block corrected) or -1. */
+static int rs_decode(uint8_t *c, size_t n, const uint8_t *era, unsigned *fixed, unsigned *erased)
+{
+    enum { PD = 10 };
+    uint8_t s[M_PARITY + 1], lam[PD] = {1}, b[PD], t[PD], om[M_PARITY], w[M_BLOCK];
+    unsigned f = 0, L, deg = 0, roots = 0, fx = 0;
+    gf_init();
+    if (n < M_PARITY + 1 || n > M_BLOCK) return -1;
+    for (size_t j = 0; j < n; j++) f += era[j] ? 1u : 0u;
+    if (f > M_PARITY) return -1;
+    if (!rs_syndromes(c, n, s)) {
+        *erased += f;
+        return 0;
+    }
+    for (size_t j = 0; j < n; j++) {                    /* Gamma(x) = prod (1 + X_j x) */
+        if (!era[j]) continue;
+        uint8_t X = gf_alpha((unsigned)(n - 1 - j));
+        for (unsigned i = PD - 1; i > 0; i--) lam[i] ^= gf_mul(lam[i - 1], X);
+    }
+    memcpy(b, lam, PD);
+    L = f;
+    for (unsigned r = f + 1; r <= M_PARITY; r++) {
+        uint8_t d = 0;
+        for (unsigned i = 0; i < r; i++) d ^= gf_mul(lam[i], s[r - i]);
+        if (d) {
+            for (unsigned i = 0; i < PD; i++) t[i] = (uint8_t)(lam[i] ^ (i ? gf_mul(d, b[i - 1]) : 0));
+            if (2 * L <= r + f - 1) {
+                uint8_t di = gf_inv(d);
+                L = r + f - L;
+                for (unsigned i = 0; i < PD; i++) b[i] = gf_mul(di, lam[i]);
+            } else {
+                memmove(b + 1, b, PD - 1);
+                b[0] = 0;
+            }
+            memcpy(lam, t, PD);
+        } else {
+            memmove(b + 1, b, PD - 1);
+            b[0] = 0;
+        }
+    }
+    if (2 * L > M_PARITY + f) return -1;               /* 2e + f > 6 */
+    for (unsigned i = 0; i < PD; i++)
+        if (lam[i]) deg = i;
+    for (unsigned i = 0; i < M_PARITY; i++) {           /* Omega = S(x) Lambda(x) mod x^6 */
+        om[i] = 0;
+        for (unsigned j = 0; j <= i; j++) om[i] ^= gf_mul(lam[j], s[i - j + 1]);
+    }
+    memcpy(w, c, n);
+    for (size_t j = 0; j < n; j++) {
+        uint8_t xinv = gf_alpha(31u - (unsigned)(n - 1 - j) % 31u);
+        if (gf_eval(lam, deg, xinv)) continue;
+        roots++;
+        uint8_t dv = 0, xp = 1, x2 = gf_mul(xinv, xinv);   /* Lambda'(x): odd terms */
+        for (unsigned i = 1; i <= deg; i += 2) {
+            dv ^= gf_mul(lam[i], xp);
+            xp = gf_mul(xp, x2);
+        }
+        if (!dv) return -1;
+        uint8_t mag = gf_mul(gf_eval(om, M_PARITY - 1, xinv), gf_inv(dv));
+        w[j] ^= mag;
+        if (!era[j] && mag) fx++;
+    }
+    if (roots != deg || rs_syndromes(w, n, s)) return -1;
+    memcpy(c, w, n);
+    *fixed += fx;
+    *erased += f;
+    return 0;
+}
+
+/* Bytes -> letter stream: blocks of up to 25 data letters, each followed by 6 parity letters */
+static size_t m_fec_encode(const uint8_t *bytes, size_t nb, uint8_t *sym, size_t cap)
+{
+    uint8_t let[M_MAX_SYM];
+    size_t T = 0;
+    if ((8 * nb + 4) / 5 > sizeof let) return 0;
+    size_t L = m32_from_bytes(bytes, nb, let);
+    for (size_t off = 0; off < L; off += M_BLOCK_DATA) {
+        size_t k = L - off < M_BLOCK_DATA ? L - off : M_BLOCK_DATA;
+        if (T + k + M_PARITY > cap) return 0;
+        memcpy(sym + T, let + off, k);
+        rs_parity(let + off, k, sym + T + k);
+        T += k + M_PARITY;
+    }
+    return T;
+}
+
+/* Letter stream (erasures marked in era) -> bytes. Returns an MR_ code. */
+static int m_fec_decode(uint8_t *sym, const uint8_t *era, size_t T, uint8_t *bytes, size_t cap, size_t *nb,
+                        mfec_t *r)
+{
+    uint8_t let[M_MAX_SYM];
+    size_t rem = T % M_BLOCK, L = 0;
+    memset(r, 0, sizeof *r);
+    *nb = 0;
+    if (T == 0 || T > M_MAX_SYM || (rem > 0 && rem <= M_PARITY)) return MR_LENGTH;
+    size_t data = T / M_BLOCK * M_BLOCK_DATA + (rem ? rem - M_PARITY : 0);
+    if ((8 * (5 * data / 8) + 4) / 5 != data) return MR_LENGTH;
+    for (size_t off = 0; off < T;) {
+        size_t n = T - off < M_BLOCK ? T - off : M_BLOCK;
+        r->blocks++;
+        if (rs_decode(sym + off, n, era + off, &r->fixed, &r->erased) != 0) {
+            r->lost++;
+            if (!r->bad_block) r->bad_block = r->blocks;
+        }
+        memcpy(let + L, sym + off, n - M_PARITY);
+        L += n - M_PARITY;
+        off += n;
+    }
+    if (r->lost) return MR_FEC;
+    long got = m32_to_bytes(let, L, bytes, cap);
+    if (got == -2) return MR_FORMAT;
+    if (got < 0) return MR_LENGTH;
+    *nb = (size_t)got;
+    return MR_OK;
+}
+
+static void m_nonce(uint8_t nonce[NONCE_LEN], const uint8_t salt[4], uint32_t seq)
+{
+    memcpy(nonce, salt, 4);
+    put_be32(nonce + 4, seq);
+    memcpy(nonce + 8, "MORS", 4);
+}
+
+/* V1.1 frame (spool or ACK) -> M-frame. Same salt, so every repeat is identical. */
+static size_t mframe_from_v11(const keys_t *k, const uint8_t *f, size_t len, uint8_t *m)
+{
+    frame_hdr_t h;
+    uint8_t tag[MAC_LEN], nonce[NONCE_LEN], body[MAX_RAW];
+    if (len < FRAME_OVERHEAD || frame_header_parse(f, &h) != 0 || len != FRAME_OVERHEAD + h.clen) return 0;
+    m[0] = (uint8_t)(h.type << 4 | type_prio(h.type) << 2);
+    put_be32(m + 1, h.seq);
+    if (h.type == T_ACK) {
+        hmac_sha256(k->mmac, KEY_LEN, m, 5, tag);
+        memcpy(m + 5, tag, 4);
+        return M_ACK_LEN;
+    }
+    if (h.flags & FLAG_LZ77) m[0] |= 0x02u;
+    chacha20_xor(k->enc, 1, f + OFF_NONCE, f + HDR_LEN, body, h.clen);
+    memcpy(m + 5, f + OFF_NONCE, 4);
+    m_nonce(nonce, m + 5, h.seq);
+    chacha20_xor(k->menc, 1, nonce, body, m + 9, h.clen);
+    hmac_sha256(k->mmac, KEY_LEN, m, 9u + h.clen, tag);
+    memcpy(m + 9 + h.clen, tag, 8);
+    secure_zero(body, sizeof body);
+    return M_DATA_MIN + h.clen;
+}
+
+/* Checks, authenticates, decrypts and inflates an M-frame; plain holds MAX_RAW bytes */
+static int mframe_open(const keys_t *k, const uint8_t *m, size_t len, mframe_t *o, uint8_t *plain)
+{
+    uint8_t tag[MAC_LEN], nonce[NONCE_LEN], body[MAX_RAW];
+    memset(o, 0, sizeof *o);
+    if (len == 0) return MR_LENGTH;
+    o->type = m[0] >> 4;
+    o->prio = (m[0] >> 2) & 3u;
+    o->z = (m[0] >> 1) & 1u;
+    if ((m[0] & 1u) || o->type < T_MAIL || o->type > T_ACK || o->prio != type_prio(o->type)) return MR_FORMAT;
+    if (o->type == T_ACK) {
+        if (len != M_ACK_LEN || o->z) return MR_FORMAT;
+        o->seq = get_be32(m + 1);
+        hmac_sha256(k->mmac, KEY_LEN, m, 5, tag);
+        return ct_equal(tag, m + 5, 4) ? MR_OK : MR_TAG;
+    }
+    if (len < M_DATA_MIN) return MR_FORMAT;
+    size_t clen = len - M_DATA_MIN;
+    if (o->z && clen == 0) return MR_FORMAT;
+    if (clen > MAX_RAW) return MR_LENGTH;
+    o->seq = get_be32(m + 1);
+    hmac_sha256(k->mmac, KEY_LEN, m, 9 + clen, tag);
+    if (!ct_equal(tag, m + 9 + clen, 8)) return MR_TAG;
+    m_nonce(nonce, m + 5, o->seq);
+    chacha20_xor(k->menc, 1, nonce, m + 9, body, clen);
+    if (o->z) {
+        long r = lz77_inflate(body, clen, plain, MAX_RAW);
+        secure_zero(body, sizeof body);
+        if (r < 0) return MR_LZ77;
+        o->len = (size_t)r;
+    } else {
+        memcpy(plain, body, clen);
+        secure_zero(body, sizeof body);
+        o->len = clen;
+    }
+    return MR_OK;
+}
+
+/* V1.1 frame -> letters of its M-frame; returns the letter count or 0 */
+static size_t m_frame_symbols(const keys_t *k, const uint8_t *f, size_t len, uint8_t *sym)
+{
+    uint8_t m[M_MAX_BYTES];
+    size_t ml = mframe_from_v11(k, f, len, m);
+    return ml ? m_fec_encode(m, ml, sym, M_MAX_SYM) : 0;
+}
+
+/* "= " + groups of 5 + " +\n"; per_line > 0 wraps every per_line groups (telegrams) */
+static size_t m_wire_text(const uint8_t *sym, size_t T, unsigned per_line, char *out, size_t cap)
+{
+    size_t o = 0;
+    if (T == 0 || cap < T + T / 5 + 8) return 0;
+    out[o++] = '=';
+    out[o++] = ' ';
+    for (size_t i = 0; i < T; i++) {
+        if (i && i % 5 == 0) out[o++] = per_line && (i / 5) % per_line == 0 ? '\n' : ' ';
+        out[o++] = M32_ALPHABET[sym[i] & 31u];
+    }
+    out[o++] = ' ';
+    out[o++] = '+';
+    out[o++] = '\n';
+    out[o] = '\0';
+    return o;
+}
+
+/* --- Text parser (spec section 5) --- */
+
+static void mp_reset(mparse_t *p)
+{
+    p->open = p->overflow = p->has_pend = false;
+    p->n = p->cur_len = p->pend_len = 0;
+    p->echo_len = 0;
+    p->echo[0] = '\0';
+    p->echo_cut = p->echo_space = false;
+}
+
+static void mp_append(mparse_t *p, const uint8_t *v, const uint8_t *e, size_t k)
+{
+    if (p->overflow || p->n + k > M_MAX_SYM) {
+        p->overflow = true;
+        return;
+    }
+    memcpy(p->sym + p->n, v, k);
+    memcpy(p->era + p->n, e, k);
+    p->n += k;
+}
+
+/* A group followed by another one: 5 symbols, or 5 erasures (resynchronisation) */
+static void mp_commit_pend(mparse_t *p)
+{
+    static const uint8_t zero[5] = {0}, ones[5] = {1, 1, 1, 1, 1};
+    if (!p->has_pend) return;
+    if (p->pend_len == 5) mp_append(p, p->pend, p->pend_era, 5);
+    else mp_append(p, zero, ones, 5);
+    p->has_pend = false;
+}
+
+static void mp_end_group(mparse_t *p)
+{
+    if (p->cur_len == 0) return;
+    mp_commit_pend(p);
+    memcpy(p->pend, p->cur, sizeof p->pend);
+    memcpy(p->pend_era, p->cur_era, sizeof p->pend_era);
+    p->pend_len = p->cur_len;
+    p->has_pend = true;
+    p->cur_len = 0;
+}
+
+static void mp_echo(mparse_t *p, char c)
+{
+    if (c == ' ') {
+        p->echo_space = p->echo_len > 0;
+        return;
+    }
+    size_t need = p->echo_space ? 2 : 1;
+    if (p->echo_len + need > M_ECHO_MAX) {
+        p->echo_cut = true;
+        return;
+    }
+    if (p->echo_space) p->echo[p->echo_len++] = ' ';
+    p->echo[p->echo_len++] = c;
+    p->echo[p->echo_len] = '\0';
+    p->echo_space = false;
+}
+
+/* One input character. Returns 1 when '+' closes a frame (p->sym, p->era,
+ * p->n; p->overflow = invalid length), -1 when '=' dropped a partial frame. */
+static int mp_feed(mparse_t *p, int c, double now)
+{
+    if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+    if (c == '=') {
+        bool partial = p->open && (p->n || p->has_pend || p->cur_len);
+        mp_reset(p);
+        p->open = true;
+        p->last_in = now;
+        mp_echo(p, '=');
+        return partial ? -1 : 0;
+    }
+    if (!p->open) return 0;
+    if (c == ' ' || (c >= '\t' && c <= '\r')) {
+        p->last_in = now;
+        mp_end_group(p);
+        mp_echo(p, ' ');
+        return 0;
+    }
+    if (c == '+') {
+        mp_end_group(p);
+        if (!p->has_pend || p->pend_len > 5) p->overflow = true;
+        else mp_append(p, p->pend, p->pend_era, p->pend_len);
+        p->has_pend = false;
+        p->open = false;
+        if (p->n == 0) p->overflow = true;
+        return 1;
+    }
+    if (c < 0x21 || c > 0x7E) return 0;                 /* other control bytes, non-ASCII */
+    int v = m32_value(c);
+    if (p->cur_len < sizeof p->cur) {
+        p->cur[p->cur_len] = (uint8_t)(v < 0 ? 0 : v);
+        p->cur_era[p->cur_len] = v < 0;
+    }
+    if (p->cur_len < 1000) p->cur_len++;
+    p->last_in = now;
+    mp_echo(p, (char)c);
+    return 0;
+}
+
+/* Frame closed by the parser -> M-frame bytes. Returns an MR_ code. */
+static int mp_frame_bytes(mparse_t *p, uint8_t *m, size_t cap, size_t *ml, mfec_t *r)
+{
+    memset(r, 0, sizeof *r);
+    *ml = 0;
+    if (p->overflow) return MR_LENGTH;
+    return m_fec_decode(p->sym, p->era, p->n, m, cap, ml, r);
+}
+
+/* --- Keyed line (OOK) timing decoder --- */
+
+static void ook_init(ook_t *o, unsigned wpm, double now)
+{
+    memset(o, 0, sizeof *o);
+    o->nominal = o->dit = morse_dit(wpm);
+    o->t_last = now;
+    o->word_done = true;
+}
+
+static size_t ook_letter(ook_t *o, char *out)
+{
+    char c = o->pat_bad ? 0 : morse_char_of(o->pat, o->plen);
+    o->plen = 0;
+    o->pat_bad = false;
+    o->word_done = false;
+    *out = c ? c : '?';
+    return 1;
+}
+
+/* Gap timers (letter end, word end) and stuck key. out holds 2 characters. */
+static size_t ook_poll(ook_t *o, double now, char *out)
+{
+    size_t k = 0;
+    double gap = now - o->t_last;
+    if (o->down) {
+        if (!o->stuck && gap > 8.0 * o->dit) {
+            o->stuck = true;
+            o->plen = 0;
+            o->pat_bad = false;
+            o->word_done = false;
+            out[k++] = '?';
+        }
+        return k;
+    }
+    if ((o->plen || o->pat_bad) && gap >= 2.0 * o->dit) k += ook_letter(o, out + k);
+    if (!o->word_done && !o->plen && !o->pat_bad && gap >= 5.0 * o->dit) {
+        out[k++] = ' ';
+        o->word_done = true;
+    }
+    return k;
+}
+
+/* Key transition at 'now'. out holds 2 characters. */
+static size_t ook_edge(ook_t *o, bool down, double now, char *out)
+{
+    size_t k = 0;
+    if (down == o->down) return 0;
+    if (down) {
+        k = ook_poll(o, now, out);
+        o->down = true;
+        o->stuck = false;
+        o->t_last = now;
+        return k;
+    }
+    double mark = now - o->t_last;
+    o->down = false;
+    o->t_last = now;
+    if (o->stuck) {
+        o->stuck = false;
+        return 0;
+    }
+    if (mark > 8.0 * o->dit) {                          /* idle or stuck line */
+        o->plen = 0;
+        o->pat_bad = false;
+        o->word_done = false;
+        out[k++] = '?';
+        return k;
+    }
+    char el = mark < 2.0 * o->dit ? '.' : '-';
+    double est = el == '.' ? mark : mark / 3.0;
+    o->dit += (est - o->dit) / 4.0;
+    if (o->dit < 0.5 * o->nominal) o->dit = 0.5 * o->nominal;
+    if (o->dit > 2.0 * o->nominal) o->dit = 2.0 * o->nominal;
+    if (o->plen < 7) o->pat[o->plen++] = el;
+    else o->pat_bad = true;
+    return 0;
+}
+
+/* --- Simulated Morse noise: per character, whitespace excluded --- */
+
+static size_t m_noise(uint64_t *rng, unsigned rate, const char *in, size_t n, char *out, size_t cap)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < n && o + 3 < cap; i++) {
+        const char *code = morse_code_of((unsigned char)in[i]);
+        if (!code || rate == 0 || xs_rand(rng) % 10000u >= rate) {
+            out[o++] = in[i];
+            continue;
+        }
+        size_t len = strlen(code);
+        unsigned r = xs_rand(rng) % 100u;
+        if (r < 60) {                                   /* one element flipped */
+            char pat[8], c;
+            size_t k = xs_rand(rng) % len;
+            memcpy(pat, code, len);
+            pat[k] = pat[k] == '.' ? '-' : '.';
+            c = morse_char_of(pat, len);
+            out[o++] = c ? c : '?';
+        } else if (r < 80) {
+            out[o++] = '?';
+        } else if (r >= 90 && len > 1) {                /* split in two; 80-89: dropped */
+            size_t k = 1 + xs_rand(rng) % (len - 1);
+            char a = morse_char_of(code, k), b = morse_char_of(code + k, len - k);
+            out[o++] = a ? a : '?';
+            out[o++] = b ? b : '?';
+        }
+    }
+    out[o] = '\0';
+    return o;
+}
+
+/* --- Paper key: psk || CRC-16/CCITT-FALSE, as an M-frame byte string --- */
+
+#define PKEY_LEN (KEY_LEN + 2u)
+
+static size_t paper_key_text(const uint8_t psk[KEY_LEN], char *out, size_t cap, size_t *groups)
+{
+    uint8_t pl[PKEY_LEN], sym[128];
+    memcpy(pl, psk, KEY_LEN);
+    put_be16(pl + KEY_LEN, crc16_ccitt(psk, KEY_LEN));
+    size_t T = m_fec_encode(pl, sizeof pl, sym, sizeof sym);
+    secure_zero(pl, sizeof pl);
+    *groups = (T + 4) / 5;
+    size_t len = m_wire_text(sym, T, 6, out, cap);
+    secure_zero(sym, sizeof sym);
+    return len;
+}
+
+/* Parser frame -> key. Returns an MR_ code (MR_FORMAT: not 34 bytes or bad CRC). */
+static int paper_key_decode(mparse_t *p, uint8_t psk[KEY_LEN], mfec_t *r)
+{
+    uint8_t m[M_MAX_BYTES];
+    size_t ml;
+    int rc = mp_frame_bytes(p, m, sizeof m, &ml, r);
+    if (rc == MR_OK && (ml != PKEY_LEN || crc16_ccitt(m, KEY_LEN) != get_be16(m + KEY_LEN))) rc = MR_FORMAT;
+    if (rc == MR_OK) memcpy(psk, m, KEY_LEN);
+    secure_zero(m, sizeof m);
+    secure_zero(p->sym, sizeof p->sym);
+    return rc;
+}
+
+/* --- Self-tests --- */
+
+/* Feeds a whole text; *got = frames closed; the last one stays in p */
+static unsigned mp_feed_text(mparse_t *p, const char *t, size_t len)
+{
+    unsigned got = 0;
+    for (size_t i = 0; i < len; i++)
+        if (mp_feed(p, (unsigned char)t[i], 0.0) == 1) got++;
+    return got;
+}
+
+/* Wire text -> opened frame; returns an MR_ code */
+static int m_text_open(const keys_t *k, const char *t, size_t len, mframe_t *o, uint8_t *plain, mfec_t *r)
+{
+    static mparse_t p;
+    uint8_t m[M_MAX_BYTES];
+    size_t ml;
+    mp_reset(&p);
+    memset(r, 0, sizeof *r);
+    if (mp_feed_text(&p, t, len) != 1) return MR_LENGTH;
+    int rc = mp_frame_bytes(&p, m, sizeof m, &ml, r);
+    return rc == MR_OK ? mframe_open(k, m, ml, o, plain) : rc;
+}
+
+/* Synthetic keying of a text, timings with +-jitter, through the OOK decoder */
+static size_t ook_synth(const char *t, size_t len, unsigned wpm, unsigned jitter_pct, uint32_t *rng,
+                        char *out, size_t cap)
+{
+    ook_t o;
+    double dit = morse_dit(wpm), now = 1.0;
+    size_t k = 0;
+    char tmp[4];
+    ook_init(&o, wpm, now);
+#define OOK_STEP(units) do { double j_ = 1.0 + ((double)(test_rng(rng) % 2001u) - 1000.0) / 1000.0 * \
+                                 (double)jitter_pct / 100.0; now += (units) * dit * j_; } while (0)
+#define OOK_OUT(nc) do { for (size_t q_ = 0; q_ < (nc) && k + 1 < cap; q_++) out[k++] = tmp[q_]; } while (0)
+    for (size_t i = 0; i < len; i++) {
+        const char *code = morse_code_of((unsigned char)t[i]);
+        if (!code) {
+            OOK_STEP(t[i] == ' ' ? 4.0 : 7.0);
+            continue;
+        }
+        for (size_t e = 0; code[e]; e++) {
+            OOK_OUT(ook_edge(&o, true, now, tmp));
+            OOK_STEP(code[e] == '-' ? 3.0 : 1.0);
+            OOK_OUT(ook_edge(&o, false, now, tmp));
+            OOK_STEP(1.0);
+            OOK_OUT(ook_poll(&o, now, tmp));
+        }
+        OOK_STEP(2.0);
+        OOK_OUT(ook_poll(&o, now, tmp));
+    }
+    now += 20 * dit;
+    OOK_OUT(ook_poll(&o, now, tmp));
+#undef OOK_STEP
+#undef OOK_OUT
+    out[k] = '\0';
+    return k;
+}
+
+static int morse_selftest(void)
+{
+    static const unsigned DITS[32] = { 1, 3, 3, 5, 5, 5, 7, 7, 7, 7, 7, 9, 9, 9, 9, 9,
+                                       9, 9, 9, 11, 11, 11, 11, 11, 11, 11, 13, 13, 13, 13, 13, 15 };
+    static uint8_t sym[M_MAX_SYM];
+    static char txt[M_TEXT_MAX], noisy[M_TEXT_MAX];
+    static mparse_t p;
+    int fail = 0;
+    bool ok = true;
+    uint8_t psk[KEY_LEN], buf[M_MAX_BYTES], plain[MAX_RAW], frame[MAX_FRAME], nonce[NONCE_LEN], v[64];
+    uint32_t rng = 0x4D4F5253u;
+    keys_t k;
+    mframe_t o;
+    mfec_t r;
+    size_t len, T;
+
+    printf("TRANSAT-MORSE\n");
+    gf_init();
+    for (unsigned i = 0; i < 32; i++) {
+        if (morse_dits(M32_CODE[i]) != DITS[i] || m32_value(M32_ALPHABET[i]) != (int)i ||
+            morse_char_of(M32_CODE[i], strlen(M32_CODE[i])) != M32_ALPHABET[i]) ok = false;
+        for (unsigned j = 0; j < i; j++)
+            if (!strcmp(M32_CODE[i], M32_CODE[j])) ok = false;
+    }
+    for (size_t i = 0; i < M_EXTRA_N; i++)
+        if (morse_char_of(M_EXTRA[i].code, strlen(M_EXTRA[i].code)) != M_EXTRA[i].ch ||
+            m32_value(M_EXTRA[i].ch) >= 0) ok = false;
+    for (size_t n = 0; n <= 40 && ok; n++) {
+        uint8_t in[40], back[40];
+        for (size_t i = 0; i < n; i++) in[i] = (uint8_t)test_rng(&rng);
+        size_t L = m32_from_bytes(in, n, v);
+        ok = L == (8 * n + 4) / 5 && m32_to_bytes(v, L, back, sizeof back) == (long)n && !memcmp(in, back, n);
+        if (ok && L && (8 * n) % 5) {                   /* padding bit set -> rejected */
+            v[L - 1] |= 1;
+            ok = m32_to_bytes(v, L, back, sizeof back) == -2;
+        }
+    }
+    ok = ok && m32_to_bytes(v, 3, buf, sizeof buf) == -1;   /* 3 letters: impossible count */
+    fail += check("MORSE-32: table, durations, byte round trips", ok);
+
+    uint8_t g[M_PARITY + 1], cw[M_BLOCK], cw0[M_BLOCK], e0[M_BLOCK] = {0};
+    rs_generator(g);
+    ok = true;
+    for (unsigned i = 1; i <= M_PARITY; i++)
+        if (gf_eval(g, M_PARITY, gf_alpha(i))) ok = false;
+    for (unsigned i = 0; i <= M_PARITY; i++) v[i] = g[M_PARITY - i];
+    for (unsigned i = 0; i <= M_PARITY; i++) txt[i] = M32_ALPHABET[v[i]];
+    txt[M_PARITY + 1] = '\0';
+    fail += check("RS GF(32): g(x) roots a^1..a^6, g = " RS_G_EXPECT, ok && !strcmp(txt, RS_G_EXPECT));
+    for (unsigned i = 0; i < M_BLOCK_DATA; i++) cw[i] = (uint8_t)i;
+    rs_parity(cw, M_BLOCK_DATA, cw + M_BLOCK_DATA);
+    for (unsigned i = 0; i < M_PARITY; i++) txt[i] = M32_ALPHABET[cw[M_BLOCK_DATA + i]];
+    txt[M_PARITY] = '\0';
+    ok = !rs_syndromes(cw, M_BLOCK, buf) && !strcmp(txt, RS_P_EXPECT);
+    for (unsigned i = 0; i < M_BLOCK && ok; i++) {      /* brute force: c(a^j) = 0 for j = 1..6 */
+        for (unsigned j = 1; j <= M_PARITY; j++) {
+            uint8_t s = 0;
+            for (unsigned q = 0; q < M_BLOCK; q++) s ^= gf_mul(cw[q], gf_alpha(j * (M_BLOCK - 1 - q)));
+            if (s) ok = false;
+        }
+    }
+    fail += check("RS(31,25) parity of 0..24 = " RS_P_EXPECT, ok);
+    memcpy(cw0, cw, sizeof cw);
+
+    static const struct { size_t n; unsigned errs, eras; int expect; } RC[] = {
+        { 31, 3, 0, 0 }, { 31, 0, 6, 0 }, { 31, 2, 2, 0 }, { 16, 3, 0, 0 }, { 16, 0, 6, 0 },
+        { 16, 2, 2, 0 }, { 31, 0, 7, -1 }, { 7, 1, 4, 0 },
+    };
+    for (size_t t = 0; t < sizeof RC / sizeof RC[0]; t++) {
+        char name[64];
+        unsigned trials = 50, good = 0;
+        size_t n = RC[t].n;
+        for (unsigned trial = 0; trial < trials; trial++) {
+            uint8_t c[M_BLOCK], ref[M_BLOCK], er[M_BLOCK] = {0};
+            unsigned fx = 0, fe = 0, pos[M_BLOCK], np = 0;
+            for (size_t i = 0; i < n - M_PARITY; i++) ref[i] = (uint8_t)(test_rng(&rng) & 31u);
+            rs_parity(ref, n - M_PARITY, ref + n - M_PARITY);
+            memcpy(c, ref, n);
+            while (np < RC[t].errs + RC[t].eras) {      /* distinct positions */
+                unsigned q = test_rng(&rng) % (unsigned)n, dup = 0;
+                for (unsigned i = 0; i < np; i++) dup |= pos[i] == q;
+                if (!dup) pos[np++] = q;
+            }
+            for (unsigned i = 0; i < np; i++) {
+                if (i < RC[t].errs) c[pos[i]] ^= (uint8_t)(1u + test_rng(&rng) % 31u);
+                else { er[pos[i]] = 1; c[pos[i]] = 0; }
+            }
+            int rc = rs_decode(c, n, er, &fx, &fe);
+            if (RC[t].expect == 0 && rc == 0 && !memcmp(c, ref, n) && fx == RC[t].errs && fe == RC[t].eras) good++;
+            if (RC[t].expect != 0 && rc != 0) good++;
+        }
+        snprintf(name, sizeof name, "RS n=%zu: %u error(s) + %u erasure(s) %s", n, RC[t].errs, RC[t].eras,
+                 RC[t].expect ? "-> failure" : "corrected");
+        fail += check(name, good == trials);
+    }
+    memcpy(cw, cw0, sizeof cw);
+    unsigned fx = 0, fe = 0;
+    ok = rs_decode(cw, M_BLOCK, e0, &fx, &fe) == 0 && fx == 0 && fe == 0;
+    {                                                   /* 4 errors: never silently accepted as 0..24 */
+        uint8_t c[M_BLOCK];
+        memcpy(c, cw0, sizeof c);
+        c[0] ^= 1; c[5] ^= 2; c[10] ^= 3; c[20] ^= 4;
+        int rc = rs_decode(c, M_BLOCK, e0, &fx, &fe);
+        ok = ok && (rc != 0 || memcmp(c, cw0, M_BLOCK) != 0);
+    }
+    fail += check("RS: clean block, 4 errors never give the original", ok);
+
+    for (unsigned i = 0; i < KEY_LEN; i++) psk[i] = (uint8_t)i;
+    keys_derive(psk, &k);
+    memcpy(nonce, "\x01\x02\x03\x04\0\0\0\0\0\0\0\0", NONCE_LEN);
+    len = frame_encode(&k, T_MAIL, type_prio(T_MAIL), 0x2a, 0, nonce, (const uint8_t *)"HELLO", 5, frame);
+    T = m_frame_symbols(&k, frame, len, sym);
+    len = m_wire_text(sym, T, 0, txt, sizeof txt);
+    fail += check("M-frame vector (mail 2a, salt 01020304, HELLO)", len && !strcmp(txt, M_HELLO_EXPECT));
+    ok = m_text_open(&k, txt, len, &o, plain, &r) == MR_OK && o.type == T_MAIL && o.seq == 0x2a && o.z == 0 &&
+         o.len == 5 && !memcmp(plain, "HELLO", 5);
+    fail += check("M-frame opened: mail seq 2a HELLO", ok);
+    len = frame_encode(&k, T_ACK, 0, 0x2a, 12345, nonce, NULL, 0, frame);
+    T = m_frame_symbols(&k, frame, len, sym);
+    len = m_wire_text(sym, T, 0, txt, sizeof txt);
+    fail += check("M-ACK vector (seq 2a), 21 letters", T == 21 && len && !strcmp(txt, M_ACK_EXPECT));
+    ok = m_text_open(&k, txt, len, &o, plain, &r) == MR_OK && o.type == T_ACK && o.seq == 0x2a;
+    txt[2] = txt[2] == 'E' ? 'T' : 'E';                  /* 1 error: corrected */
+    ok = ok && m_text_open(&k, txt, len, &o, plain, &r) == MR_OK && r.fixed == 1;
+    fail += check("M-ACK opened, 1 wrong letter corrected", ok);
+    fail += check("key check of key 00..1f = " M_KC_EXPECT, !strcmp(k.kc, M_KC_EXPECT));
+    {                                                   /* spec section 8: 21-byte mail = 79 letters */
+        const char *m21 = "Qx7#kP2@vL9!wZ4$hT6&m";
+        len = frame_encode(&k, T_MAIL, 2, 1, 0, nonce, (const uint8_t *)m21, 21, frame);
+        T = m_frame_symbols(&k, frame, len, sym);
+        fail += check("21-byte mail: 79 letters", T == 79);
+    }
+
+    {                                                   /* group resync: a letter lost in group 3 */
+        len = frame_encode(&k, T_BULLETIN, 2, 0x1234, 0, nonce, (const uint8_t *)"Resync test, group lost", 23,
+                           frame);
+        T = m_frame_symbols(&k, frame, len, sym);
+        len = m_wire_text(sym, T, 0, txt, sizeof txt);
+        memmove(txt + 14, txt + 15, len - 14);          /* "= GGGGG GGGGG G.GGG" */
+        len--;
+        ok = m_text_open(&k, txt, len, &o, plain, &r) == MR_OK && o.seq == 0x1234 && r.erased == 5 &&
+             o.len == 23 && !memcmp(plain, "Resync test, group lost", 23);
+        txt[32] = '?';                                  /* and an explicit erasure */
+        ok = ok && m_text_open(&k, txt, len, &o, plain, &r) == MR_OK && r.erased == 6;
+        fail += check("parser: dropped letter -> group of 5 erasures", ok);
+    }
+
+    {                                                   /* noisy line: 0.5% of the characters hit */
+        uint64_t nr = 0x9E3779B97F4A7C15ULL;
+        unsigned decoded = 0, wrong = 0;
+        for (unsigned f = 0; f < 200; f++) {
+            uint8_t msg[120];
+            size_t ml = 10 + test_rng(&rng) % 100u;
+            for (size_t i = 0; i < ml; i++) msg[i] = (uint8_t)(32u + test_rng(&rng) % 95u);
+            nonce[0] = (uint8_t)f;
+            len = frame_encode(&k, T_MAIL, 2, f + 1, 0, nonce, msg, ml, frame);
+            T = m_frame_symbols(&k, frame, len, sym);
+            len = m_wire_text(sym, T, 0, txt, sizeof txt);
+            len = m_noise(&nr, 50, txt, len, noisy, sizeof noisy);
+            if (m_text_open(&k, noisy, len, &o, plain, &r) != MR_OK) continue;
+            if (o.seq == f + 1 && o.len == ml && !memcmp(plain, msg, ml)) decoded++;
+            else wrong++;
+        }
+        snprintf(txt, 64, "noisy line 0.5%%: %u/200 frames decoded, %u wrong", decoded, wrong);
+        fail += check(txt, decoded >= 190 && wrong == 0);
+    }
+
+    {                                                   /* paper key with 2 wrong letters */
+        uint8_t back[KEY_LEN];
+        size_t groups;
+        len = paper_key_text(psk, txt, sizeof txt, &groups);
+        txt[3] = txt[3] == 'E' ? 'T' : 'E';
+        txt[40] = txt[40] == 'Q' ? 'J' : 'Q';
+        mp_reset(&p);
+        ok = len && groups == 15 && mp_feed_text(&p, txt, len) == 1 && paper_key_decode(&p, back, &r) == MR_OK &&
+             !memcmp(back, psk, KEY_LEN) && r.fixed == 2;
+        fail += check("paper key: 73 letters, 2 wrong letters corrected", ok);
+    }
+
+    {                                                   /* keyed line, 20 WPM, +-20 % jitter */
+        static char dec[M_TEXT_MAX];
+        len = frame_encode(&k, T_ALERT, 0, 0xbeef, 0, nonce, (const uint8_t *)"Keyed line test", 15, frame);
+        T = m_frame_symbols(&k, frame, len, sym);
+        len = m_wire_text(sym, T, 0, txt, sizeof txt);
+        size_t dl = ook_synth(txt, len, 20, 20, &rng, dec, sizeof dec);
+        ok = m_text_open(&k, dec, dl, &o, plain, &r) == MR_OK && o.seq == 0xbeef && o.len == 15 &&
+             !memcmp(plain, "Keyed line test", 15);
+        fail += check("OOK decoder: 20 WPM, +-20% timing jitter", ok);
+    }
+    secure_zero(&k, sizeof k);
+    return fail;
+}
+
+/* ====================================================================
+ * 19. TRANSAT-MORSE line: text and keyed (OOK) Morse, telegrams, paper key
+ *     The spool keeps V1.1 frames; link_send turns each one into an
+ *     M-frame wire text when it leaves (and ACKs into M-ACKs).
+ * ==================================================================== */
+
+static const char *const PREC_WORD[NPRIO] = { "FLASH", "IMMEDIATE", "PRIORITY", "ROUTINE" };
+#define PREC_LETTER "ZOPR"
+
+/* Key up and forget the line (exit, die, link closed) */
+static void key_release(void)
+{
+#if defined(TIOCMBIC)
+    if (g_key_fd >= 0 && g_key_bit) {
+        int b = g_key_bit;
+        ioctl(g_key_fd, TIOCMBIC, &b);
+    }
+#endif
+    g_key_fd = -1;
+}
+
+static int m_sense(const node_t *n)
+{
+#if defined(TIOCMGET)
+    int bits = 0;
+    if (ioctl(n->link_fd, TIOCMGET, &bits) != 0) return -1;
+    return ((bits & n->sense_line) != 0) != n->sense_invert;
+#else
+    (void)n;
+    return -1;
+#endif
+}
+
+/* Unpaced write; EAGAIN: wait for POLLOUT up to 5 s */
+static int m_write_raw(node_t *n, const uint8_t *b, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(n->link_fd, b + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                struct pollfd p;
+                p.fd = n->link_fd;
+                p.events = POLLOUT;
+                p.revents = 0;
+                if (poll(&p, 1, 5000) == 0) {
+                    con("[link] persistent EAGAIN (5 s), Morse frame truncated");
+                    return -1;
+                }
+                continue;
+            }
+            link_close(n, strerror(errno));
+            return -1;
+        }
+        off += (size_t)w;
+        n->st.tx_bytes += (unsigned long)w;
+    }
+    return 0;
+}
+
+static int m_key(node_t *n, bool down)
+{
+    if (n->mode == MODE_SERIAL) {
+#if defined(TIOCMBIS) && defined(TIOCMBIC)
+        int b = n->key_line;
+        return ioctl(n->link_fd, down ? TIOCMBIS : TIOCMBIC, &b) == 0 ? 0 : -1;
+#else
+        return -1;
+#endif
+    }
+    uint8_t c = down ? 0x31u : 0x30u;
+    return m_write_raw(n, &c, 1);
+}
+
+static void m_wait_until(double t)
+{
+    double left = t - now_mono();
+    if (left > 0) con_wait(left);
+}
+
+/* Text line: each character written at its start, then its Morse duration */
+static int m_send_text(node_t *n, const char *t, size_t len)
+{
+    double dit = morse_dit(n->wpm), t0 = now_mono();
+    unsigned long at = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (g_quit || !n->link_up) return -1;
+        if (m_write_raw(n, (const uint8_t *)t + i, 1) != 0) return -1;
+        at += morse_text_dits(t + i, 1);
+        m_wait_until(t0 + (double)at * dit);
+    }
+    if (n->mode == MODE_SERIAL && n->link_up) tcdrain(n->link_fd);
+    return 0;
+}
+
+/* Keyed line: one transition per key down / key up, no wait after the last element */
+static int m_send_keyed(node_t *n, const char *t, size_t len)
+{
+    double dit = morse_dit(n->wpm), at = now_mono();
+    for (size_t i = 0; i < len; i++) {
+        const char *code = morse_code_of((unsigned char)t[i]);
+        if (!code) {
+            at += (t[i] == ' ' ? 4.0 : t[i] == '\n' ? 7.0 : 0.0) * dit;
+            continue;
+        }
+        for (size_t e = 0; code[e]; e++) {
+            m_wait_until(at);
+            if (g_quit || !n->link_up || m_key(n, true) != 0) return -1;
+            at += (code[e] == '-' ? 3.0 : 1.0) * dit;
+            m_wait_until(at);
+            if (!n->link_up || m_key(n, false) != 0) return -1;
+            at += dit;
+        }
+        at += 2.0 * dit;
+    }
+    return 0;
+}
+
+/* After an own transmission: what came in meanwhile on a keyed line is our
+ * echo or a collision, so it is discarded and the decoder starts afresh. */
+static void m_after_tx(node_t *n)
+{
+    double now = now_mono();
+    n->m_txn++;
+    if (!n->link_up) return;
+    if (n->ook) {
+        if (n->mode == MODE_SERIAL) {
+            int s = m_sense(n);
+            if (s >= 0) n->sense_level = s;
+        } else {
+            uint8_t junk[256];
+            while (read(n->link_fd, junk, sizeof junk) > 0) {}
+        }
+        mp_reset(&n->mp);
+        ook_init(&n->ook_rx, n->wpm, now);
+        n->ook_rx.down = n->mode == MODE_SERIAL && n->sense_level;
+    } else if (n->mp.open) {
+        n->mp.last_in = now;                            /* its text was waiting in the buffers */
+    }
+    n->m_last_act = now;
+}
+
+/* One console line: head, then the wire text cut at a group with "...", then tail */
+static void m_show(const char *head, const char *text, const char *tail)
+{
+    char body[96];
+    size_t hl = strlen(head), tl = strlen(tail), xl = strcspn(text, "\n");
+    size_t room = hl + tl + 2 < 67 - 20 ? 67 - hl - tl - 2 : 20;
+    if (xl <= room) {
+        snprintf(body, sizeof body, "%.*s", (int)xl, text);
+    } else {
+        bool plus = xl >= 1 && text[xl - 1] == '+';
+        size_t cut = room - (plus ? 6 : 4);
+        while (cut > 2 && text[cut] != ' ') cut--;
+        snprintf(body, sizeof body, "%.*s ...%s", (int)cut, text, plus ? " +" : "");
+    }
+    con("%s %s%s%s", head, body, tl ? " " : "", tail);
+}
+
+static int morse_link_send(node_t *n, const uint8_t *frame, size_t len)
+{
+    static uint8_t sym[M_MAX_SYM];
+    static char text[M_TEXT_MAX], noisy[M_TEXT_MAX];
+    char head[48];
+    frame_hdr_t h;
+    size_t T = m_frame_symbols(&n->keys, frame, len, sym);
+    if (!T || frame_header_parse(frame, &h) != 0) return -1;
+    size_t tl = m_wire_text(sym, T, 0, text, sizeof text);
+    if (h.type == T_ACK) snprintf(head, sizeof head, "[morse] tx ack seq=%08" PRIx32 ":", h.seq);
+    else snprintf(head, sizeof head, "[morse] tx seq=%08" PRIx32 " %s:", h.seq, type_name(h.type));
+    m_show(head, text, "");
+    const char *out = text;
+    if (n->noise) {
+        tl = m_noise(&n->noise_state, n->noise, text, tl, noisy, sizeof noisy);
+        out = noisy;
+    }
+    int rc = n->ook ? m_send_keyed(n, out, tl) : m_send_text(n, out, tl);
+    m_after_tx(n);
+    return rc;
+}
+
+static double m_text_air(const node_t *n, const uint8_t *frame, size_t len, size_t *letters)
+{
+    static uint8_t sym[M_MAX_SYM];
+    static char text[M_TEXT_MAX];
+    size_t T = m_frame_symbols(&n->keys, frame, len, sym);
+    size_t tl = m_wire_text(sym, T, 0, text, sizeof text);
+    if (letters) *letters += T;
+    return (double)morse_text_dits(text, tl) * morse_dit(n->wpm);
+}
+
+static double morse_item_air(const node_t *n, const spool_item_t *it, size_t *letters)
+{
+    return m_text_air(n, it->frame, it->len, letters);
+}
+
+static double m_ack_air(const node_t *n, uint32_t seq)
+{
+    uint8_t frame[MAX_FRAME], nonce[NONCE_LEN] = {0};
+    size_t len = frame_encode(&n->keys, T_ACK, 0, seq, 0, nonce, NULL, 0, frame);
+    return m_text_air(n, frame, len, NULL);
+}
+
+/* rto = 3 + 2 airtime(ACK) + airtime(frame), cached per spool item */
+static double morse_rto_base(node_t *n, spool_item_t *it)
+{
+    if (it->mair <= 0) it->mair = 3.0 + 2.0 * m_ack_air(n, it->seq) + morse_item_air(n, it, NULL);
+    return it->mair;
+}
+
+/* Listen before talk */
+static bool morse_busy(const node_t *n)
+{
+    const ook_t *o = &n->ook_rx;
+    if (n->mp.open) return true;
+    if (n->ook && ((o->down && !o->stuck) || o->plen || o->pat_bad)) return true;
+    return now_mono() - n->m_last_act < 10.0 * morse_dit(n->wpm);
+}
+
+static bool spool_has(const node_t *n, uint32_t seq)
+{
+    for (const spool_item_t *it = n->spool; it; it = it->next)
+        if (it->seq == seq) return true;
+    return false;
+}
+
+static void m_print_plain(const char *text)
+{
+    prompt_hide();
+    fputs(text, stdout);
+    prompt_draw();
+    fflush(stdout);
+}
+
+static void m_append_durable(const node_t *n, const char *name, const char *text)
+{
+    char path[64];
+    snprintf(path, sizeof path, "%s/%s", n->dir, name);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    bool ok = fd >= 0 && write_all_fd(fd, (const uint8_t *)text, strlen(text)) == 0 && fsync(fd) == 0;
+    if (fd >= 0 && close(fd) != 0) ok = false;
+    if (!ok) con("[error] cannot append to %s: %s", path, strerror(errno));
+}
+
+/* ACK telegram for the paper line: printed, kept in telegrams.txt, and sent on the line if any */
+static void paper_ack(node_t *n, uint32_t seq)
+{
+    uint8_t frame[MAX_FRAME], nonce[NONCE_LEN] = {0}, sym[64];
+    char text[160], all[256];
+    size_t len = frame_encode(&n->keys, T_ACK, 0, seq, 0, nonce, NULL, 0, frame);
+    size_t T = m_frame_symbols(&n->keys, frame, len, sym);
+    if (!T || !m_wire_text(sym, T, 6, text, sizeof text)) return;
+    snprintf(all, sizeof all, "ACK NR %08" PRIX32 " KC %s\n%s", seq, n->keys.kc, text);
+    con("[paper] ACK telegram to send back (also appended to %s/telegrams.txt):", n->dir);
+    m_print_plain(all);
+    m_append_durable(n, "telegrams.txt", all);
+    if (n->link_up) send_ack(n, seq);
+}
+
+/* A frame closed by a parser: FEC, M-frame checks, then the V1.1 delivery path */
+static void morse_frame_in(node_t *n, mparse_t *p, bool paper)
+{
+    static uint8_t m[M_MAX_BYTES];
+    uint8_t plain[MAX_RAW];
+    char fec[64], echo[M_ECHO_MAX + 8];
+    const char *tag = paper ? "[paper]" : "[morse]";
+    mfec_t r;
+    mframe_t f;
+    size_t ml;
+    int rc = mp_frame_bytes(p, m, sizeof m, &ml, &r);
+    n->st.m_fixed += r.fixed;
+    n->st.m_erased += r.erased;
+    n->st.m_blocks_lost += r.lost;
+    if (rc == MR_OK) rc = mframe_open(&n->keys, m, ml, &f, plain);
+    if (rc == MR_FEC) snprintf(fec, sizeof fec, "(FEC: block %u of %u lost)", r.bad_block, r.blocks);
+    else if (r.fixed || r.erased) snprintf(fec, sizeof fec, "(FEC fixed %u, erased %u)", r.fixed, r.erased);
+    else snprintf(fec, sizeof fec, "(no error)");
+    if (!paper) {
+        snprintf(echo, sizeof echo, "%s%s +", p->echo, p->echo_cut ? " ..." : "");
+        m_show("[morse] rx", echo, fec);
+    } else if (rc == MR_OK && (r.fixed || r.erased)) {
+        con("[paper] FEC corrected %u letter(s), %u erasure(s)", r.fixed, r.erased);
+    }
+    if (rc != MR_OK && rc != MR_LZ77) {
+        const char *after = paper ? "ask for a repeat" : "the sender will repeat it";
+        n->st.m_bad++;
+        switch (rc) {
+        case MR_FEC:
+            con("%s %s: too many errors in block %u of %u, %s", tag, paper ? "telegram unreadable" : "frame lost",
+                r.bad_block, r.blocks, after);
+            break;
+        case MR_LENGTH:
+            con("%s %s: wrong number of letters (group lost or added?), %s", tag,
+                paper ? "telegram unreadable" : "frame lost", after);
+            break;
+        case MR_FORMAT:
+            con("%s %s: invalid M-frame header, %s", tag, paper ? "telegram rejected" : "frame lost", after);
+            break;
+        default:
+            con("%s authentication failed: other key? (our key check %s)", tag, n->keys.kc);
+            break;
+        }
+        return;
+    }
+    n->st.rx_frames++;
+    if (f.type == T_ACK) {
+        bool known = spool_has(n, f.seq);
+        handle_ack(n, f.seq);
+        if (paper && !known)
+            con("[paper] ACK seq=%08" PRIx32 ": not in the spool (already acknowledged)", f.seq);
+        return;
+    }
+    if (!rx_duplicate(n, f.type, f.seq)) rx_deliver(n, f.type, f.seq, 0, plain, f.len, rc == MR_OK);
+    secure_zero(plain, sizeof plain);
+    if (paper) paper_ack(n, f.seq);
+    else send_ack(n, f.seq);                            /* right after the '+' */
+}
+
+/* Characters from the line (text, or decoded from the key) */
+static void m_line_chars(node_t *n, const char *c, size_t k, double now)
+{
+    for (size_t i = 0; i < k && n->link_up; i++) {
+        int r = mp_feed(&n->mp, (unsigned char)c[i], now);
+        if (r == -1) n->st.m_bad++;
+        if (r == 1) morse_frame_in(n, &n->mp, false);
+    }
+}
+
+static void morse_rx_bytes(node_t *n, const uint8_t *b, size_t len)
+{
+    double now = now_mono();
+    unsigned long txn = n->m_txn;
+    char out[4];
+    if (n->ook && n->mode == MODE_SERIAL) return;      /* keyed through the modem lines */
+    for (size_t i = 0; i < len && n->link_up && (!n->ook || n->m_txn == txn); i++) {
+        if (!n->ook) {
+            n->m_last_act = now;
+            m_line_chars(n, (const char *)b + i, 1, now);
+        } else if (b[i] == 0x31u || b[i] == 0x30u) {
+            n->m_last_act = now;
+            m_line_chars(n, out, ook_edge(&n->ook_rx, b[i] == 0x31u, now, out), now);
+        }
+    }
+}
+
+/* Main loop: keyed-line gap timers, sense line, frame timeout */
+static void morse_tick(node_t *n)
+{
+    char out[4];
+    if (!n->morse || !n->link_up) return;
+    double now = now_mono();
+    if (n->ook) {
+        if (n->mode == MODE_SERIAL) {
+            int s = m_sense(n);
+            if (s >= 0 && (s != 0) != n->sense_level) {
+                n->sense_level = s != 0;
+                n->m_last_act = now;
+                m_line_chars(n, out, ook_edge(&n->ook_rx, n->sense_level, now, out), now);
+            }
+        }
+        m_line_chars(n, out, ook_poll(&n->ook_rx, now, out), now);
+    }
+    double limit = 40.0 * morse_dit(n->wpm);
+    if (limit < 30.0) limit = 30.0;
+    if (n->mp.open && now - n->mp.last_in > limit) {
+        n->st.m_timeouts++;
+        con("[morse] incomplete frame dropped: no + for %.0f s", limit);
+        mp_reset(&n->mp);
+    }
+}
+
+static const char *m_kind(const node_t *n, char *buf, size_t cap)
+{
+    static const char *const LN[] = { "?", "CTS", "DSR", "DCD", "RTS", "DTR" };
+    if (!n->ook) return "text";
+    if (n->mode != MODE_SERIAL) return "keyed (OOK over TCP)";
+    snprintf(buf, cap, "keyed %s, sense %s%s", LN[n->key_line_name], LN[n->sense_line_name],
+             n->sense_invert ? " inverted" : "");
+    return buf;
+}
+
+static void morse_line_desc(const node_t *n, char *out, size_t cap)
+{
+    char kb[48];
+    if (n->mode == MODE_PAPER) {
+        snprintf(out, cap, "Morse telegrams on paper | airtime estimates at %u WPM", n->wpm);
+        return;
+    }
+    snprintf(out, cap, "Morse %u WPM %s | ~%.1f bit/s | noise %u/10000 chars", n->wpm, m_kind(n, kb, sizeof kb),
+             5.0 * n->wpm / (12.74 * 1.2), n->noise);
+}
+
+static void morse_status(const node_t *n)
+{
+    char v[200], kb[48];
+    if (n->mode == MODE_PAPER) {
+        snprintf(v, sizeof v, "paper telegrams, no line | estimates at %u WPM", n->wpm);
+        box_row("line", "", v);
+        snprintf(v, sizeof v, "key check %s", n->keys.kc);
+    } else {
+        snprintf(v, sizeof v, "Morse %u WPM %s | ~%.1f bit/s", n->wpm, m_kind(n, kb, sizeof kb),
+                 5.0 * n->wpm / (12.74 * 1.2));
+        box_row("line", "", v);
+        snprintf(v, sizeof v, "noise %u/10000 chars | key check %s", n->noise, n->keys.kc);
+    }
+    box_row("morse", "", v);
+    snprintf(v, sizeof v, "FEC: %lu letter(s) fixed, %lu erasure(s), %lu block(s) lost",
+             n->st.m_fixed, n->st.m_erased, n->st.m_blocks_lost);
+    box_row("", "", v);
+    snprintf(v, sizeof v, "%lu frame(s) dropped, %lu timeout(s)", n->st.m_bad, n->st.m_timeouts);
+    box_row("", "", v);
+}
+
+static void morse_link_up(node_t *n)
+{
+    char kb[48];
+    double now = now_mono();
+    mp_reset(&n->mp);
+    ook_init(&n->ook_rx, n->wpm, now);
+    n->m_last_act = now;
+    if (n->ook && n->mode == MODE_SERIAL) {
+        g_key_fd = n->link_fd;
+        g_key_bit = n->key_line;
+        m_key(n, false);
+        int s = m_sense(n);
+        if (s < 0) con("[morse] cannot read the modem lines of %s: %s", n->serial_dev, strerror(errno));
+        n->sense_level = s > 0;
+        n->ook_rx.down = n->sense_level;
+    }
+    con("[morse] %s line, %u WPM, key check %s (compare it with the other station)",
+        m_kind(n, kb, sizeof kb), n->wpm, n->keys.kc);
+}
+
+static void morse_queued(node_t *n, const spool_item_t *it)
+{
+    size_t letters = 0;
+    double air = morse_item_air(n, it, &letters);
+    con("[morse] seq=%08" PRIx32 ": %zu letters, about %.0f s at %u WPM", it->seq, letters, air, n->wpm);
+}
+
+static void m_type_upper(unsigned type, char out[16])
+{
+    const char *s = type_name(type);
+    size_t i = 0;
+    for (; s[i] && i < 15; i++) out[i] = (char)toupper((unsigned char)s[i]);
+    out[i] = '\0';
+}
+
+/* Writes data_ID/NAME atomically: tmp file, fsync, rename (mode 0600) */
+static int m_write_atomic(const node_t *n, const char *name, const char *data, size_t len)
+{
+    char path[64], tmp[72];
+    snprintf(path, sizeof path, "%s/%s", n->dir, name);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    bool ok = write_all_fd(fd, (const uint8_t *)data, len) == 0 && fsync(fd) == 0;
+    if (close(fd) != 0) ok = false;
+    if (!ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    int dfd = open(n->dir, O_RDONLY);
+    if (dfd >= 0) {
+        fsync(dfd);
+        close(dfd);
+    }
+    return 0;
+}
+
+/* "telegram [seq]": queued frames as telegrams; all of them go to outbox.txt */
+static void cmd_telegram(node_t *n, const char *arg)
+{
+    static uint8_t sym[M_MAX_SYM];
+    static char text[M_TEXT_MAX];
+    char head[96], tn[16], *end;
+    uint32_t want = 0;
+    bool one = *arg != '\0';
+    unsigned count = 0, shown = 0;
+    size_t groups_all = 0, cap = 4096, used = 0;
+    double air = 0;
+    if (one) {
+        size_t hl = strspn(arg, "0123456789abcdefABCDEF");
+        unsigned long v = strtoul(arg, &end, 16);
+        if (hl < 1 || hl > 8 || arg[hl] != '\0' || *end) {
+            con("[console] usage: telegram [seq in hex, e.g. 2a]");
+            return;
+        }
+        want = (uint32_t)v;
+    }
+    char *all = malloc(cap);
+    if (!all) die("out of memory");
+    all[0] = '\0';
+    for (const spool_item_t *it = n->spool; it; it = it->next) {
+        size_t T = m_frame_symbols(&n->keys, it->frame, it->len, sym);
+        if (!T || !m_wire_text(sym, T, 6, text, sizeof text)) continue;
+        m_type_upper(it->type, tn);
+        snprintf(head, sizeof head, "NR %08" PRIX32 " %c %s %s GR %zu KC %s\n", it->seq, PREC_LETTER[it->prio],
+                 PREC_WORD[it->prio], tn, (T + 4) / 5, n->keys.kc);
+        size_t need = strlen(head) + strlen(text) + 2;
+        while (used + need >= cap) {
+            char *bigger = realloc(all, cap * 2);
+            if (!bigger) die("out of memory");
+            all = bigger;
+            cap *= 2;
+        }
+        used += (size_t)snprintf(all + used, cap - used, "%s%s\n", head, text);
+        count++;
+        if (one && it->seq != want) continue;
+        shown++;
+        groups_all += (T + 4) / 5;
+        air += m_text_air(n, it->frame, it->len, NULL);
+        prompt_hide();
+        printf("%s%s\n", head, text);
+    }
+    prompt_draw();
+    fflush(stdout);
+    if (m_write_atomic(n, "outbox.txt", all, used) != 0)
+        con("[error] cannot write %s/outbox.txt: %s", n->dir, strerror(errno));
+    free(all);
+    if (one && !shown) {
+        con("[paper] seq=%08" PRIx32 " is not in the spool", want);
+        return;
+    }
+    if (!count) {
+        con("[paper] spool empty: no telegram (%s/outbox.txt emptied)", n->dir);
+        return;
+    }
+    if (air < 120.0)
+        con("[paper] %u telegram(s), %zu group(s), about %.0f s of Morse at %u WPM", shown, groups_all,
+            air, n->wpm);
+    else
+        con("[paper] %u telegram(s), %zu group(s), about %.1f min of Morse at %u WPM", shown, groups_all,
+            air / 60.0, n->wpm);
+    con("[paper] %u queued telegram(s) written to %s/outbox.txt; they stay queued until their ACK", count, n->dir);
+}
+
+/* "copy": groups typed or pasted, over several lines while the telegram is open */
+static void cmd_copy(node_t *n, const char *text)
+{
+    const menu_entry_t *me = NULL;
+    double now = now_mono();
+    bool was_open = n->pp.open;
+    unsigned frames = 0;
+    for (size_t i = 0; i < MENU_N; i++)
+        if (MENU[i].key == 'r') me = &MENU[i];
+    if (!strcmp(text, "cancel") || !strcmp(text, "CANCEL")) {
+        con(n->pp.open ? "[paper] copy cancelled, partial telegram dropped" : "[console] cancelled");
+        mp_reset(&n->pp);
+        return;
+    }
+    if (!*text && !was_open) {
+        con("[console] cancelled");
+        return;
+    }
+    for (const char *c = text; ; c++) {
+        int r = mp_feed(&n->pp, *c ? (unsigned char)*c : '\n', now);
+        if (r == -1) con("[paper] new = before +: the partial telegram was dropped");
+        if (r == 1) {
+            frames++;
+            morse_frame_in(n, &n->pp, true);
+        }
+        if (!*c) break;
+    }
+    if (n->pp.open) {
+        g_con.ask = me;
+        if (!was_open) con("[paper] telegram open: type the next lines up to + (cancel aborts)");
+    } else if (!frames) {
+        con("[paper] no telegram found: copy the groups from = to +");
+    }
+}
+
+/* --- Offline tools --- */
+
+static int tool_tg_encode(const char *key_file, char *const *a)
+{
+    static const uint8_t TYPES[] = { T_MAIL, T_BULLETIN, T_ALERT, T_ALIVE, T_CHAT, T_ACK };
+    static uint8_t sym[M_MAX_SYM];
+    static char text[M_TEXT_MAX];
+    uint8_t frame[MAX_FRAME], nonce[NONCE_LEN] = {0}, type = 0;
+    keys_t k;
+    size_t hl = strspn(a[1], "0123456789abcdefABCDEF"), len;
+    for (size_t i = 0; i < sizeof TYPES; i++)
+        if (!strcmp(a[0], type_name(TYPES[i]))) type = TYPES[i];
+    if (!type) die("--tg-encode: TYPE must be mail, bulletin, alert, alive, chat or ack");
+    if (hl < 1 || hl > 8 || a[1][hl]) die("--tg-encode: SEQ must be 1 to 8 hex digits");
+    uint32_t seq = (uint32_t)strtoul(a[1], NULL, 16);
+    read_key_raw(key_file, frame);
+    keys_derive(frame, &k);
+    secure_zero(frame, KEY_LEN);
+    if (type == T_ACK) {
+        len = frame_encode(&k, T_ACK, 0, seq, 0, nonce, NULL, 0, frame);
+    } else {
+        size_t tl = strlen(a[3]);
+        if (strlen(a[2]) != 8 || strspn(a[2], "0123456789abcdefABCDEF") != 8 || hex2bin(a[2], nonce, 4) != 4)
+            die("--tg-encode: SALT must be exactly 8 hex digits");
+        if (tl > MAX_RAW) die("--tg-encode: TEXT longer than %u bytes", MAX_RAW);
+        len = frame_encode(&k, type, type_prio(type), seq, 0, nonce, (const uint8_t *)a[3], tl, frame);
+    }
+    size_t T = m_frame_symbols(&k, frame, len, sym);
+    if (!T || !m_wire_text(sym, T, 0, text, sizeof text)) die("--tg-encode: encoding failed");
+    fputs(text, stdout);
+    secure_zero(&k, sizeof k);
+    return 0;
+}
+
+static void tg_print(const keys_t *k, mparse_t *p)
+{
+    static uint8_t m[M_MAX_BYTES];
+    uint8_t plain[MAX_RAW];
+    char disp[MAX_RAW + 1], hex[65];
+    mfec_t r;
+    mframe_t f;
+    size_t ml;
+    int rc = mp_frame_bytes(p, m, sizeof m, &ml, &r);
+    if (rc == MR_OK) rc = mframe_open(k, m, ml, &f, plain);
+    if (rc != MR_OK) {
+        printf("BAD reason=%s\n", MR_NAME[rc]);
+    } else if (f.type == T_ACK) {
+        printf("ACK seq=%08" PRIx32 " fixed=%u erased=%u\n", f.seq, r.fixed, r.erased);
+    } else {
+        printf("MSG type=%s prio=%u seq=%08" PRIx32 " z=%u len=%zu fixed=%u erased=%u ", type_name(f.type),
+               f.prio, f.seq, f.z, f.len, r.fixed, r.erased);
+        if (f.type <= T_CHAT) {
+            sanitize_display(plain, f.len, disp, sizeof disp);
+            printf("text=%s\n", disp);
+        } else {
+            uint8_t d[32];
+            sha256(plain, f.len, d);
+            to_hex(d, 32, hex);
+            printf("sha256=%s\n", hex);
+        }
+    }
+    secure_zero(plain, sizeof plain);
+}
+
+static int tool_tg_decode(const char *key_file)
+{
+    static mparse_t p;
+    uint8_t psk[KEY_LEN];
+    keys_t k;
+    int c;
+    read_key_raw(key_file, psk);
+    keys_derive(psk, &k);
+    secure_zero(psk, sizeof psk);
+    mp_reset(&p);
+    while ((c = getchar()) != EOF)
+        if (mp_feed(&p, c, 0.0) == 1) tg_print(&k, &p);
+    fflush(stdout);
+    secure_zero(&k, sizeof k);
+    return 0;
+}
+
+static int tool_key_print(const char *path)
+{
+    uint8_t psk[KEY_LEN];
+    char text[256];
+    size_t groups;
+    keys_t k;
+    read_key_raw(path, psk);
+    keys_derive(psk, &k);
+    if (!paper_key_text(psk, text, sizeof text, &groups)) die("--key-print: encoding failed");
+    secure_zero(psk, sizeof psk);
+    printf("TRANSAT PAPER KEY KC %s GR %zu\n%s", k.kc, groups, text);
+    printf("SECRET: carry this sheet sealed, burn it once imported.\n"
+           "Import: transat_bbs --key-import NEW.key, then type the groups and Ctrl-D.\n"
+           "Both stations must then show key check %s.\n", k.kc);
+    secure_zero(text, sizeof text);
+    secure_zero(&k, sizeof k);
+    return 0;
+}
+
+static int tool_key_import(const char *path)
+{
+    static mparse_t p;
+    uint8_t psk[KEY_LEN];
+    mfec_t r;
+    keys_t k;
+    int c, rc = -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) die("--key-import: %s: %s (an existing key is never overwritten)", path, strerror(errno));
+    mp_reset(&p);
+    memset(&r, 0, sizeof r);
+    while (rc < 0 && (c = getchar()) != EOF)
+        if (mp_feed(&p, c, 0.0) == 1) rc = paper_key_decode(&p, psk, &r);
+    if (rc != MR_OK) {
+        close(fd);
+        unlink(path);
+        if (rc < 0) die("--key-import: no key found on standard input (groups from = to +)");
+        if (rc == MR_FEC) die("--key-import: key unreadable, too many errors in block %u of %u", r.bad_block, r.blocks);
+        die("--key-import: key unreadable (%s)", rc == MR_FORMAT ? "not a key or bad CRC" : "wrong number of letters");
+    }
+    bool ok = write(fd, psk, KEY_LEN) == (ssize_t)KEY_LEN && fsync(fd) == 0;
+    if (close(fd) != 0 || !ok) {
+        unlink(path);
+        secure_zero(psk, sizeof psk);
+        die("cannot write key %s", path);
+    }
+    keys_derive(psk, &k);
+    secure_zero(psk, sizeof psk);
+    printf("key written to %s, key check %s\n", path, k.kc);
+    if (r.fixed || r.erased) printf("FEC corrected %u letter(s), %u erasure(s)\n", r.fixed, r.erased);
+    secure_zero(&k, sizeof k);
     return 0;
 }

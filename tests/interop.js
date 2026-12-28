@@ -1,7 +1,9 @@
 // Interoperability test: peer "na" in Node.js, built on the JS protocol core
 // embedded in index.html, against the C binary "eu" over TCP 127.0.0.1.
 // BBS frames (mail, alert, chat, files, ACKs) and TRANSAT-VISION compact frames
-// (progressive image JS -> C, motion test card C -> JS).
+// (progressive image JS -> C, motion test card C -> JS), then TRANSAT-MORSE: telegrams
+// (--tg-encode / --tg-decode), paper keys (--key-print / --key-import) and a live
+// Morse text line (--morse) with M-frames and M-ACKs in both directions.
 // Usage: node tests/interop.js index.html ./transat_bbs
 const fs = require('fs'), os = require('os'), path = require('path'), net = require('net'), vm = require('vm'),
   crypto = require('crypto'), { spawn, execFileSync } = require('child_process');
@@ -90,6 +92,95 @@ function onData(d) {
   rx = rx.subarray(pos);
 }
 
+/* TRANSAT-MORSE: offline telegram and paper key tools, then a live Morse text line */
+async function morseChecks() {
+  const res = [], utf8 = s => new TextEncoder().encode(s);
+  const tb = (args, input) => execFileSync(bin, args, { cwd: workDir, input: input || '', encoding: 'utf8' });
+  const k0 = Uint8Array.from({ length: 32 }, (_, i) => i), mk0 = TC.deriveKeys(k0), salt = Uint8Array.from([1, 2, 3, 4]);
+  fs.writeFileSync(workDir + '/k0.key', k0);
+  const cases = [['mail', 0x2a, 'Hello from TRANSAT!!!'], ['alert', 7, 'ALERT ALERT ALERT gale warning gale warning gale warning'],
+    ['chat', 0x1234abcd, 'CQ CQ de NA, how copy? 73'], ['bulletin', 0xfffffffe, 'Bulletin: net at 1900Z on 7.030 MHz'], ['ack', 0x2a, '']];
+  const jsFrame = ([name, seq, text]) => TC.mframeEncode(mk0, TC.T[name.toUpperCase()], seq, salt, utf8(text));
+  const cWire = cases.map(([name, seq, text]) => tb(['--key-file', 'k0.key', '--tg-encode', name, seq.toString(16), '01020304', text]));
+  const jWire = cases.map(cs => TC.mframeWire(jsFrame(cs)));
+  res.push([`MORSE --tg-encode: JS wire text identical to C (${cases.map(c => c[0]).join(', ')}; alert with Z=1)`,
+    cWire.every((w, i) => w === jWire[i]) && (jsFrame(cases[1])[0] & 2) === 2]);
+
+  /* JS telegrams with injected errors -> C --tg-decode; symbol i is at 2 + i + floor(i / 5) in the wire text */
+  const pos = i => 2 + i + Math.floor(i / 5);
+  const hit = (w, list) => { const a = [...w]; for (const [i, era] of list) a[pos(i)] = era ? '?' : TC.MORSE_ALPHA[(TC.MORSE_ALPHA.indexOf(a[pos(i)]) + 7) % 32]; return a.join(''); };
+  const mail = jWire[0];                                       /* 79 letters: blocks of 31, 31 and 17 */
+  const noisy = [
+    hit(mail, [[0, 0], [12, 0], [30, 0], [31, 1], [35, 1], [40, 1], [50, 1], [55, 1], [61, 1], [62, 0], [70, 0], [65, 1], [78, 1]]),
+    hit(jWire[4], [[3, 0], [9, 1], [10, 1]]),
+    TC.morseTelegram(jsFrame(cases[2]), mk0.mkc).toLowerCase().replace(/ /g, '   ').replace(/\n(?=[a-z0-9])/g, '\r\n')
+  ];
+  const tam = jsFrame(cases[0]); tam[12] ^= 1;
+  const tampered = TC.mframeWire(tam), lost = mail.replace(/ [A-Z0-9]{5} [A-Z0-9]{5} /, ' ');
+  const tgIn = [...noisy, tampered, lost].join('\n'), cDec = tb(['--key-file', 'k0.key', '--tg-decode'], tgIn).trim().split('\n');
+  const jDec = TC.morseDecodeText(mk0, tgIn).map(TC.morseResultLine);
+  res.push([`MORSE --tg-decode: C decodes JS telegrams with errors and erasures (${cDec.slice(0, 2).map(l => l.match(/fixed=\d+ erased=\d+/)).join(', ')})`,
+    cDec.length === 5 && cDec[0] === 'MSG type=mail prio=2 seq=0000002a z=0 len=21 fixed=5 erased=8 text=Hello from TRANSAT!!!' &&
+    cDec[1] === 'ACK seq=0000002a fixed=1 erased=2' && cDec[2].startsWith('MSG type=chat prio=1 seq=1234abcd z=') && cDec[2].endsWith(` len=${utf8(cases[2][2]).length} fixed=0 erased=0 text=${cases[2][2]}`)]);
+  res.push(['MORSE --tg-decode: tampered frame rejected (BAD reason=tag), 2 groups lost (BAD reason=length)', cDec[3] === 'BAD reason=tag' && cDec[4] === 'BAD reason=length']);
+  res.push(['MORSE: JS decoder gives the same result lines as C on the same input', JSON.stringify(jDec) === JSON.stringify(cDec)]);
+  const cAll = cWire.join(''), jOnC = TC.morseDecodeText(mk0, cAll).map(TC.morseResultLine), cOnC = tb(['--key-file', 'k0.key', '--tg-decode'], cAll).trim().split('\n');
+  res.push(['MORSE: JS decodes the C --tg-encode telegrams', jOnC.length === cases.length && JSON.stringify(jOnC) === JSON.stringify(cOnC) &&
+    jOnC.every((l, i) => cases[i][0] === 'ack' ? l === 'ACK seq=0000002a fixed=0 erased=0' : l.endsWith('text=' + cases[i][2]))]);
+
+  /* paper key: JS sheet with 2 wrong letters -> C --key-import; C --key-print -> JS */
+  const pk = new Uint8Array(crypto.randomBytes(32)), sheet = TC.paperKeyEncode(pk).text, nl = sheet.indexOf('\n');
+  const sheetBad = sheet.slice(0, nl + 1) + hit(sheet.slice(nl + 1), [[4, 0], [40, 0]]);
+  const imp = tb(['--key-import', 'paper.key'], sheetBad), kc = TC.deriveKeys(pk).mkc;
+  res.push([`MORSE paper key: C --key-import reads the JS sheet with 2 wrong letters (key check ${kc})`,
+    Buffer.compare(fs.readFileSync(workDir + '/paper.key'), Buffer.from(pk)) === 0 && imp.includes('key check ' + kc) && /FEC corrected 2 letter\(s\), 0 erasure\(s\)/.test(imp)]);
+  const kp = tb(['--key-print', 'k0.key']), kd = TC.paperKeyDecode(kp);
+  res.push(['MORSE paper key: C --key-print identical to the JS sheet, decoded by JS', kp.startsWith(TC.paperKeyEncode(k0).text) &&
+    kd.ok && Buffer.compare(Buffer.from(kd.key), Buffer.from(k0)) === 0 && kd.kc === mk0.mkc && TC.deriveKeys(k0).mkc === 'MCXYC']);
+
+  /* live Morse text line at 200 WPM: JS mail -> C, M-ACK back; C mail -> JS, M-ACK back */
+  const mport = port + 1, out = [], keysL = TC.deriveKeys(new Uint8Array(fs.readFileSync(workDir + '/secret.key')));
+  const cm = spawn(bin, ['--node', 'eu', '--server', String(mport), '--morse', '200', '--key-file', 'secret.key'], { cwd: workDir });
+  cm.stdout.on('data', d => { const s = d.toString(); out.push(s); process.stdout.write(s.replace(/^/gm, '    C| ')); });
+  cm.stderr.on('data', d => process.stdout.write('    C! ' + d));
+  const wait = async (re, ms) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (re.test(out.join(''))) return true; await sleep(100); } return false; };
+  const parser = new TC.MorseParser(), acks = new Set(), mails = [];
+  let ms = null;
+  try {
+    if (!await wait(/listening on/, 15000)) throw new Error('the C Morse node does not start');
+    ms = net.connect(mport, '127.0.0.1');
+    ms.on('data', d => {
+      for (const ch of d.toString('latin1')) {
+        const ev = ch === '\r' ? null : parser.push(ch);
+        if (!ev || ev.dropped || ev.error) continue;
+        const dd = TC.morseDecodeSymbols(ev.symbols), r = dd.ok ? TC.mframeOpen(keysL, dd.bytes) : dd;
+        console.log('    JS| morse rx ' + (r.ok ? (r.ack ? 'ACK' : 'MSG') : 'BAD ' + r.reason) + (r.seq !== undefined ? ' seq=' + r.seq.toString(16) : ''));
+        if (!r.ok) continue;
+        if (r.ack) { acks.add(r.seq); continue; }
+        mails.push({ seq: r.seq, type: r.type, text: new TextDecoder().decode(r.plain) });
+        ms.write(TC.mframeWire(TC.mackEncode(keysL, r.seq)));
+      }
+    });
+    await new Promise((ok, ko) => { ms.on('connect', ok); ms.on('error', ko); });
+    const up = await wait(new RegExp('\\[morse\\] text line, 200 WPM, key check ' + keysL.mkc), 5000);
+    const jseq = 0x51000001;
+    ms.write(TC.mframeWire(TC.mframeEncode(keysL, TC.T.MAIL, jseq, new Uint8Array(crypto.randomBytes(4)), utf8('Morse mail from the JS peer'))));
+    const shown = await wait(/\[MAIL\] seq=51000001 received [0-9-]+ [0-9:]+: Morse mail from the JS peer/, 20000);
+    for (let i = 0; i < 200 && !acks.has(jseq); i++) await sleep(100);
+    cm.stdin.write('mail Morse mail from the C node\n');
+    for (let i = 0; i < 300 && !mails.length; i++) await sleep(100);
+    const cseq = mails.length ? mails[0].seq.toString(16).padStart(8, '0') : 'none';
+    const acked = await wait(new RegExp('\\[ack\\] seq=' + cseq + ' mail p2 acknowledged'), 20000);
+    res.push([`MORSE live: C shows the JS M-frame mail and answers an M-ACK (key check ${keysL.mkc} on both sides)`, up && shown && acks.has(jseq)]);
+    res.push(['MORSE live: JS decodes the C M-frame mail, C accepts the JS M-ACK',
+      mails.length === 1 && mails[0].type === TC.T.MAIL && mails[0].text === 'Morse mail from the C node' && acked]);
+    cm.stdin.write('0\n'); await sleep(800);
+  } finally {
+    if (ms) ms.destroy();
+    cm.kill();
+  }
+  return res;
+}
 (async () => {
   if (!await waitFor(/listening on/, 15000)) throw new Error('the C binary does not start');
   sock = net.connect(port, '127.0.0.1');
@@ -172,6 +263,7 @@ function onData(d) {
       vst.rxVframes > 8 && vst.rxCrc === 0 && vst.rxMac === 0 && vst.rxMalformed === 0 && vst.rxDup === 0],
     ['VISION mode 2: V_STOP from C closes the stream', vev.stops >= 1 && !vis.rx.active]
   ];
+  results.push(...await morseChecks());
   console.log('');
   for (const [name, ok] of results) console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}`);
   const failed = results.filter(r => !r[1]).length;

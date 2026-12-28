@@ -2,7 +2,9 @@
 # End-to-end test over TCP 127.0.0.1 with two real nodes:
 # menu shortcuts, every message type, files (exact 200 KiB limit, refusal
 # above it, noisy line), spool reload after a restart, garbage, wrong key,
-# TRANSAT-VISION progressive image (bit-exact) and motion video.
+# TRANSAT-VISION progressive image (bit-exact) and motion video,
+# TRANSAT-MORSE text line with letter noise, paper telegrams and offline
+# tools (tg-encode/decode, paper key), keyed (OOK) Morse line.
 # Usage: tests/loopback.sh [path/to/transat_bbs]      (bash 3.2 compatible)
 set -u
 ARG=${1:-./transat_bbs}
@@ -162,6 +164,112 @@ check na.log "test-card: stream closed by the sender" 20
 [ "$(wc -c < data_na/vision/last.pgm | tr -d ' ')" = 3085 ] && pass "data_na/vision/last.pgm 64x48" || fail "last.pgm"
 echo "vision image /nonexistent.pgm" >&3
 check eu.log "/nonexistent.pgm: No such file" 5
+stop_eu && pass "eu exit status 0" || fail "eu exit status"
+stop_na && pass "na exit status 0" || fail "na exit status"
+
+
+echo "== 7. TRANSAT-MORSE text line (120 WPM, letter noise 250/10000)"
+rm -rf data_eu data_na; : > eu.log; : > na.log
+start_eu --morse 120 --noise 250 --key-file secret.key
+sleep 0.5
+start_na --morse 120 --noise 250 --key-file secret.key
+check na.log "connected to" 15
+check na.log "key check [A-Z0-9]{5}" 5
+echo "mail Morse mail from eu" >&3
+echo "alert Line 7 cut" >&4
+echo "vision test" >&3
+check eu.log "\[vision\] refused" 60
+check eu.log "\[morse\] seq=[0-9a-f]{8}: [0-9]+ letters, about" 5
+check na.log "\[MAIL\] .*Morse mail from eu" 120
+check eu.log "!!! ALERT !!! .*Line 7 cut" 120
+check eu.log "\[ack\] seq=[0-9a-f]{8} mail p2 acknowledged" 120
+check na.log "\[ack\] seq=[0-9a-f]{8} alert p0 acknowledged" 120
+check na.log "\[morse\] rx = .* \+ \(" 5
+echo "mail Second mail" >&3
+echo "chat Second chat" >&4
+check na.log "\[MAIL\] .*Second mail" 120
+check eu.log "\[CHAT\] .*Second chat" 120
+i=0; while [ "$(grep -c 'mail p2 acknowledged' eu.log)" -lt 2 ] && [ $i -lt 240 ]; do sleep 0.5; i=$((i + 1)); done
+[ "$(grep -c 'mail p2 acknowledged' eu.log)" -ge 2 ] && pass "eu.log: both mails acknowledged" || fail "second mail not acknowledged"
+check na.log "\[ack\] seq=[0-9a-f]{8} chat p1 acknowledged" 120
+grep -q "test-card" na.log && fail "vision data crossed a Morse line" || pass "no vision traffic on the Morse line"
+echo 1 >&3; echo 1 >&4
+check eu.log "line .*Morse 120 WPM text" 5
+check eu.log "FEC: [0-9]+ letter\(s\) fixed" 5
+cat eu.log na.log | grep -Eq "FEC: [1-9][0-9]* letter|FEC: [0-9]+ letter\(s\) fixed, [1-9]" \
+    && pass "FEC corrections counted" || fail "no FEC correction at 2.5 % letter noise"
+check eu.log "spool .*0 frame" 5
+stop_eu && pass "eu exit status 0" || fail "eu exit status"
+stop_na && pass "na exit status 0" || fail "na exit status"
+[ "$(ls data_eu/spool data_na/spool | grep -c '\.frm$')" = 0 ] && pass "spools empty" || fail "frames left in spool"
+
+echo "== 8. TRANSAT-MORSE paper telegrams, offline tools, paper key"
+rm -rf data_eu data_na; : > eu.log; : > na.log
+start_peu() { rm -f eu.in; mkfifo eu.in; "$BIN" --node eu --paper "$@" < eu.in >> eu.log 2>&1 & EU=$!; exec 3> eu.in; }
+start_pna() { rm -f na.in; mkfifo na.in; "$BIN" --node na --paper "$@" < na.in >> na.log 2>&1 & NA=$!; exec 4> na.in; }
+start_peu --key-file secret.key
+start_pna --key-file secret.key
+echo "mail Paper mail one" >&3
+echo "bulletin Paper bulletin two" >&3
+echo "telegram" >&3
+check eu.log "2 queued telegram\(s\) written to data_eu/outbox.txt" 10
+[ "$(grep -c '^NR [0-9A-F]\{8\} P PRIORITY ' data_eu/outbox.txt)" = 2 ] && pass "outbox.txt: 2 telegrams" \
+    || fail "outbox.txt content"
+# one wrong letter in the first group line of each telegram
+awk '/^= / { c = substr($0, 3, 1); $0 = substr($0, 1, 2) (c == "E" ? "T" : "E") substr($0, 4) } { print }' \
+    data_eu/outbox.txt > bad.txt
+[ "$(cmp -l data_eu/outbox.txt bad.txt | wc -l | tr -d ' ')" = 2 ] && pass "2 letters corrupted" || fail "sed/awk"
+cat bad.txt >&4
+check na.log "\[MAIL\] .*Paper mail one" 10
+check na.log "\[BULLETIN\] .*Paper bulletin two" 10
+check na.log "FEC corrected 1 letter" 5
+check na.log "ACK telegram to send back" 5
+sleep 1
+[ "$(grep -c '^ACK NR ' data_na/telegrams.txt)" = 2 ] && pass "telegrams.txt: 2 ACK telegrams" \
+    || fail "telegrams.txt content"
+cat data_na/telegrams.txt >&3
+check eu.log "\[ack\] seq=[0-9a-f]{8} mail p2 acknowledged" 10
+check eu.log "\[ack\] seq=[0-9a-f]{8} bulletin p2 acknowledged" 10
+echo "copy = EEEEE TTTTT +" >&4
+check na.log "telegram unreadable|telegram rejected|authentication failed" 5
+echo 1 >&3
+check eu.log "line .*paper telegrams" 5
+stop_eu && pass "eu exit status 0" || fail "eu exit status"
+stop_na && pass "na exit status 0" || fail "na exit status"
+[ "$(ls data_eu/spool | grep -c '\.frm$')" = 0 ] && pass "data_eu/spool empty after the paper ACKs" \
+    || fail "frames left in data_eu/spool"
+"$BIN" --key-file secret.key --tg-encode mail 2a 01020304 "Hello tools" > tg.txt
+"$BIN" --tg-encode ack 2a - - --key-file secret.key >> tg.txt
+"$BIN" --tg-decode --key-file secret.key < tg.txt > tgd.txt
+grep -q "^MSG type=mail prio=2 seq=0000002a z=0 len=11 fixed=0 erased=0 text=Hello tools$" tgd.txt &&
+    grep -q "^ACK seq=0000002a fixed=0 erased=0$" tgd.txt && pass "--tg-encode | --tg-decode" \
+    || fail "--tg-encode | --tg-decode: $(cat tgd.txt)"
+"$BIN" --key-file other.key --tg-decode < tg.txt | grep -c "^BAD reason=tag$" | grep -q 2 \
+    && pass "--tg-decode with another key: BAD reason=tag" || fail "--tg-decode wrong key"
+"$BIN" --key-print secret.key > key.txt
+grep -q "^TRANSAT PAPER KEY KC [A-Z0-9]\{5\} GR 15$" key.txt && pass "--key-print header" || fail "--key-print"
+awk '/^= / { c = substr($0, 5, 1); $0 = substr($0, 1, 4) (c == "E" ? "T" : "E") substr($0, 6) } { print }' \
+    key.txt > key_bad.txt
+"$BIN" --key-import imported.key < key_bad.txt > import.log 2>&1
+same secret.key imported.key
+grep -q "FEC corrected 1 letter" import.log && pass "--key-import corrected 1 letter" || fail "--key-import FEC"
+if "$BIN" --key-import imported.key < key.txt > /dev/null 2>&1; then fail "--key-import overwrote a key"
+else pass "--key-import refuses to overwrite"; fi
+
+echo "== 9. TRANSAT-MORSE keyed line (OOK over TCP, 25 WPM)"
+rm -rf data_eu data_na; : > eu.log; : > na.log
+start_eu --morse 25 --ook --key-file secret.key
+sleep 0.5
+start_na --morse 25 --ook --key-file secret.key
+check na.log "connected to" 15
+echo "mail Keyed" >&3
+check na.log "\[MAIL\] .*Keyed" 120
+check eu.log "\[ack\] seq=[0-9a-f]{8} mail p2 acknowledged" 120
+echo "mail Reply" >&4
+check eu.log "\[MAIL\] .*Reply" 120
+check na.log "\[ack\] seq=[0-9a-f]{8} mail p2 acknowledged" 120
+echo 1 >&3
+check eu.log "line .*keyed \(OOK over TCP\)" 5
 stop_eu && pass "eu exit status 0" || fail "eu exit status"
 stop_na && pass "na exit status 0" || fail "na exit status"
 

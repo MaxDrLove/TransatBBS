@@ -4,7 +4,9 @@
 
 # TransatBBS
 
-**A peer-to-peer bulletin board for slow or noisy links — and TRANSAT-VISION, pictures and motion video down to 25 bit/s.**
+**A peer-to-peer bulletin board for slow or noisy links — down to plain Morse telegraph lines.**
+TRANSAT-MORSE sends traffic as Morse letter groups with Reed-Solomon FEC (keyed lines, CW, or telegrams on paper).
+TRANSAT-VISION sends pictures and motion video down to 25 bit/s.
 Single C11 file, POSIX only, no dependencies. Encrypted, authenticated, priority-scheduled, crash-tolerant spool.
 
 [![CI](https://github.com/MaxDrLove/TransatBBS/actions/workflows/ci.yml/badge.svg)](https://github.com/MaxDrLove/TransatBBS/actions/workflows/ci.yml)
@@ -16,21 +18,24 @@ Single C11 file, POSIX only, no dependencies. Encrypted, authenticated, priority
 [**▶ Try the web demo**](https://maxdrlove.github.io/TransatBBS/) ·
 [**⬇ Download**](https://github.com/MaxDrLove/TransatBBS/releases/latest) ·
 [Quick start](#quick-start) ·
+[TRANSAT-MORSE](#transat-morse-when-only-telegraph-lines-are-left) ·
 [TRANSAT-VISION](#transat-vision-images-and-video-on-a-trickle) ·
 [Protocol](#protocol) ·
+[Audit](docs/AUDIT.md) ·
 [Limits](#known-limitations)
 
 </div>
 
 ---
 
-TransatBBS links **two stations** over a serial line (8N1, 50 to 115200 baud) or a local TCP test link that
-simulates a slow, noisy line. Operators exchange mail, bulletins, alerts, presence notes, chat, files up to
-200 KiB — and, since this release, **progressive images and 8×8 motion video**. Every frame is compressed,
-encrypted, authenticated and checksummed; unacknowledged frames survive a restart; urgent traffic
-overtakes bulk transfers.
+TransatBBS links **two stations** over a serial line (8N1, 50 to 115200 baud), a local TCP test link that
+simulates a slow, noisy line, or a **Morse telegraph circuit**. On a telegraph circuit it keys the line itself, or
+talks to a keyer, or prints telegrams for an operator with a hand key. Operators exchange mail, bulletins, alerts,
+presence notes, chat and files up to 200 KiB, plus **progressive images and 8×8 motion video** on binary links.
+Every frame is compressed, encrypted, authenticated and checksummed. Unacknowledged frames survive a restart, and
+urgent traffic overtakes bulk transfers.
 
-The whole program is [`transat_bbs.c`](transat_bbs.c): one file, ~4,400 lines, built with the command below on
+The whole program is [`transat_bbs.c`](transat_bbs.c): one file, built with the command below on
 Linux, macOS, WSL, Raspberry Pi and Windows (Cygwin).
 
 ```sh
@@ -46,10 +51,11 @@ cc -std=c11 -O2 -pthread -Wall -Wextra -o transat_bbs transat_bbs.c
 | 🚦 **Priority scheduler** | 4 levels; an unacknowledged frame blocks equal or lower priorities, a higher priority slips in between |
 | 💾 **Persistent spool** | `data_ID/spool/*.frm`, reloaded at start-up, deleted on authenticated ACK |
 | 📡 **Built for bad lines** | resynchronisation after garbage, retransmission with gentle backoff, measured byte-error rate, simulated noise (`--noise`) |
+| 📻 **TRANSAT-MORSE** | Morse telegraph lines: paced Morse text (`--morse WPM`); a keyed DC loop through RTS/CTS with an adaptive decoder; telegrams on paper. 17-byte M-frames, MORSE-32 letters, Reed-Solomon over GF(32), paper keys |
 | 🖼️ **TRANSAT-VISION** | progressive images (thumbnail in one 29-byte chunk, then 6 refinement passes) and motion video (changed 8×8 blocks only), adaptive frame size and quality |
 | 🖥️ **Console UI** | boxed colour menu, numeric shortcuts, raw-mode line editor (UTF-8, Ctrl-U/W/D), status panel, image previews in the terminal |
-| 🌐 **Web demonstrator** | [index.html](https://maxdrlove.github.io/TransatBBS/): two-node simulator, frame inspector, **webcam test of TRANSAT-VISION**, annotated C source, self-tests — the JavaScript core is byte-for-byte interoperable with the C program |
-| ✅ **Tested** | RFC 8439 / FIPS 180-4 / RFC 4231 vectors, end-to-end loopback, pseudo-terminal console tests, ASan+UBSan fuzzing, JS↔C interop — on Linux x86-64, Linux ARM64, macOS and Windows in CI |
+| 🌐 **Web demonstrator** | [index.html](https://maxdrlove.github.io/TransatBBS/): two-node simulator (serial or Morse line), frame inspector, **webcam test of TRANSAT-VISION**, **Morse tab** (sidetone, FEC on a noisy line, telegram decoder, paper keys), annotated C source, self-tests. Works offline; the JavaScript core is byte-for-byte interoperable with the C program |
+| ✅ **Tested** | RFC 8439 / FIPS 180-4 / RFC 4231 vectors, end-to-end loopback (binary, Morse, paper, keyed line), pseudo-terminal console tests, ASan+UBSan fuzzing, JS↔C interop — on Linux x86-64, Linux ARM64, macOS and Windows in CI |
 
 ## Quick start
 
@@ -58,6 +64,7 @@ cc -std=c11 -O2 -pthread -Wall -Wextra -o transat_bbs transat_bbs.c
 1. Download `transat_bbs-…-windows-x86_64.zip` from the [latest release](https://github.com/MaxDrLove/TransatBBS/releases/latest) and unzip it.
 2. Double-click **`demo.cmd`**. It creates `secret.key` and opens two windows: node **eu** (server) and node **na** (client), linked at a simulated 1200 baud with noise.
 3. Type `2` then a message in one window; it appears in the other one. Try `9` → `test` for the motion video, then `vision show` on the other side.
+4. **`demo-morse.cmd`** does the same over a simulated **20-WPM Morse telegraph line** with miscopied letters: type `4 Line 7 cut` and watch the letter groups go out, Reed-Solomon repair them, and the ACK come back.
 
 The Windows build is a Cygwin build: `transat_bbs.exe` needs only the bundled `cygwin1.dll` (LGPLv3, see `CYGWIN-LICENSE.txt`). Windows Terminal gives the best display.
 
@@ -72,7 +79,8 @@ make                 # or the cc command above
 ./transat_bbs --selftest
 ```
 
-Create the pre-shared key **once**, on a trusted station, and copy it to the other station out of band (USB stick, never e-mail):
+Create the pre-shared key **once**, on a trusted station, and copy it to the other station out of band (USB stick or
+a printed [paper key](#telegrams-and-paper-keys), never e-mail):
 
 ```sh
 ./transat_bbs --gen-key secret.key        # 32 random bytes, mode 0600, never overwrites
@@ -100,8 +108,9 @@ Two computers over a serial cable (or two USB adapters and a null-modem cable):
 
 ```text
 +============================================================================+
-|  TransatBBS V1.1  -  peer-to-peer BBS for slow or noisy links              |
-|  node na  |  client 127.0.0.1:9000  |  1200 baud  |  noise 40/10000        |
+|  TransatBBS V1.2  -  peer-to-peer BBS for slow or noisy links              |
+|  node na  |  client 127.0.0.1:9001  |  key check MCXYC                     |
+|  Morse 20 WPM text | ~6.5 bit/s | noise 150/10000 chars                    |
 +----------------------------------------------------------------------------+
 |  1  status                 link, spool and counters                        |
 |  2  mail     <text>        private message (no recipient)         prio 2   |
@@ -112,6 +121,8 @@ Two computers over a serial cable (or two USB adapters and a null-modem cable):
 |  7  file     <path>        send a file, max 200 KiB               prio 3   |
 |  8  help                   show this menu                                  |
 |  9  vision   <image|video> progressive photo, 8x8 motion video    shared   |
+|  t  telegram [seq]         print queued frames as Morse telegrams paper    |
+|  r  copy     <= groups +>  type in a received telegram            paper    |
 |  0  quit                   stop the node (spool is kept)                   |
 +----------------------------------------------------------------------------+
 |  Type a number or a command name. A number alone asks for the text.        |
@@ -120,6 +131,95 @@ Two computers over a serial cable (or two USB adapters and a null-modem cable):
 
 Type a number or a name: `4 Gale expected tonight`, `mail Hello`, `7 guide.txt`, `1` for the status panel.
 A number alone asks for the text (Ctrl-D cancels). Received files land in `data_ID/files/`, logs in `data_ID/*.log`.
+
+## TRANSAT-MORSE: when only telegraph lines are left
+
+No Internet, no mobile network, no telephone — but an old **military telegraph circuit** still works, or a CW
+radio, or an operator who can carry a sheet of paper. TRANSAT-MORSE turns every TransatBBS frame into
+**Morse letter groups** that a machine or a human can key, copy and relay. The same encrypted, authenticated
+traffic flows, the spool keeps it until an acknowledgement comes back, and Reed-Solomon repairs miscopied letters.
+The [audit](docs/AUDIT.md) explains why, and the [specification](docs/TRANSAT-MORSE.md) describes every bit.
+
+| Way onto the circuit | Command line | What happens |
+| --- | --- | --- |
+| **Morse text** | `--morse 20` with `--serial DEV` (ASCII keyer/decoder) or `--server`/`--client` (simulation) | frames are written as paced Morse text: `= QXRS5 EAHTM … +` |
+| **Keyed loop** | `--serial DEV --morse 20 --keying rts --sense cts` | RTS keys the line through a relay or optocoupler; CTS senses it; an adaptive decoder reads the timing |
+| **Keyed line (simulated)** | `--server`/`--client` with `--morse 20 --ook` | key-down/key-up transitions over TCP, decoded from their timing |
+| **Paper** | `--paper` | no link at all: `telegram` prints the traffic as telegrams, `copy` reads what was received |
+
+```sh
+# one PC, simulated 20-WPM telegraph line, 1.5 % of the characters miscopied or lost
+./transat_bbs --node eu --server 9001 --morse 20 --noise 150 --key-file secret.key
+./transat_bbs --node na --client 127.0.0.1:9001 --morse 20 --noise 150 --key-file secret.key
+# a real DC loop on a serial port (see docs/AUDIT.md, "Hardware", for the wiring)
+./transat_bbs --node eu --serial /dev/ttyUSB0 --morse 20 --keying rts --sense cts --key-file secret.key
+# no line at all: telegrams carried by hand, by courier or relayed by other offices
+./transat_bbs --node eu --paper --key-file secret.key
+```
+
+### Telegrams and paper keys
+
+`telegram` (menu `t`) prints each queued frame like a radiogram:
+- `NR` is the sequence number.
+- The precedence letter follows military usage: **Z** FLASH, **O** IMMEDIATE, **P** PRIORITY, **R** ROUTINE.
+- `GR` is the group count.
+- `KC` is the 5-letter key check.
+
+The same text goes to `data_ID/outbox.txt`, ready to print. The receiving operator types the groups with `copy`
+(menu `r`, several lines allowed until `+`). Station B then shows the message and prints the **ACK telegram**
+to send back, and `copy` of that ACK at station A clears its spool.
+
+```text
+eu> mail Gale expected tonight, keep the line open
+[spool] mail seq=3baf7325 p2 queued: 41 B, frame 107 B
+[morse] seq=3baf7325: 117 letters, about 89 s at 20 WPM
+eu> t
+NR 3BAF7325 P PRIORITY MAIL GR 24 KC MCXYC
+= AE3J7 Q6SVA ZS5RF S4CWU PHM5W QDACQ
+KSDDV MIFOG 6XLWU DTKTI 6O6AZ UINIP
+6XRNG 3WLUL 2RTZO A53J5 SC6AG ARE55
+4HVTM AGPJH JPR7H OT3YT VX7A5 VJ +
+```
+
+Any relay office can resend the groups verbatim: they are end-to-end encrypted and authenticated, so the
+office never needs the key. An unreadable letter can be written `?`: it is an *erasure*, and Reed-Solomon
+repairs up to 6 of them (or 3 wrong letters) in each block of 31.
+
+Keys travel on paper too:
+
+```sh
+./transat_bbs --key-print secret.key > key-sheet.txt     # letter groups with FEC + CRC, and the key check
+./transat_bbs --key-import secret.key < key-sheet.txt    # at the other station (never overwrites)
+```
+
+Both stations compare the 5-letter **key check** (shown by `--gen-key`, the menu, the status panel and every
+telegram) by voice or Morse before any traffic, without revealing the key.
+
+### What goes on the line
+
+```text
+M-frame   type·prio·Z (1) | seq (4) | salt (4) | ChaCha20 ciphertext | HMAC tag (8)     17 bytes + text
+M-ACK     type (1) | seq (4) | HMAC tag (4)                                            9 bytes
+MORSE-32  5 bits per character: E T I A N S M U R D H W K G V F L B 5 O P X C Z 4 6 J Y Q 3 7 2
+RS        Reed-Solomon over GF(32), blocks of 25 letters + 6 parity letters
+Wire      "= " + groups of 5 + " +"   (BT ... AR), PARIS timing: dit = 1.2 s / WPM
+```
+
+These are the 32 quickest Morse characters, the same set as RFC 4648 base32 but ordered by length: 11.9 dits
+per 5 bits on average, against 18 for hexadecimal. On the line, listen-before-talk avoids keying over the
+other station. ACKs go out right after `+`, and retransmission timers follow the real airtime with a random factor.
+
+| Speed | dit | letters/s | raw data | 21-char mail (79 letters) | its ACK (21 letters) | same with V1.1 frames |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 WPM | 240 ms | 0.33 | 1.6 bit/s | 252 s | 75 s | 976 s |
+| 12 WPM | 100 ms | 0.79 | 3.9 bit/s | 105 s | 31 s | 407 s |
+| 20 WPM | 60 ms | 1.31 | 6.5 bit/s | 63 s | 19 s | 244 s |
+| 25 WPM | 48 ms | 1.64 | 8.2 bit/s | 50 s | 15 s | 195 s |
+| 40 WPM | 30 ms | 2.62 | 13.1 bit/s | 32 s | 9 s | 122 s |
+| 60 WPM | 20 ms | 3.93 | 19.6 bit/s | 21 s | 6 s | 81 s |
+
+Hand keying is comfortable at 12–20 WPM. A keyed wire between two machines can run much faster. TRANSAT-VISION
+needs a binary link and is refused on Morse and paper lines.
 
 ## TRANSAT-VISION: images and video on a trickle
 
@@ -235,12 +335,25 @@ key (nonce = "TV" ‖ type ‖ stream ‖ 4-byte stream salt ‖ 32-bit sequence
 over the header, the extended sequence number, the salt and the payload. The full design is in the
 [technical plan](https://maxdrlove.github.io/TransatBBS/) and in sections 16–17 of the source.
 
+**TRANSAT-MORSE M-frame** (spelled in MORSE-32 letters, Reed-Solomon protected, between `=` and `+`):
+
+| type·prio·Z | seq | salt | content | tag |
+| --- | --- | --- | --- | --- |
+| 1 | 4 | 4 | n | 8 |
+
+content = ChaCha20(morse_enc_key, nonce = salt ‖ seq ‖ "MORS", counter 1, [LZ77](plaintext)). The tag is the
+first 8 bytes of HMAC-SHA256(morse_mac_key, everything before it). An M-ACK is type·seq·tag4, 9 bytes. The spool
+keeps standard frames, and a frame is converted when it leaves on a Morse line or is printed as a telegram, so
+every retransmission is identical. Full specification: [docs/TRANSAT-MORSE.md](docs/TRANSAT-MORSE.md).
+
 ## Web demonstrator
 
-[`index.html`](https://maxdrlove.github.io/TransatBBS/) is a single self-contained page (no library, works offline):
+[`index.html`](https://maxdrlove.github.io/TransatBBS/) is a single self-contained page: no library, and once
+opened it keeps working **offline** thanks to a service worker. You can also save it and open it from disk.
 
-- **Simulator** — two nodes with the same console, menu and scheduler as the C program, a simulated clock, line speed and noise; a guided demo.
+- **Simulator** — two nodes with the same console, menu and scheduler as the C program, on a serial-like line or a **Morse telegraph line**, with a simulated clock, line speed and noise; a guided demo.
 - **Vision** — TRANSAT-VISION with your **webcam**, the test card or an image: source and receiver side by side, changed-block overlay, live bit rate, losses, quality and pass progress.
+- **Morse** — compose a message and **hear it** as Morse, watch Reed-Solomon repair a noisy line, **decode received telegrams**, generate and import **paper keys**: everything a field operator needs, in the browser.
 - **Frames** — every frame on the wire, decoded field by field, with CRC/HMAC verdicts.
 - **C code** — the annotated source with a table of contents.
 - **Technical plan** and **Self-tests** — the JavaScript core checked against the C self-test output.
@@ -248,11 +361,12 @@ over the header, the extended sequence number, the salt and the payload. The ful
 ## Testing
 
 ```sh
-make selftest       # RFC 8439, FIPS 180-4, RFC 4231, CRC, LZ77, frame and VISION vectors
-make test           # end-to-end over TCP: messages, files, noise, spool reload, garbage, VISION
+make selftest       # RFC 8439, FIPS 180-4, RFC 4231, CRC, LZ77, frame, VISION and MORSE vectors
+make test           # end-to-end over TCP: messages, files, noise, spool reload, garbage, VISION,
+                    # Morse line with noise, paper telegrams and keys, keyed (OOK) line
 make console-test   # the console in a pseudo-terminal (raw mode, UTF-8, colours)
-make fuzz           # receive path under ASan + UBSan (BBS and VISION frames)
-make interop        # the JavaScript implementation of index.html against the C program
+make fuzz           # receive path under ASan + UBSan (BBS, VISION and Morse frames, OOK decoder)
+make interop        # the JavaScript implementation of index.html against the C program (incl. Morse)
 make check          # all of the above
 ```
 
@@ -268,36 +382,46 @@ TransatBBS is a **prototype, not certified security**. Read this before any real
 - ChaCha20, SHA-256 and HMAC are implemented by hand; they pass the RFC/FIPS vectors but have not been audited.
 - The key is a random 32-byte secret, not a passphrase; key derivation is a simple SHA-256 domain separation.
 - 96-bit random nonces: collisions are very unlikely but uniqueness is not guaranteed. No key rotation.
-- The ACK is sent before the message is durably written: a crash right after the ACK can lose it. Deduplication by
-  sequence number over 4096 entries, without sender identity. No exactly-once guarantee.
+- Messages and file blocks are now synced to disk **before** the ACK. Deduplication is by sequence number over
+  4096 entries, without sender identity, and ACKs are not bound to a direction. No exactly-once guarantee.
 - A crashed receiver does not restore partial incoming files; resuming a transfer is not reliable.
 - Single-threaded, synchronous I/O: a slow write can delay reading; non-blocking serial writes may fail on EAGAIN.
 - No multi-hop, routing, public Internet connection, accounts, identities, asymmetric signatures or real recipients.
+  On telegraph circuits, relay offices forward telegrams by hand.
 - Personal data and files are stored in clear on disk; get consent before circulating the presence registry.
-- Text logs do not escape control characters. One incoming transfer at a time; name collisions are kept as `.part`.
+- One incoming transfer at a time; name collisions are kept as `.part`. The spool is capped at 4096 frames / 4 MiB.
 - TRANSAT-VISION: 64-bit truncated tags (RFC 2104 recommends at least 80 bits), feedback frames authenticated but
   not encrypted, grey images only, no inter-block motion prediction; if both copies of a NACK are lost, the
   repair waits for the next change of those blocks or the 120-s refresh.
+- TRANSAT-MORSE trades security margin for airtime. Data tags are 64 bits and ACK tags 32 bits. The nonce is a
+  32-bit salt plus the sequence number. M-frames carry no sender clock. There is no interleaving: a burst longer
+  than 6 letters in one block of 31 loses the frame, which is then retransmitted. The keyed-line decoder
+  expects both stations at roughly the same speed (±50 %). The OOK and RTS/CTS interface has been tested in
+  simulation, not on a real telegraph loop. See [docs/AUDIT.md](docs/AUDIT.md).
 
 ## Roadmap
 
-**V1.2 — robustness first:** ACK only after a durable journal; node identity and global message IDs; persistent
-incoming-transfer state; spool quotas and temp-file cleanup; buffered non-blocking I/O with read timeouts; unique
-file names, storage limits, path and symlink tests.
+**Done in V1.2:** ACK after a durable write, spool quota, escaped logs, and TRANSAT-MORSE (compact frames,
+Reed-Solomon FEC, keyed lines, telegrams, paper keys, half-duplex timing). See the [audit](docs/AUDIT.md).
+
+**V1.3 — robustness:** node identity and global message IDs bound into ACKs; persistent incoming-transfer state
+and temp-file cleanup; buffered non-blocking I/O with read timeouts; unique file names, storage limits, path and
+symlink tests; letter interleaving against long noise bursts; ITA2/Baudot teleprinter line mode.
 
 **V2 — network and radio:** selective-repeat ARQ with block acknowledgements and starvation-free priorities;
-optional Reed-Solomon FEC and interleaving for noise bursts (after BER measurements); multi-node store-and-forward
-routing with TTL, ACLs and accounts; authenticated identities, key management and rotation, encrypted storage;
-telemetry, load tests, a radio/TNC test bench, physical-layer rate detection and an operator manual.
+multi-node store-and-forward routing with TTL, ACLs and accounts (automatic relay offices); authenticated
+identities, key management and rotation, encrypted storage; an audio CW modem (sound card); telemetry, load
+tests, a radio/TNC test bench, physical-layer rate detection and an operator manual.
 
 ## Repository layout
 
 ```text
-transat_bbs.c            the whole program (sections 1-17)
-index.html               web demonstrator (GitHub Pages)
+transat_bbs.c            the whole program (sections 1-19)
+index.html               web demonstrator (GitHub Pages), works offline (sw.js, manifest.webmanifest)
+docs/                    TRANSAT-MORSE.md (protocol), AUDIT.md (telegraph-line audit), releases/
 tests/                   loopback.sh, console.sh + pty_drive.c, fuzz.c, interop.js
 tools/embed.js           embeds the C source and self-test output into index.html
-packaging/windows/       demo.cmd and README.txt of the Windows zip
+packaging/windows/       demo.cmd, demo-morse.cmd and README.txt of the Windows zip
 assets/                  social preview and icons
 .github/workflows/       CI and release builds
 ```

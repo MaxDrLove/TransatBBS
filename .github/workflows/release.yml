@@ -42,7 +42,8 @@ jobs:
             esac
             d="transat_bbs-$TAG-linux-$arch"
             mkdir -p "$d"
-            cp transat_bbs README.md LICENSE "$d/"
+            cp transat_bbs transat_bbs.c index.html README.md LICENSE "$d/"
+            mkdir -p "$d/docs" && cp docs/*.md "$d/docs/"
             tar -czf "dist/$d.tar.gz" "$d"
             rm -rf "$d" transat_bbs
           done
@@ -66,7 +67,8 @@ jobs:
           ./transat_bbs --selftest | tail -n 1
           d="transat_bbs-$TAG-macos-universal"
           mkdir -p "$d" dist
-          cp transat_bbs README.md LICENSE "$d/"
+          cp transat_bbs transat_bbs.c index.html README.md LICENSE "$d/"
+          mkdir -p "$d/docs" && cp docs/*.md "$d/docs/"
           tar -czf "dist/$d.tar.gz" "$d"
       - uses: actions/upload-artifact@v7
         with:
@@ -97,8 +99,9 @@ jobs:
           ./transat_bbs.exe --selftest | tail -n 1
           d="transat_bbs-$TAG-windows-x86_64"
           mkdir -p "$d" dist
-          cp transat_bbs.exe /usr/bin/cygwin1.dll LICENSE "$d/"
-          cp packaging/windows/demo.cmd packaging/windows/README.txt "$d/"
+          cp transat_bbs.exe /usr/bin/cygwin1.dll LICENSE transat_bbs.c index.html README.md "$d/"
+          mkdir -p "$d/docs" && cp docs/*.md "$d/docs/"
+          cp packaging/windows/demo.cmd packaging/windows/demo-morse.cmd packaging/windows/README.txt "$d/"
           cyg=$(uname -r | sed 's/(.*//')
           printf '%s\r\n' \
             "cygwin1.dll is part of Cygwin $cyg (https://cygwin.com)." \
@@ -152,17 +155,25 @@ jobs:
           {
             echo "## TransatBBS $TAG"
             echo
-            echo "Peer-to-peer BBS for slow or noisy links (C11 + POSIX), now with **TRANSAT-VISION**:"
-            echo "progressive images and 8x8 motion video down to 25 bit/s."
+            echo "Peer-to-peer BBS for slow or noisy links (C11 + POSIX): TCP, 8N1 serial, and **TRANSAT-MORSE**"
+            echo "telegraph lines (Morse text, keyed RTS/CTS line, paper telegrams), plus **TRANSAT-VISION** images."
+            echo
+            if [ -f "docs/releases/$TAG.md" ]; then
+              cat "docs/releases/$TAG.md"
+              echo
+            fi
+            echo "### Downloads"
             echo
             echo "| File | Platform |"
             echo "|---|---|"
-            echo "| \`transat_bbs-$TAG-windows-x86_64.zip\` | Windows 10/11 x64: unzip, double-click \`demo.cmd\` |"
+            echo "| \`transat_bbs-$TAG-windows-x86_64.zip\` | Windows 10/11 x64: unzip, double-click \`demo.cmd\` (or \`demo-morse.cmd\`) |"
             echo "| \`transat_bbs-$TAG-linux-x86_64.tar.gz\` | Linux x86-64, static (any distribution, WSL) |"
             echo "| \`transat_bbs-$TAG-linux-aarch64.tar.gz\` | Linux ARM64: Raspberry Pi 3/4/5 with a 64-bit OS |"
             echo "| \`transat_bbs-$TAG-linux-armv7.tar.gz\` | Linux ARMv7: Raspberry Pi 2/3/4 with a 32-bit OS |"
             echo "| \`transat_bbs-$TAG-macos-universal.tar.gz\` | macOS, Apple silicon and Intel (unsigned: right-click > Open, or \`xattr -d com.apple.quarantine transat_bbs\`) |"
             echo
+            echo "Every archive is an **offline kit**: binary, the single C source file, the self-contained web page"
+            echo "(\`index.html\`, works without network) and the docs (\`docs/TRANSAT-MORSE.md\`, \`docs/AUDIT.md\`)."
             echo "Check the downloads with \`SHA256SUMS.txt\`. Every binary passed \`--selftest\` in CI."
             echo "Web demonstrator: https://maxdrlove.github.io/TransatBBS/"
             echo
