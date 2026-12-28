@@ -6641,7 +6641,8 @@ static int morse_selftest(void)
     static mparse_t p;
     int fail = 0;
     bool ok = true;
-    uint8_t psk[KEY_LEN], buf[M_MAX_BYTES], plain[MAX_RAW], frame[MAX_FRAME], nonce[NONCE_LEN], v[64];
+    uint8_t psk[KEY_LEN] = {0}, buf[M_MAX_BYTES] = {0}, plain[MAX_RAW] = {0}, frame[MAX_FRAME] = {0};
+    uint8_t nonce[NONCE_LEN] = {0}, v[64] = {0};
     uint32_t rng = 0x4D4F5253u;
     keys_t k;
     mframe_t o;

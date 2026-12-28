@@ -462,6 +462,7 @@ check r1.log "\[MAIL\] seq=[0-9a-f]{8} sent .*: Not routed" 15
 # does not acknowledge while it cannot write there
 stop_node 7 r2 && pass "r2 exit status 0" || fail "r2 exit status"
 mv data_r2/outbox data_r2/outbox.away
+sleep 2                                         # the ACK of the mail above has reached eu
 a0=$(count eu.log 'mail p2 acknowledged')
 say 5 "mail Held one"
 check r1.log "\[relay\] seq=[0-9a-f]{8} mail from eu to na: cannot write to data_r2/outbox .*: not acknowledged" 15
