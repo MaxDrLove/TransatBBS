@@ -14281,7 +14281,10 @@ static int script_selftest(void)
     memset(&nd, 0, sizeof nd);
     if (!tmp || !*tmp || strlen(tmp) + 12 > sizeof nd.dir) tmp = "/tmp";
     snprintf(nd.dir, sizeof nd.dir, "%s/tbs-XXXXXX", tmp);      /* the data directory of the test station */
-    if (!mkdtemp(nd.dir)) return check("script engine: a temporary directory for the tests", 0);
+    if (!mkdtemp(nd.dir)) {                             /* no such directory (a packaged binary on Windows): here */
+        snprintf(nd.dir, sizeof nd.dir, "tbs-XXXXXX");
+        if (!mkdtemp(nd.dir)) return check("script engine: a temporary directory for the tests", 0);
+    }
     strcpy(nd.id, "st");
     strcpy(nd.peer, "pe");
     nd.baud = 1200;
