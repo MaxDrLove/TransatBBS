@@ -126,6 +126,14 @@ http_post() {    # FILE PORT PATH BODY
     http "$1" "$2" 'POST %s HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %s\r\n\r\n%s' \
         "$3" "$2" "${#4}" "$4"
 }
+spools_empty() { # DIR...: waits until no frame is left (an ACK lost to line noise is repeated first)
+    local t=0
+    while [ "$(ls "$@" 2> /dev/null | grep -c '\.frm$')" != 0 ]; do
+        sleep 1; t=$((t + 1))
+        if [ "$t" -ge 40 ]; then fail "frames left in a spool: $(ls "$@" | grep '\.frm$' | tr '\n' ' ')"; return 1; fi
+    done
+    pass "spools empty: $*"
+}
 status_is() {    # FILE CODE WHAT: the status line of a response
     if head -n 1 "$1" | grep -q "^HTTP/1\.1 $2 "; then pass "$3: $2"; else fail "$3: $(head -n 1 "$1")"; fi
 }
@@ -939,9 +947,9 @@ check eu.log "received, in data_eu/web: 3 page\(s\)" 10
 echo "page remove na/notice" >&3
 check eu.log "\[page\] na/notice removed" 10
 [ ! -e data_eu/web/na/notice.gmi ] && pass "removed page is gone" || fail "data_eu/web/na/notice.gmi still there"
+spools_empty data_eu/spool data_na/spool
 stop_eu && pass "eu exit status 0" || fail "eu exit status"
 stop_na && pass "na exit status 0" || fail "na exit status"
-[ "$(ls data_eu/spool data_na/spool | grep -c '\.frm$')" = 0 ] && pass "both spools empty" || fail "frames left in a spool"
 # (b) Morse line
 rm -rf data_eu/web; : > eu.log; : > na.log
 start_eu --peer na --morse 200 --key-file secret.key
@@ -1100,9 +1108,9 @@ if "$BIN" --help 2>&1 | grep -q "script engine: Lua"; then
     check na.log "\[MAIL\] .*after the errors" 20
     echo "script" >&4
     check na.log "\[script\] .*own.lua: loaded \| events: on_message, on_command|\[script\] .*own.lua: loaded \| events: .*on_command" 10
+    spools_empty data_eu/spool data_na/spool
     stop_eu && pass "eu exit status 0" || fail "eu exit status"
     stop_na && pass "na exit status 0" || fail "na exit status"
-    [ "$(ls data_eu/spool data_na/spool | grep -c '\.frm$')" = 0 ] && pass "both spools empty" || fail "frames left in a spool"
 else
     echo "     scripts: SKIPPED (this binary was built without the script engine)"
     refusal "--script without the engine: refused with an explanation" "built without the script engine" ns.log \
