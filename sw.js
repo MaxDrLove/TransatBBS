@@ -1,7 +1,7 @@
 // TransatBBS offline support: the demonstrator is a single self-contained page,
 // cached here so that it keeps working without any network (telegram decoder,
 // paper keys, simulator). Network first, so a new version replaces the old one.
-const CACHE = 'transatbbs-v1.3.2';
+const CACHE = 'transatbbs-v1.3.3';
 const FILES = ['./', 'index.html', 'manifest.webmanifest', 'assets/favicon.svg',
   'assets/apple-touch-icon.png', 'assets/icon-512.png'];
 
