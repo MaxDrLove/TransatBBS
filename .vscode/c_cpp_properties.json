@@ -1,0 +1,18 @@
+{
+    "configurations": [
+        {
+            "name": "TransatBBS (POSIX C11)",
+            "compilerPath": "${default}",
+            "compilerArgs": ["-std=c11", "-pthread"],
+            "includePath": [
+                "${workspaceFolder}",
+                "${workspaceFolder}/third_party/lua/src",
+                "${default}"
+            ],
+            "defines": ["TRANSAT_LUA"],
+            "cStandard": "c11",
+            "intelliSenseMode": "${default}"
+        }
+    ],
+    "version": 4
+}

@@ -26,7 +26,8 @@ dist/
 # Test and editor leftovers
 *.fifo
 *.part
-.vscode/
+.vscode/*
+!.vscode/c_cpp_properties.json
 .idea/
 .DS_Store
 Thumbs.db
