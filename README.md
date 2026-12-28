@@ -215,7 +215,7 @@ retransmissions and relay hand-off delays, so it measures the service actually d
 
 These [Eggdrop-inspired](https://docs.eggheads.org/using/botnet.html) shortcuts work in C and in the simulator.
 They use existing routing and light pages, not IRC. No station can execute a console command on another.
-For the new dot commands, build from `main` or use the live demo; the v1.3.3 binaries predate them.
+The dot commands need v1.3.4 or later; the live demo has them too.
 
 | Command | Effect |
 | --- | --- |
