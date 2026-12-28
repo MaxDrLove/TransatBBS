@@ -22,10 +22,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
       - name: Build (spec command, warnings are errors)
         run: cc -std=c11 -O2 -pthread -Wall -Wextra -Werror -o transat_bbs transat_bbs.c
       - name: Self-tests (RFC 8439, FIPS 180-4, RFC 4231, CRC, LZ77, frames, VISION)
@@ -42,7 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Strict warnings (gcc and clang)
         run: |
           for cc in gcc clang; do
@@ -63,7 +63,7 @@ jobs:
     steps:
       - run: git config --global core.autocrlf false
         shell: pwsh
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: cygwin/cygwin-install-action@v4
         with:
           packages: gcc-core make diffutils gawk

@@ -2177,7 +2177,9 @@ static void rx_process(node_t *n)
 
 static void link_read(node_t *n)
 {
-    ssize_t r = read(n->link_fd, n->rx + n->rxlen, sizeof n->rx - n->rxlen);
+    size_t off = n->rxlen;
+    if (off >= sizeof n->rx) off = n->rxlen = 0;     /* never: rx_process keeps less than one frame */
+    ssize_t r = read(n->link_fd, &n->rx[off], sizeof n->rx - off);
     if (r > 0) {
         n->rxlen += (size_t)r;
         n->st.rx_bytes += (unsigned long)r;

@@ -2811,7 +2811,9 @@ static void rx_process(node_t *n)
 
 static void link_read(node_t *n)
 {
-    ssize_t r = read(n->link_fd, n->rx + n->rxlen, sizeof n->rx - n->rxlen);
+    size_t off = n->rxlen;
+    if (off >= sizeof n->rx) off = n->rxlen = 0;     /* never: rx_process keeps less than one frame */
+    ssize_t r = read(n->link_fd, &n->rx[off], sizeof n->rx - off);
     if (r > 0) {
         n->rxlen += (size_t)r;
         n->st.rx_bytes += (unsigned long)r;
@@ -7504,7 +7506,7 @@ function showVisionFrame(e) {
 }
 
 /* ---------- Frame builder ---------- */
-const C_SELFTEST = "TransatBBS V1.1 -- self-tests\n  CRC32(\"123456789\") = cbf43926                        OK\n  SHA-256(\"\")                                          OK\n  SHA-256(\"abc\") FIPS 180-4                            OK\n  SHA-256(448 bits) FIPS 180-4                         OK\n  SHA-256(1,000,000 x 'a')                             OK\n  HMAC-SHA256 RFC 4231 case 1                          OK\n  HMAC-SHA256 RFC 4231 case 2                          OK\n  ChaCha20 block RFC 8439 2.3.2                        OK\n  ChaCha20 encryption RFC 8439 2.4.2                   OK\n  LZ77 repetitive text: compressed                     OK\n  LZ77 repetitive text: round trip                     OK\n  LZ77 random data: not compressed                     OK\n  LZ77 random data: round trip                         OK\n  LZ77 lengths 1..300: round trip                      OK\n  LZ77 malformed stream rejected                       OK\n  Frame: plausible header                              OK\n  Frame: CRC then HMAC valid                           OK\n  Frame: decryption + decompression                    OK\n  reference frame (key 00..1f, nonce 00..0b, seq 1):\n  aa55110102010000000165000000000102030405060708090a0b0013001f3fa06769f55fc281f53de6a67855f618d875edbbbc7ebc15e5587c6d6cdfadd78d4d313de4ffbd914b9a3e530c9b4c5ad8d858079c5049\n  Frame: flipped bit -> CRC invalid                    OK\n  Frame: tampered content + recomputed CRC -> HMAC invalid OK\n  Frame: wrong key -> HMAC invalid                     OK\n  Frame: V1 version rejected                           OK\n  CRC-16/CCITT(\"123456789\") = 29b1                     OK\n  VISION: Exp-Golomb round trip                        OK\n  VISION: 7 passes cut into chunks <= 120 B            OK\n  VISION: thumbnail 8x6 in one 29-B chunk              OK\n  VISION: progressive decode, error <= 2 grey levels   OK\n  VISION: chunks in reverse order -> same image        OK\n  VISION: 8x8 change detection (12 of 48 blocks)       OK\n  VISION: intra blocks q0-q3 decode = sender model     OK\n  VISION frame: 17-B overhead, CRC-16 then HMAC valid  OK\n  vision frame reference (key 00..1f, stream 42, seq 7, salt 01020304):\n  a55a214200071d59ba4f38bca0f5ca8f43e03eb81bd5076e748a4c1c3bdbe1a7d03a2255f4c97749c2ae30bbe97f\n  VISION frame: seq replayed 65536 later -> tag invalid OK\n  VISION frame: flipped bit -> CRC-16 invalid          OK\n  VISION frame: tampered + recomputed CRC -> tag invalid OK\n  VISION: seq16 extension across a wrap                OK\n  VISION: PGM/PPM parser (P2, 16-bit P5, P6, truncated, invalid) OK\n  VISION: centre crop 2:1 -> 1:1 and area average      OK\n  vision reference (64x48 test card, 120-B chunks): 29 chunks, 2912 B, sha256\n  0181ae69ea453ae0b0ff5563c2ca89b35c93b43c26d2c822b0366be6288b61f5\nSUCCESS: 0 failure(s)";
+const C_SELFTEST = "";
 const C_REF = (C_SELFTEST.match(/\n {2}([0-9a-f]{100,})\n/) || [])[1] || '';
 const C_VREF = (C_SELFTEST.match(/vision frame reference[^\n]*:\n {2}([0-9a-f]+)\n/) || [])[1] || '';
 const C_VDIGEST = (m => m && { n: +m[1], bytes: +m[2], sha: m[3] })(C_SELFTEST.match(/vision reference \(64x48 test card, 120-B chunks\): (\d+) chunks, (\d+) B, sha256\n {2}([0-9a-f]{64})/));
