@@ -1,6 +1,6 @@
 <div align="center">
 
-[![TransatBBS — Stay in touch without the Internet. Two stations linked by a relay and a party-line console.](assets/og-image.png)](https://maxdrlove.github.io/TransatBBS/)
+[![TransatBBS V1.4 — Seven countries in touch without the Internet. Map of the G7 hub network (Ottawa, Washington, London, Paris, Berlin, Rome, Tokyo) and the Paris hub console showing the time in the seven capitals.](assets/og-image.png)](https://maxdrlove.github.io/TransatBBS/)
 
 # TransatBBS
 
@@ -622,7 +622,7 @@ motion mode really has about 6 bytes per second to spend, so updates must be tin
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2 | 1 (0x11) | 1 | 1 | 1 | 4 | 4 | 12 | 2 | 2 | n | 32 | 4 |
 
-content = ChaCha20(enc_key, nonce, counter 1, [LZ77](plaintext)); MAC = HMAC-SHA256(mac_key, header ‖ content);
+content = ChaCha20(enc_key, nonce, counter 1, \[LZ77\](plaintext)); MAC = HMAC-SHA256(mac_key, header ‖ content);
 CRC = CRC-32/IEEE(header ‖ content ‖ MAC). Reception checks the CRC, then the MAC, decrypts, decompresses,
 dispatches, checks the sequence number against the replay window kept on disk, and acknowledges with an
 authenticated ACK frame.
@@ -644,7 +644,7 @@ over the header, the extended sequence number, the salt and the payload. The ful
 | --- | --- | --- | --- | --- |
 | 1 | 4 | 4 | n | 8 |
 
-content = ChaCha20(morse_enc_key, nonce = salt ‖ seq ‖ "MORS", counter 1, [LZ77](plaintext)). The tag is the
+content = ChaCha20(morse_enc_key, nonce = salt ‖ seq ‖ "MORS", counter 1, \[LZ77\](plaintext)). The tag is the
 first 8 bytes of HMAC-SHA256(morse_mac_key, everything before it). An M-ACK is type·seq·tag4, 9 bytes. The spool
 keeps standard frames, and a frame is converted when it leaves on a Morse line or is printed as a telegram, so
 every retransmission is identical. Full specification: [docs/TRANSAT-MORSE.md](docs/TRANSAT-MORSE.md).
